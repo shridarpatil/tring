@@ -83,7 +83,7 @@ export class Tring extends Emitter<TringEvent> {
     }
   }
 
-  private constructor(private readonly opts: InitOpts) {
+  private constructor(opts: InitOpts) {
     super();
     if (!opts.gatewayUrl) {
       throw new Error("Tring.init: gatewayUrl is required");

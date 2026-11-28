@@ -52,24 +52,9 @@ func TestIndia(t *testing.T) {
 	}
 }
 
-func TestPassthrough(t *testing.T) {
-	if got, err := Passthrough("9196"); err != nil || got != "9196" {
-		t.Errorf("Passthrough(9196) = (%q, %v), want (\"9196\", nil)", got, err)
-	}
-	if _, err := Passthrough("  "); !errors.Is(err, ErrEmpty) {
-		t.Errorf("Passthrough(blank) should be ErrEmpty, got %v", err)
-	}
-}
-
-// Passthrough output goes straight into a FreeSWITCH dial string, so anything
-// beyond digits and a leading + must be rejected, not passed through.
-func TestPassthroughRejectsDialStringSyntax(t *testing.T) {
-	ok := map[string]string{"9196": "9196", " +14155551234 ": "+14155551234", "5000": "5000"}
-	for in, want := range ok {
-		if got, err := Passthrough(in); err != nil || got != want {
-			t.Errorf("Passthrough(%q) = %q, %v; want %q", in, got, err, want)
-		}
-	}
+// IsNumber gates values that go straight into a FreeSWITCH dial string, so
+// anything beyond digits and a leading + must be rejected.
+func TestIsNumberRejectsDialStringSyntax(t *testing.T) {
 	bad := []string{
 		"1|sofia/gateway/t_000000000000/19005550100",
 		"1\n\napi status\n\n",
@@ -77,8 +62,8 @@ func TestPassthroughRejectsDialStringSyntax(t *testing.T) {
 		"[x=y]1", "1 2", "12", "+1234567890123456", "abc", "1}",
 	}
 	for _, in := range bad {
-		if _, err := Passthrough(in); !errors.Is(err, ErrBadFormat) {
-			t.Errorf("Passthrough(%q) err = %v, want ErrBadFormat", in, err)
+		if IsNumber(in) {
+			t.Errorf("IsNumber(%q) = true", in)
 		}
 	}
 }

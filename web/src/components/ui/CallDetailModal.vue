@@ -17,7 +17,7 @@ import {
 } from "lucide-vue-next";
 import { copyText } from "../../lib/clipboard";
 import { toast } from "../../lib/toast";
-import type { CallDetail, EventIcon, EventKind } from "../../lib/callDetail";
+import type { CallDetail, EventIcon } from "../../lib/callDetail";
 
 const props = defineProps<{ open: boolean; call: CallDetail | null }>();
 const emit = defineEmits<{
@@ -32,14 +32,6 @@ const iconMap: Record<EventIcon, unknown> = {
   "phone-off": PhoneOff,
   "phone-missed": PhoneMissed,
   supervise: Headphones,
-};
-
-// kind → chip classes, all from design tokens (theme-aware light/dark).
-const kindChip: Record<EventKind, string> = {
-  success: "bg-success-soft text-success",
-  danger: "bg-danger-soft text-danger",
-  accent: "bg-accent-soft text-accent",
-  muted: "bg-surface-2 text-ink-faint",
 };
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
