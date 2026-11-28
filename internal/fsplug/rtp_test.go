@@ -341,3 +341,69 @@ func TestMediaSessionG711(t *testing.T) {
 		t.Fatalf("outbound timestamps %v, want steps of 160", ts)
 	}
 }
+
+// Push mode: after PushTo the read loop hands audio straight to push (no copy
+// goroutine), first delivering whatever was queued before, in order. DTMF
+// still goes to its own channel.
+func TestMediaSessionPushToForwardsDirectly(t *testing.T) {
+	m, err := newMediaSession(room.ParticipantID("p1"), "127.0.0.1", 12000, 12100, room.PCMU, 111, 101, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	fs := dialUDP(t, m.localPort())
+	defer fs.Close()
+	send := func(seq uint16) {
+		p := &rtp.Packet{Header: rtp.Header{Version: 2, PayloadType: 0, SequenceNumber: seq, Timestamp: uint32(seq) * 160, SSRC: 0x1234}, Payload: []byte{byte(seq)}}
+		raw, _ := p.Marshal()
+		fs.Write(raw)
+	}
+	// Queued before the SFU attaches.
+	for seq := uint16(1); seq <= 3; seq++ {
+		send(seq)
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	var mu sync.Mutex
+	var got []uint16
+	m.PushTo(func(p *rtp.Packet) {
+		mu.Lock()
+		got = append(got, p.SequenceNumber)
+		mu.Unlock()
+	})
+	for seq := uint16(4); seq <= 6; seq++ {
+		send(seq)
+	}
+	te := &rtp.Packet{Header: rtp.Header{Version: 2, PayloadType: 101, SequenceNumber: 7, Timestamp: 1920, SSRC: 0x1234}, Payload: []byte{5, 0x8a, 0x00, 0xa0}}
+	raw, _ := te.Marshal()
+	fs.Write(raw)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		mu.Lock()
+		n := len(got)
+		mu.Unlock()
+		if n >= 6 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 6 {
+		t.Fatalf("pushed %v, want sequence 1..6", got)
+	}
+	for i, seq := range got {
+		if seq != uint16(i+1) {
+			t.Fatalf("pushed %v, want 1..6 in order (queued packets first)", got)
+		}
+	}
+	select {
+	case d := <-m.dtmf():
+		if d != "5" {
+			t.Fatalf("dtmf = %q, want 5", d)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("DTMF not delivered in push mode")
+	}
+}

@@ -51,6 +51,17 @@ type ParticipantSource interface {
 	Close() error
 }
 
+// PushSource is a ParticipantSource that can hand each packet straight to the
+// room from its own receive loop, instead of being drained by a copy goroutine
+// calling ReadRTP: one goroutine hop and wake-up less per packet. The media
+// plane calls PushTo once when it publishes the source; from then on the
+// source calls push for every audio packet (never concurrently), in order, and
+// ReadRTP is no longer used. push never mutates the packet.
+type PushSource interface {
+	ParticipantSource
+	PushTo(push func(*rtp.Packet))
+}
+
 // Supervisor is a participant that subscribes to a room's tracks WITHOUT
 // publishing — the basis for barge/whisper (Phase 4).
 type Supervisor interface {

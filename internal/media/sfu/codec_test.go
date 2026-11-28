@@ -3,6 +3,7 @@ package sfu_test
 import (
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -224,5 +225,56 @@ func TestPCMAPortSteps160AndDropsOtherCodecs(t *testing.T) {
 		if out.pkts[i].PayloadType != 8 {
 			t.Fatalf("payload type = %d, want 8", out.pkts[i].PayloadType)
 		}
+	}
+}
+
+// pushSource is a room.PushSource that records whether ReadRTP was used.
+type pushSource struct {
+	id    room.ParticipantID
+	push  chan func(*rtp.Packet)
+	reads atomic.Int32
+}
+
+func (p *pushSource) ID() room.ParticipantID { return p.id }
+func (p *pushSource) ReadRTP() (*rtp.Packet, error) {
+	p.reads.Add(1)
+	select {} // a push source is never drained
+}
+func (p *pushSource) Close() error                  { return nil }
+func (p *pushSource) PushTo(push func(*rtp.Packet)) { p.push <- push }
+
+type sinkRecorder struct{ n atomic.Int32 }
+
+func (s *sinkRecorder) WriteRTP(room.ParticipantID, *rtp.Packet) error { s.n.Add(1); return nil }
+func (s *sinkRecorder) Close() error                                   { return nil }
+
+// A source that can push is handed InjectPush's forwarder instead of getting
+// a copy goroutine: ReadRTP is never called, and pushed packets reach sinks.
+func TestInjectSourceUsesPushSource(t *testing.T) {
+	s, err := sfu.New(sfu.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := &pushSource{id: "leg", push: make(chan func(*rtp.Packet), 1)}
+	sink := &sinkRecorder{}
+	s.AddSink("r1", "leg", sink)
+	if err := s.InjectSource("r1", src, sfu.AudioCapability(room.PCMU)); err != nil {
+		t.Fatal(err)
+	}
+	var push func(*rtp.Packet)
+	select {
+	case push = <-src.push:
+	case <-time.After(time.Second):
+		t.Fatal("PushTo not called")
+	}
+	for i := range 5 {
+		push(&rtp.Packet{Header: rtp.Header{Version: 2, PayloadType: 0, SequenceNumber: uint16(i)}, Payload: []byte{1}})
+	}
+	if n := sink.n.Load(); n != 5 {
+		t.Fatalf("sink got %d packets, want 5", n)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if n := src.reads.Load(); n != 0 {
+		t.Fatalf("ReadRTP called %d times on a push source", n)
 	}
 }

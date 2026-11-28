@@ -8,7 +8,6 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/shridarpatil/tring/internal/logging"
-	"github.com/shridarpatil/tring/internal/media/prompt"
 	"github.com/shridarpatil/tring/internal/media/room"
 	"github.com/shridarpatil/tring/internal/media/sfu"
 )
@@ -56,42 +55,26 @@ func (s *Server) playHold(roomID room.RoomID, moh string) func() {
 	}
 
 	pid := room.ParticipantID("hold-" + uuid.NewString())
-	player := prompt.NewPlayer(pid, codec, 0)
 	tagParticipant(pid, "hold")
-	if err := s.sfu.InjectSource(roomID, player, sfu.AudioCapability(codec)); err != nil {
+	// The room publishes a hold source fed by the clip's shared stream: no
+	// player or copy loop of its own (holdstream.go).
+	push, err := s.sfu.InjectPush(roomID, pid, sfu.AudioCapability(codec))
+	if err != nil {
 		s.log.Warn("hold: inject hold music failed", "room", roomID, "err", err)
-		_ = player.Close()
 		logging.ClearParticipant(string(pid))
 		return func() {}
 	}
 	// A phone leg forwards ONE feed; the held party's agent keeps sending (muted)
 	// packets, so pin the music as the leg's feed until it's removed below.
 	s.sfu.PinPortFeed(roomID, pid)
+	unsubscribe := s.holdMusic.subscribe(holdKey{file: file, codec: codec}, frames, pid, push)
 	s.log.Info("hold music started", "room", roomID, "file", file)
-
-	stopCh := make(chan struct{})
-	go func() {
-		for {
-			select {
-			case <-stopCh:
-				return
-			default:
-			}
-			done := player.Play(frames) // re-queue the whole clip each pass = loop
-			select {
-			case <-stopCh:
-				return
-			case <-done:
-			}
-		}
-	}()
 
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			close(stopCh)
+			unsubscribe()
 			s.sfu.RemoveSource(roomID, pid)
-			_ = player.Close()
 			s.log.Info("hold music stopped", "room", roomID)
 		})
 	}
