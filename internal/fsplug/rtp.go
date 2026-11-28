@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 
 	"github.com/pion/rtp"
 	"github.com/shridarpatil/tring/internal/media/room"
@@ -28,7 +29,10 @@ type mediaSession struct {
 	// browsers play these packets as is.
 	tsScale uint32
 
-	in    chan *rtp.Packet // inbound audio, drained by ReadRTP
+	in chan *rtp.Packet // inbound audio, drained by ReadRTP
+	// push, once set (PushTo), receives inbound audio straight from readLoop
+	// instead of in, saving a goroutine hop per packet.
+	push  atomic.Pointer[func(*rtp.Packet)]
 	dtmfC chan string
 	doneC chan struct{}
 
@@ -83,6 +87,7 @@ func (m *mediaSession) setRemote(ip string, port int) {
 
 func (m *mediaSession) readLoop() {
 	dec := &dtmfDecoder{}
+	flushed := false // queued packets handed to push once it's set
 	for {
 		buf := make([]byte, 1500)
 		n, err := m.conn.Read(buf)
@@ -103,10 +108,35 @@ func (m *mediaSession) readLoop() {
 			}
 		case m.audioPT:
 			pkt.Timestamp *= m.tsScale // wraps consistently: gaps scale, mod 2^32
+			if push := m.push.Load(); push != nil {
+				if !flushed {
+					flushed = true
+					m.flushQueued(*push) // what arrived before PushTo, in order
+				}
+				(*push)(pkt)
+				continue
+			}
 			select {
 			case m.in <- pkt:
 			default: // queue full → drop this packet (newest); fine for RTP
 			}
+		}
+	}
+}
+
+// PushTo implements room.PushSource: from now on readLoop forwards each audio
+// packet straight into the room via push instead of queueing it for a copy
+// goroutine's ReadRTP. Packets queued before go first, in order.
+func (m *mediaSession) PushTo(push func(*rtp.Packet)) { m.push.Store(&push) }
+
+// flushQueued hands every packet still queued for ReadRTP to push.
+func (m *mediaSession) flushQueued(push func(*rtp.Packet)) {
+	for {
+		select {
+		case pkt := <-m.in:
+			push(pkt)
+		default:
+			return
 		}
 	}
 }

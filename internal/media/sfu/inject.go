@@ -24,6 +24,10 @@ func (s *SFU) InjectSource(roomID room.RoomID, src room.ParticipantSource, cap w
 	if err != nil {
 		return err
 	}
+	if ps, ok := src.(room.PushSource); ok {
+		ps.PushTo(push) // it forwards from its own receive loop
+		return nil
+	}
 	go func() {
 		for {
 			pkt, err := src.ReadRTP()
