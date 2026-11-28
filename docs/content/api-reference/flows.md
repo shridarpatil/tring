@@ -319,7 +319,7 @@ EOF
 
 ### GET /v1/flows
 
-List your tenant's flows, most recently updated first. Each item includes its full `definition`.
+List your tenant's flows, most recently updated first. Each item includes its full `definition`, except for a `calls` API key, which gets every other field but not `definition`: it can hold `http_callback` headers, such as your backend's credentials.
 
 **Auth:** tenant API key or console session.
 
@@ -368,6 +368,8 @@ curl -sS "$TRING_URL/v1/flows?page=1&limit=25" \
 ### GET /v1/flows/{id}
 
 Fetch one flow.
+
+A `calls` API key gets the flow without its `definition`, as in the list.
 
 **Auth:** tenant API key or console session.
 

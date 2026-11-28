@@ -127,13 +127,20 @@ func (s *Server) resolveCredentials(ctx context.Context, token string) (uuid.UUI
 	return claims.TenantID, scope, p, true
 }
 
+// hasFullScope reports whether the caller has full access: an admin console
+// session or a 'full' API key.
+func hasFullScope(r *http.Request) bool {
+	scope, _ := r.Context().Value(scopeCtxKey).(string)
+	return scope == scopeFull
+}
+
 // RequireFullScope admits only full-access callers (admin console sessions
 // and 'full' API keys) to the admin routes it wraps; a 'calls' key or a
 // non-admin console session gets 403.
 // Mount it inside the AuthRequired group.
 func (s *Server) RequireFullScope(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if scope, _ := r.Context().Value(scopeCtxKey).(string); scope != scopeFull {
+		if !hasFullScope(r) {
 			writeError(w, http.StatusForbidden, "not permitted")
 			return
 		}

@@ -42,13 +42,14 @@ func (s *Server) invalidateFlowList(ctx context.Context, tenantID uuid.UUID) {
 // FreeSWITCH executor (Phase 3) consumes `definition` — an IVRFlowData
 // v2 graph — to drive inbound calls.
 type Flow struct {
-	ID              uuid.UUID       `json:"id"`
-	TenantID        uuid.UUID       `json:"tenant_id"`
-	Name            string          `json:"name"`
-	Description     string          `json:"description"`
-	IsActive        bool            `json:"is_active"`
-	IsOutgoingEnd   bool            `json:"is_outgoing_end"`
-	Definition      json.RawMessage `json:"definition"`
+	ID            uuid.UUID `json:"id"`
+	TenantID      uuid.UUID `json:"tenant_id"`
+	Name          string    `json:"name"`
+	Description   string    `json:"description"`
+	IsActive      bool      `json:"is_active"`
+	IsOutgoingEnd bool      `json:"is_outgoing_end"`
+	// Definition is returned to full-access callers only (see flowSummaries).
+	Definition      json.RawMessage `json:"definition,omitempty"`
 	WelcomeAudioURL string          `json:"welcome_audio_url"`
 	CreatedAt       time.Time       `json:"created_at"`
 	UpdatedAt       time.Time       `json:"updated_at"`
@@ -259,6 +260,16 @@ func (s *Server) handleListFlows(w http.ResponseWriter, r *http.Request) {
 		s.listFlowsPage(w, r, t.ID, limit, offset)
 		return
 	}
+	if !hasFullScope(r) {
+		// Uncached: the cached list carries definitions.
+		out, err := s.scanFlows(r, s.q.ListFlows, t.ID)
+		if err != nil {
+			s.writeServerError(w, r, http.StatusInternalServerError, "query failed", err)
+			return
+		}
+		writeJSON(w, http.StatusOK, pageEnvelope{Items: flowSummaries(out), Total: len(out), Limit: len(out), Offset: 0})
+		return
+	}
 
 	// Unpaged: the full per-tenant list, served as a uniform envelope and
 	// cache-aside. The list is read often (console refresh, flow dropdowns)
@@ -302,7 +313,21 @@ func (s *Server) listFlowsPage(w http.ResponseWriter, r *http.Request, tenantID 
 		s.writeServerError(w, r, http.StatusInternalServerError, "query failed", err)
 		return
 	}
+	if !hasFullScope(r) {
+		out = flowSummaries(out)
+	}
 	writeJSON(w, http.StatusOK, pageEnvelope{Items: out, Total: total, Limit: limit, Offset: offset})
+}
+
+// flowSummaries drops the definitions, for callers without full access (a
+// 'calls' API key). A definition holds http_callback node headers, often an
+// integration's credentials, and a CRM backend only needs a flow's id and
+// name to pick one.
+func flowSummaries(fs []Flow) []Flow {
+	for i := range fs {
+		fs[i].Definition = nil
+	}
+	return fs
 }
 
 // scanFlows runs a flow-listing query and scans every row into a non-nil slice.
@@ -339,6 +364,9 @@ func (s *Server) handleGetFlow(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "query failed")
 		return
+	}
+	if !hasFullScope(r) {
+		f.Definition = nil // see flowSummaries
 	}
 	writeJSON(w, http.StatusOK, f)
 }
