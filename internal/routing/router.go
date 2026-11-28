@@ -3,11 +3,13 @@ package routing
 import (
 	"context"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/shridarpatil/tring/internal/cache"
 	"github.com/shridarpatil/tring/internal/events"
 	"github.com/shridarpatil/tring/internal/presence"
+	"github.com/shridarpatil/tring/internal/queuekeys"
 )
 
 // Router owns the transport-agnostic queue/ring discipline both planes share:
@@ -23,14 +25,28 @@ type Router struct {
 	cache   *cache.Cache
 	events  events.Sink
 	log     *slog.Logger
+
+	// depthEvery throttles the hold-tick depth refresh (refreshDepth) per
+	// tenant/team/source; depthAt is when each last published.
+	depthEvery time.Duration
+	depthMu    sync.Mutex
+	depthAt    map[string]time.Time
 }
+
+// depthRefreshEvery is how often waiting callers re-publish a team's queue
+// depth, a quarter of its key TTL so the dashboard never blanks mid-hold.
+// Every waiter used to publish on each hold tick: with 300 callers queued that
+// was ~1200 Redis LLEN+SET and dashboard events per second for one unchanged
+// number, ~14% of the gateway's CPU in a profile.
+const depthRefreshEvery = queuekeys.DepthTTL / 4
 
 // NewRouter builds a Router from the shared backends (Redis or in-memory).
 func NewRouter(q Queue, res Reservations, rr RRCounter, pres *presence.Store, c *cache.Cache, pub events.Sink, log *slog.Logger) *Router {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Router{queue: q, reserve: res, rr: rr, pres: pres, cache: c, events: pub, log: log.With("component", "routing")}
+	return &Router{queue: q, reserve: res, rr: rr, pres: pres, cache: c, events: pub, log: log.With("component", "routing"),
+		depthEvery: depthRefreshEvery, depthAt: map[string]time.Time{}}
 }
 
 // RouteConfig is the per-call routing parameters (from the team config + node).
@@ -97,7 +113,7 @@ func (r *Router) Run(ctx context.Context, cfg RouteConfig, candidates func(conte
 		return ok && ex.Exhausted()
 	}
 	holdReady := func() bool {
-		r.publishDepth(ctx, cfg)
+		r.refreshDepth(ctx, cfg)
 		if time.Now().After(deadline) || ctx.Err() != nil || exhausted() {
 			return true
 		}
@@ -265,6 +281,27 @@ func (r *Router) recheck(ctx context.Context, cfg RouteConfig, candidates func(c
 		}
 	}
 	return ok
+}
+
+// refreshDepth is publishDepth for the hold tick: at most once per depthEvery
+// per tenant/team/source across all waiters. Joins, leaves and rings call
+// publishDepth directly, so the published depth still changes immediately;
+// this only keeps the key alive (and catches a missed change) while callers
+// hold.
+func (r *Router) refreshDepth(ctx context.Context, cfg RouteConfig) {
+	if cfg.Team == "" || cfg.Source == "" {
+		return
+	}
+	key := cfg.TenantID + "\x00" + cfg.Team + "\x00" + cfg.Source
+	now := time.Now()
+	r.depthMu.Lock()
+	if now.Sub(r.depthAt[key]) < r.depthEvery {
+		r.depthMu.Unlock()
+		return
+	}
+	r.depthAt[key] = now
+	r.depthMu.Unlock()
+	r.publishDepth(ctx, cfg)
 }
 
 func (r *Router) publishDepth(ctx context.Context, cfg RouteConfig) {
