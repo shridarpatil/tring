@@ -115,6 +115,11 @@ type Config struct {
 	// socket connects (internal/flowstore implements it). nil → the agent is
 	// told nothing and the SDK shows plain Online.
 	Availability AvailabilityResolver
+	// AgentDirectory resolves an agent's user id by SIP username
+	// (internal/callcdr implements it). Every agent token on /rtc is checked
+	// against it, so a deleted or renamed agent's unexpired token can't
+	// reconnect or join a call. nil (no DB) → not checked.
+	AgentDirectory AgentDirectory
 	// NumberMask reports whether an agent sees client numbers masked
 	// (tenants.mask_numbers_*; internal/flowstore implements it). nil → never
 	// masked.
@@ -125,6 +130,12 @@ type Config struct {
 // NumberMaskResolver reports whether the agent behind sip sees masked numbers.
 type NumberMaskResolver interface {
 	MaskNumbers(ctx context.Context, tenantID uuid.UUID, sip string) (bool, error)
+}
+
+// AgentDirectory resolves the user id behind an agent's SIP username, uuid.Nil
+// when there is no such user.
+type AgentDirectory interface {
+	AgentID(ctx context.Context, tenantID uuid.UUID, sip string) (uuid.UUID, error)
 }
 
 // AvailabilityResolver reads an agent's available_for_calls by SIP username.
@@ -370,6 +381,10 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	princ, err := validatePrincipal(raw, s.cfg.JWTSecret)
 	if err != nil {
 		http.Error(w, `{"error":"invalid or missing token"}`, http.StatusUnauthorized)
+		return
+	}
+	if code := s.checkAgent(r.Context(), princ); code != 0 {
+		http.Error(w, `{"error":"agent not available"}`, code)
 		return
 	}
 	tenant := princ.tenant.String()

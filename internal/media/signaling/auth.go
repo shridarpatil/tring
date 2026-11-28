@@ -1,6 +1,8 @@
 package signaling
 
 import (
+	"context"
+	"net/http"
 	"time"
 
 	"github.com/google/uuid"
@@ -30,14 +32,14 @@ type principal struct {
 	isSupervisor bool      // supervisor: joins a live call read/whisper/barge
 	room         string    // supervisor: the token-pinned room name (un-namespaced)
 	name         string    // supervisor: display name for the agent indicator
-	userID       string    // supervisor: the audited console user id (JWT subject)
+	userID       string    // agent: their user id; supervisor: the audited console user id (JWT subject)
 }
 
 // validatePrincipal accepts an agent, supervisor or visitor token and returns
 // a unified principal.
 func validatePrincipal(raw string, secret []byte) (*principal, error) {
 	if c, err := authtoken.ParseAgent(raw, secret); err == nil {
-		return &principal{tenant: c.TenantID, sip: c.SipUsername}, nil
+		return &principal{tenant: c.TenantID, sip: c.SipUsername, userID: c.Subject}, nil
 	}
 	if c, err := authtoken.ParseSupervisor(raw, secret); err == nil {
 		return &principal{tenant: c.TenantID, isSupervisor: true, room: c.Room, name: c.Name, jti: c.ID, userID: c.Subject, exp: c.ExpiresAt.Time}, nil
@@ -47,4 +49,29 @@ func validatePrincipal(raw string, secret []byte) (*principal, error) {
 		return nil, err
 	}
 	return &principal{tenant: c.TenantID, isVisitor: true, flowID: c.FlowID, clientRef: c.ClientRef, jti: c.ID, exp: c.ExpiresAt.Time}, nil
+}
+
+// checkAgent confirms an agent token still names a current user, and the same
+// one: deleting a user or renaming their SIP username kicks their socket, and
+// this stops the token, still valid for its remaining minutes, from coming
+// back. It runs on every /rtc connect, so it covers both the presence socket
+// and a call join. Returns 0 when allowed, else the HTTP status to refuse with:
+// 401 for a missing or different user, 503 when the lookup fails (fail closed;
+// the SDK retries). Visitors and supervisors aren't agents. Dev tokens carry no
+// user, so they skip it.
+func (s *Server) checkAgent(ctx context.Context, p *principal) int {
+	if p.isVisitor || p.isSupervisor || s.cfg.AgentDirectory == nil || s.cfg.DevTokens {
+		return 0
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	id, err := s.cfg.AgentDirectory.AgentID(ctx, p.tenant, p.sip)
+	if err != nil {
+		s.log.Warn("rtc: agent lookup failed", "tenant", p.tenant, "sip", p.sip, "err", err)
+		return http.StatusServiceUnavailable
+	}
+	if id == uuid.Nil || id.String() != p.userID {
+		return http.StatusUnauthorized
+	}
+	return 0
 }
