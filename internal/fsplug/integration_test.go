@@ -108,9 +108,12 @@ func TestCarrierCallRelaysG711(t *testing.T) {
 	fsMedia := &net.UDPAddr{IP: net.ParseIP(fsIP), Port: fsPort}
 
 	// Both FreeSWITCH legs (carrier and plug) run PCMU: nothing to transcode.
-	// `show channels` reads FreeSWITCH's own DB, written asynchronously, so poll.
+	// `show channels` reads FreeSWITCH's own DB, written asynchronously: a
+	// channel's row is inserted when it's created and its codecs are filled in
+	// by a later update, so poll until both legs have them, not just until both
+	// rows exist.
 	var chans []fsChannel
-	for deadline := time.Now().Add(3 * time.Second); len(chans) < 2 && time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+	for deadline := time.Now().Add(3 * time.Second); !codecsKnown(chans) && time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
 		chans = fsChannels(ctx, t, esl)
 	}
 	if len(chans) < 2 {
@@ -209,6 +212,19 @@ type fsChannel struct {
 	Name       string `json:"name"`
 	ReadCodec  string `json:"read_codec"`
 	WriteCodec string `json:"write_codec"`
+}
+
+// codecsKnown reports whether both legs are listed with their codecs filled in.
+func codecsKnown(chans []fsChannel) bool {
+	if len(chans) < 2 {
+		return false
+	}
+	for _, c := range chans {
+		if c.ReadCodec == "" || c.WriteCodec == "" {
+			return false
+		}
+	}
+	return true
 }
 
 // fsChannels lists FreeSWITCH's live channels.
