@@ -13,6 +13,7 @@ import (
 	"github.com/gobwas/ws/wsutil"
 	"github.com/golang-jwt/jwt/v5"
 
+	"github.com/shridarpatil/tring/internal/authtoken"
 	"github.com/shridarpatil/tring/internal/media/room"
 	"github.com/shridarpatil/tring/internal/media/sfu"
 )
@@ -22,7 +23,7 @@ func (h *callHarness) dialAs(sip string) net.Conn {
 	h.t.Helper()
 	tok, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
 		"tenant": h.tenant.String(), "sip_user": sip,
-		"iss": jwtIssuer, "aud": agentAudience,
+		"iss": authtoken.Issuer, "aud": authtoken.AudAgent,
 		"exp": time.Now().Add(time.Hour).Unix(),
 	}).SignedString([]byte(testControlSecret))
 	if err != nil {

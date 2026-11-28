@@ -17,6 +17,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 
+	"github.com/shridarpatil/tring/internal/authtoken"
 	"github.com/shridarpatil/tring/internal/trunkselect"
 )
 
@@ -51,7 +52,7 @@ func (h *callHarness) dial() net.Conn {
 	h.t.Helper()
 	tok, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
 		"tenant": h.tenant.String(), "sip_user": "alice",
-		"iss": jwtIssuer, "aud": agentAudience,
+		"iss": authtoken.Issuer, "aud": authtoken.AudAgent,
 		"exp": time.Now().Add(time.Hour).Unix(),
 	}).SignedString([]byte(testControlSecret))
 	if err != nil {
@@ -208,7 +209,7 @@ func TestControlCall(t *testing.T) {
 	ctl := h.srv.ControlHandler()
 	post := func(body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, "/control/call", strings.NewReader(body))
-		req.Header.Set("Authorization", "Bearer "+controlToken(t, controlAudience, h.tenant, time.Minute))
+		req.Header.Set("Authorization", "Bearer "+controlToken(t, authtoken.AudControl, h.tenant, time.Minute))
 		rec := httptest.NewRecorder()
 		ctl.ServeHTTP(rec, req)
 		return rec

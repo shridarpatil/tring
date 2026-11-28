@@ -9,6 +9,8 @@ import (
 
 	"github.com/gobwas/ws/wsutil"
 	"github.com/google/uuid"
+
+	"github.com/shridarpatil/tring/internal/authtoken"
 )
 
 // A kick (the api renamed the agent's SIP username) closes their presence
@@ -19,7 +21,7 @@ func TestControlAgentKick(t *testing.T) {
 	ctl := h.srv.ControlHandler()
 	post := func(tenant uuid.UUID, body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, "/control/agent-kick", strings.NewReader(body))
-		req.Header.Set("Authorization", "Bearer "+controlToken(t, controlAudience, tenant, time.Minute))
+		req.Header.Set("Authorization", "Bearer "+controlToken(t, authtoken.AudControl, tenant, time.Minute))
 		rec := httptest.NewRecorder()
 		ctl.ServeHTTP(rec, req)
 		return rec

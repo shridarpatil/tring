@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/pion/rtp"
+	"github.com/shridarpatil/tring/internal/authtoken"
 	"github.com/shridarpatil/tring/internal/campaign"
 	"github.com/shridarpatil/tring/internal/ivr"
 	"github.com/shridarpatil/tring/internal/media/room"
@@ -265,7 +266,7 @@ func TestCampaignControlReplayDoesNotRedial(t *testing.T) {
 	audio := campaignAudioFixture(t, "0.1")
 	s, m, o := campaignFixture(t, newConnectLeg("campaign-customer"), audio)
 	tenant := uuid.New()
-	token := controlToken(t, controlAudience, tenant, time.Minute)
+	token := controlToken(t, authtoken.AudControl, tenant, time.Minute)
 	for range 2 {
 		r := httptest.NewRequest("POST", "/control/campaign", strings.NewReader(`{"attempt_id":"`+m.a.ID.String()+`"}`))
 		r.Header.Set("Authorization", "Bearer "+token)

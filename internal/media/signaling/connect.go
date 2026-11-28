@@ -16,9 +16,9 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 
+	"github.com/shridarpatil/tring/internal/authtoken"
 	"github.com/shridarpatil/tring/internal/dial"
 	"github.com/shridarpatil/tring/internal/logging"
 	"github.com/shridarpatil/tring/internal/media/room"
@@ -171,16 +171,6 @@ func closed(ch <-chan struct{}) bool {
 	}
 }
 
-// controlAudience is the audience of the API's tokens for the control
-// endpoints (internal/api mints them per request, signed with the shared JWT
-// secret).
-const controlAudience = "tring.control"
-
-type controlClaims struct {
-	TenantID uuid.UUID `json:"tenant"`
-	jwt.RegisteredClaims
-}
-
 // ControlHandler serves the API-only control endpoints. cmd/tring serves it
 // on its own loopback listener (gateway_control_addr), never on the public one.
 func (s *Server) ControlHandler() http.Handler {
@@ -305,18 +295,13 @@ func (s *Server) handleControlAgentKick(w http.ResponseWriter, r *http.Request) 
 // controlTenant authenticates a control request by the API's token and returns
 // its tenant, or answers 401.
 func (s *Server) controlTenant(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
-	var c controlClaims
 	raw := bearer(r)
 	if raw == "" {
 		controlError(w, http.StatusUnauthorized, "missing token")
 		return uuid.Nil, false
 	}
-	if _, err := jwt.ParseWithClaims(raw, &c, hmacKey(s.cfg.JWTSecret),
-		jwt.WithIssuer(jwtIssuer),
-		jwt.WithAudience(controlAudience),
-		jwt.WithValidMethods([]string{"HS256"}),
-		jwt.WithExpirationRequired(),
-	); err != nil {
+	c, err := authtoken.ParseControl(raw, s.cfg.JWTSecret)
+	if err != nil {
 		controlError(w, http.StatusUnauthorized, "invalid token")
 		return uuid.Nil, false
 	}

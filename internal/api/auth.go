@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/shridarpatil/tring/internal/authtoken"
 )
 
 type ctxKey int
@@ -15,7 +17,7 @@ const (
 	tenantCtxKey ctxKey = iota
 	agentCtxKey
 	scopeCtxKey
-	consoleCtxKey   // *ConsoleClaims, set by ConsoleAuthRequired
+	consoleCtxKey   // *authtoken.Console, set by ConsoleAuthRequired
 	principalCtxKey // *Principal, set for console sessions
 )
 
@@ -184,8 +186,8 @@ func (s *Server) AgentAuthRequired(next http.Handler) http.Handler {
 	})
 }
 
-func agentFromCtx(ctx context.Context) *AgentClaims {
-	if c, ok := ctx.Value(agentCtxKey).(*AgentClaims); ok {
+func agentFromCtx(ctx context.Context) *authtoken.Agent {
+	if c, ok := ctx.Value(agentCtxKey).(*authtoken.Agent); ok {
 		return c
 	}
 	return nil

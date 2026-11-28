@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/shridarpatil/tring/internal/authtoken"
 	"github.com/shridarpatil/tring/internal/media/ivrdrive"
 	"github.com/shridarpatil/tring/internal/media/room"
 	"github.com/shridarpatil/tring/internal/media/sfu"
@@ -393,7 +394,7 @@ func TestWrapUpDoneControl(t *testing.T) {
 	ctl := h.srv.ControlHandler()
 	post := func(tn uuid.UUID, body string) int {
 		req := httptest.NewRequest(http.MethodPost, "/control/wrap-up-done", strings.NewReader(body))
-		req.Header.Set("Authorization", "Bearer "+controlToken(t, controlAudience, tn, time.Minute))
+		req.Header.Set("Authorization", "Bearer "+controlToken(t, authtoken.AudControl, tn, time.Minute))
 		rec := httptest.NewRecorder()
 		ctl.ServeHTTP(rec, req)
 		return rec.Code
@@ -550,7 +551,7 @@ func TestClickToCallEndsWrapUp(t *testing.T) {
 	h.readUntil(h.pres, msgWrapUp)
 
 	req := httptest.NewRequest(http.MethodPost, "/control/call", strings.NewReader(`{"agent_sip":"alice","to":"9812345678","agent_label":"Lead 42"}`))
-	req.Header.Set("Authorization", "Bearer "+controlToken(t, controlAudience, h.tenant, time.Minute))
+	req.Header.Set("Authorization", "Bearer "+controlToken(t, authtoken.AudControl, h.tenant, time.Minute))
 	rec := httptest.NewRecorder()
 	h.srv.ControlHandler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusCreated {
