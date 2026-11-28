@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"github.com/shridarpatil/tring/internal/audiopath"
 	"github.com/shridarpatil/tring/internal/events"
 	"github.com/shridarpatil/tring/internal/flowstore"
 	"github.com/shridarpatil/tring/internal/ivr"
@@ -125,6 +126,10 @@ func (s *Server) handleCreateTeam(w http.ResponseWriter, r *http.Request) {
 	if req.MohSound == "" {
 		req.MohSound = "local_stream://moh"
 	}
+	if !s.validMohSound(t.ID, req.MohSound) {
+		writeError(w, http.StatusBadRequest, "moh_sound must be a stream URL or one of this tenant's sounds")
+		return
+	}
 
 	if !validWrapUpSeconds(&req.WrapUpSeconds) {
 		writeError(w, http.StatusBadRequest, "wrap_up_seconds must be 0-600")
@@ -217,6 +222,10 @@ func (s *Server) handlePatchTeam(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Strategy != nil && !teamStrategies[*req.Strategy] {
 		writeError(w, http.StatusBadRequest, "strategy must be ring_all|round_robin|sequential|longest_wait")
+		return
+	}
+	if req.MohSound != nil && !s.validMohSound(t.ID, *req.MohSound) {
+		writeError(w, http.StatusBadRequest, "moh_sound must be a stream URL or one of this tenant's sounds")
 		return
 	}
 	if !validWrapUpSeconds(req.WrapUpSeconds) {
@@ -440,4 +449,15 @@ func isUniqueViolation(err error) bool {
 func isForeignKeyViolation(err error) bool {
 	var pgErr *pgconn.PgError
 	return errors.As(err, &pgErr) && pgErr.Code == "23503"
+}
+
+// validMohSound reports whether a team's hold music is one the tenant may use:
+// empty, a stream URL (played as silence by the gateway, which has no stream
+// player), or one of the tenant's own sounds.
+func (s *Server) validMohSound(tenant uuid.UUID, moh string) bool {
+	if moh == "" || audiopath.IsStream(moh) {
+		return true
+	}
+	_, err := audiopath.Resolve(s.audioDir, tenant, moh)
+	return err == nil
 }

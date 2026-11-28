@@ -3,11 +3,12 @@ package signaling
 import (
 	"context"
 	"os"
-	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
+
+	"github.com/shridarpatil/tring/internal/audiopath"
 	"github.com/shridarpatil/tring/internal/media/prompt"
 	"github.com/shridarpatil/tring/internal/media/room"
 )
@@ -40,13 +41,17 @@ type g711Key struct {
 	size  int64
 }
 
-// loadAudio loads an audio file under dir as frames in codec c: Opus packets
-// straight from the Ogg file, or G.711 frames decoded once through the cache.
-// file may be an absolute sound-library path (<dir>/<tenant>/<uuid>.ogg) or a
-// relative custom path; either way the open is confined to dir (no traversal
-// out). Shared by IVR prompts, hold music and the transfer messages.
-func loadAudio(cache *g711Cache, dir, file string, c room.Codec) ([][]byte, error) {
-	path := filepath.Join(dir, filepath.Clean("/"+strings.TrimPrefix(file, dir)))
+// loadAudio loads one of tenant's audio files under dir as frames in codec c:
+// Opus packets straight from the Ogg file, or G.711 frames decoded once through
+// the cache. file is a stored reference (flow audio_file, hold music, …), which
+// tenants write, so it must resolve to the tenant's own sounds or the shared
+// TTS cache (audiopath.Resolve). Shared by IVR prompts, hold music, campaigns
+// and the transfer messages.
+func loadAudio(cache *g711Cache, dir string, tenant uuid.UUID, file string, c room.Codec) ([][]byte, error) {
+	path, err := audiopath.Resolve(dir, tenant, file)
+	if err != nil {
+		return nil, err
+	}
 	if !c.G711() {
 		f, err := os.Open(path)
 		if err != nil {

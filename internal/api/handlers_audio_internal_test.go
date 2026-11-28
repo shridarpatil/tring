@@ -1,52 +1,51 @@
 package api
 
 import (
-	"path/filepath"
-	"strings"
+	"encoding/json"
 	"testing"
 
 	"github.com/google/uuid"
 )
 
-func TestPreviewDiskPathConfinement(t *testing.T) {
+// Saves reject audio the tenant may not play; which paths those are is
+// audiopath's job (and tested there), so these only check the wiring.
+func TestFlowAndTeamAudioChecks(t *testing.T) {
 	s := &Server{audioDir: "/disk"}
-	root := filepath.Clean("/disk")
-	own := uuid.MustParse("11111111-1111-1111-1111-111111111111")
-	other := "22222222-2222-2222-2222-222222222222"
-
-	cases := []struct {
-		name   string
-		path   string
-		wantOK bool
-		want   string // exact disk path when relevant
-	}{
-		{"own asset", "/disk/" + own.String() + "/x.ogg", true, "/disk/" + own.String() + "/x.ogg"},
-		{"tts", "/disk/tts/abc.ogg", true, "/disk/tts/abc.ogg"},
-		{"other tenant", "/disk/" + other + "/x.ogg", false, ""},
-		{"other tenant via traversal", "/disk/" + own.String() + "/../" + other + "/x.ogg", false, ""},
-		{"traversal out", "/disk/../../../etc/passwd", false, ""},
-		{"abs-escape", "/etc/passwd", false, ""},
-		{"audio dir root", "/disk/x.ogg", false, ""},
-		{"stream-url", "local_stream://moh", false, ""},
-		{"http-url", "http://evil/x.ogg", false, ""},
-		{"empty", "", false, ""},
+	own := uuid.New()
+	other := uuid.New().String()
+	flow := func(key, ref string) json.RawMessage {
+		b, _ := json.Marshal(map[string]any{"nodes": []any{
+			map[string]any{"id": "start", "type": "start"},
+			map[string]any{"id": "n1", "type": "menu", "config": map[string]any{key: ref}},
+		}})
+		return b
 	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			got, ok := s.previewDiskPath(own, c.path)
-			if ok != c.wantOK {
-				t.Fatalf("ok = %v, want %v (got %q)", ok, c.wantOK, got)
+
+	for _, ref := range []string{"/disk/" + own.String() + "/x.ogg", own.String() + "/x.ogg", "/disk/tts/abc.ogg", ""} {
+		for _, key := range []string{"audio_file", "invalid_audio_file"} {
+			if err := s.checkFlowAudio(own, flow(key, ref)); err != nil {
+				t.Errorf("%s=%q rejected: %v", key, ref, err)
 			}
-			if !ok {
-				return
+		}
+		if !s.validMohSound(own, ref) {
+			t.Errorf("moh_sound %q rejected", ref)
+		}
+	}
+	for _, ref := range []string{"/disk/" + other + "/x.ogg", other + "/x.ogg", "/etc/passwd", "../x.ogg", "/disk/x.ogg"} {
+		for _, key := range []string{"audio_file", "invalid_audio_file"} {
+			if err := s.checkFlowAudio(own, flow(key, ref)); err == nil {
+				t.Errorf("%s=%q accepted", key, ref)
 			}
-			if got != c.want {
-				t.Fatalf("path = %q, want %q", got, c.want)
-			}
-			// Belt-and-suspenders: the result must never escape audioDir.
-			if got != root && !strings.HasPrefix(got, root+string(filepath.Separator)) {
-				t.Fatalf("path %q escaped audioDir %q", got, root)
-			}
-		})
+		}
+		if s.validMohSound(own, ref) {
+			t.Errorf("moh_sound %q accepted", ref)
+		}
+	}
+	// Prompts can't be streams; team hold music may be (played as silence).
+	if err := s.checkFlowAudio(own, flow("audio_file", "local_stream://moh")); err == nil {
+		t.Error("stream URL accepted as a prompt")
+	}
+	if !s.validMohSound(own, "local_stream://moh") {
+		t.Error("stream URL rejected as hold music")
 	}
 }

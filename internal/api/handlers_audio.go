@@ -15,6 +15,8 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+
+	"github.com/shridarpatil/tring/internal/audiopath"
 )
 
 // ---- Audio library ------------------------------------------------------
@@ -250,13 +252,13 @@ func (s *Server) handleGetAudioFile(w http.ResponseWriter, r *http.Request) {
 
 // handlePreviewAudio streams a sound by its stored file_path (the value held in a
 // flow node's audio_file / a tenant's hold_music) so the console can play it —
-// including TTS-rendered prompts that aren't sound-library assets. The path is
-// confined to the audio dir (no traversal); stream URLs (local_stream://…) and
-// anything outside the dir are rejected.
+// including TTS-rendered prompts that aren't sound-library assets. Only the
+// tenant's own sounds and the shared TTS cache resolve (audiopath.Resolve);
+// stream URLs and anything else are rejected.
 func (s *Server) handlePreviewAudio(w http.ResponseWriter, r *http.Request) {
 	t := tenantFromCtx(r.Context())
-	disk, ok := s.previewDiskPath(t.ID, r.URL.Query().Get("path"))
-	if !ok {
+	disk, err := audiopath.Resolve(s.audioDir, t.ID, r.URL.Query().Get("path"))
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "not a previewable sound path")
 		return
 	}
@@ -265,26 +267,6 @@ func (s *Server) handlePreviewAudio(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.ServeFile(w, r, disk)
-}
-
-// previewDiskPath maps an untrusted file_path query param to a local disk path,
-// CONFINED to audioDir. Clean("/"+rel) anchors at root so any "../" is dropped
-// before the join, so the result can't escape audioDir (same guard as the pion
-// filePrompts loader). It must also sit in the caller's own tenant dir
-// (audioDir/<tenant>/…, where uploads go) or the shared TTS cache
-// (audioDir/tts/<sha256>.ogg, content-addressed, so a name reveals nothing the
-// caller doesn't already know). Returns ok=false for empty / stream-URL paths
-// and for anything else, including another tenant's sounds.
-func (s *Server) previewDiskPath(tenantID uuid.UUID, filePath string) (string, bool) {
-	if filePath == "" || s.audioDir == "" || strings.Contains(filePath, "://") {
-		return "", false
-	}
-	rel := filepath.Clean("/" + strings.TrimPrefix(filePath, s.audioDir))
-	top, _, _ := strings.Cut(strings.TrimPrefix(rel, "/"), "/")
-	if top != tenantID.String() && top != ttsSubdir {
-		return "", false
-	}
-	return filepath.Join(s.audioDir, rel), true
 }
 
 func (s *Server) handleDeleteAudio(w http.ResponseWriter, r *http.Request) {

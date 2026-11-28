@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http/httptest"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -54,7 +55,12 @@ func campaignAudioFixture(t *testing.T, seconds string) string {
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		t.Skip("ffmpeg required")
 	}
-	path := filepath.Join(t.TempDir(), "message.ogg")
+	// In the shared TTS cache, which every tenant may play: the tests run each
+	// attempt under a fresh tenant.
+	path := filepath.Join(t.TempDir(), "tts", "message.ogg")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if out, err := exec.Command("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", seconds, "-c:a", "libopus", "-frame_duration", "20", path).CombinedOutput(); err != nil {
 		t.Fatalf("audio fixture: %v %s", err, out)
 	}
@@ -70,7 +76,7 @@ func campaignFixture(t *testing.T, leg connectLeg, audio string) (*Server, *camp
 	s.cfg.Trunks = trunks
 	m := &campaignMemory{done: make(chan string, 1), a: campaign.Attempt{ID: uuid.New(), CampaignID: uuid.New(), Phone: "+919876543210", Payload: campaign.Payload{Config: campaign.Config{CallerID: "+912240000000", RingSeconds: 5, MaxSeconds: 10}, Prepared: campaign.Prepared{AudioFile: audio}}}}
 	s.cfg.Campaigns = m
-	s.cfg.AudioDir = filepath.Dir(audio)
+	s.cfg.AudioDir = filepath.Dir(filepath.Dir(audio))
 	return s, m, o
 }
 func TestCampaignPlaysOnlyAfterAnswerAndCloses(t *testing.T) {
@@ -203,7 +209,7 @@ func TestCampaignIVRFeedbackDoesNotBecomeAgentRecording(t *testing.T) {
 		return nil
 	}
 	h, m := agentCampaignHarness(t, []string{"alice"}, leg)
-	h.srv.cfg.AudioDir = filepath.Dir(audio)
+	h.srv.cfg.AudioDir = filepath.Dir(filepath.Dir(audio))
 	m.a.Payload.Config.Type = "ivr"
 	m.a.Payload.Prepared = campaign.Prepared{Flow: &ivr.Flow{
 		EntryNode: "greeting",

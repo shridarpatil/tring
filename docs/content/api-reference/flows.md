@@ -277,7 +277,7 @@ Create a flow.
 | `definition` | object | no | The flow graph. Default: an empty graph with `entry_node: ""`, which you must fill in before it can run. |
 | `welcome_audio_url` | string | no | Default `""`. |
 
-`definition` is stored as sent, apart from the TTS pre-rendering above. It is **not** validated on save: a missing node or a typo in a `condition` only shows up when the flow runs. Run the [simulator](#post-v1flowsidsimulate) after every change.
+`definition` is stored as sent, apart from the TTS pre-rendering above. It is **not** otherwise validated on save, except that every `audio_file` and `invalid_audio_file` must be one of your own sounds or a synthesized prompt (else `400`): a missing node or a typo in a `condition` only shows up when the flow runs. Run the [simulator](#post-v1flowsidsimulate) after every change.
 
 ```bash
 curl -sS -X POST "$TRING_URL/v1/flows" \

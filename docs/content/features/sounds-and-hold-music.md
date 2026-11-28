@@ -30,6 +30,8 @@ If ffmpeg is missing, the original file is stored as-is and will **not** play on
 
 The response includes the sound's `file_path`. That value is what goes into a flow node's `audio_file`, the tenant's `hold_music` and a team's `moh_sound`.
 
+A tenant can only use its own sounds (files under `TRING_AUDIO_DIR/<tenant-id>/`) and prompts synthesized from text. Saving a flow or team that points anywhere else fails with `400`, and the gateway won't play such a path either. A team's `moh_sound` may also be a stream URL such as `local_stream://moh`, which plays as silence.
+
 | Endpoint | What it does |
 |---|---|
 | `GET /v1/audio` | List sounds. |
