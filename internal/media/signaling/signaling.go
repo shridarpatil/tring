@@ -209,11 +209,12 @@ type CallLog interface {
 
 // Server is the /rtc signaling surface.
 type Server struct {
-	cfg   Config
-	sfu   *sfu.SFU
-	rooms *room.Manager
-	log   *slog.Logger
-	g711  g711Cache // prompts/hold music decoded for phone rooms (audio.go)
+	cfg       Config
+	sfu       *sfu.SFU
+	rooms     *room.Manager
+	log       *slog.Logger
+	g711      g711Cache   // prompts/hold music decoded for phone rooms (audio.go)
+	holdMusic holdStreams // one shared paced stream per hold-music clip (holdstream.go)
 
 	// joinTimeout bounds the wait for a socket's first message (defaultJoinTimeout;
 	// a field so tests can shorten it without racing live handlers).

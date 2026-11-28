@@ -20,13 +20,37 @@ import (
 // errors/closes. cap is the source's codec (e.g. Opus 48k stereo); kind is
 // derived from it. The returned ParticipantID is the source's id.
 func (s *SFU) InjectSource(roomID room.RoomID, src room.ParticipantSource, cap webrtc.RTPCodecCapability) error {
+	push, err := s.InjectPush(roomID, src.ID(), cap)
+	if err != nil {
+		return err
+	}
+	go func() {
+		for {
+			pkt, err := src.ReadRTP()
+			if err != nil {
+				s.log.Debug("injected source read ended", "participant", src.ID(), "err", err)
+				return
+			}
+			push(pkt)
+		}
+	}()
+	return nil
+}
+
+// InjectPush is InjectSource without the copy loop: it publishes pid into the
+// room and returns the function that forwards one packet to every subscriber
+// and sink. The caller paces it, which lets one goroutine feed many rooms (the
+// shared hold-music stream) instead of one copy loop per room. push never
+// mutates pkt, so the same packet may be pushed into several rooms. Tear down
+// with RemoveSource.
+func (s *SFU) InjectPush(roomID room.RoomID, pid room.ParticipantID, cap webrtc.RTPCodecCapability) (func(*rtp.Packet), error) {
 	kind := webrtc.RTPCodecTypeAudio
 	if isVideoMime(cap.MimeType) {
 		kind = webrtc.RTPCodecTypeVideo
 	}
-	track, err := webrtc.NewTrackLocalStaticRTP(cap, "t-"+uuid.NewString(), string(src.ID()))
+	track, err := webrtc.NewTrackLocalStaticRTP(cap, "t-"+uuid.NewString(), string(pid))
 	if err != nil {
-		return fmt.Errorf("inject track: %w", err)
+		return nil, fmt.Errorf("inject track: %w", err)
 	}
 
 	s.mu.Lock()
@@ -39,42 +63,33 @@ func (s *SFU) InjectSource(roomID room.RoomID, src room.ParticipantSource, cap w
 		}
 		s.rooms[roomID] = r
 	}
-	pub := r.pubs[src.ID()]
+	pub := r.pubs[pid]
 	if pub == nil {
 		pub = &publication{tracks: make(map[webrtc.RTPCodecType]*webrtc.TrackLocalStaticRTP)}
-		r.pubs[src.ID()] = pub
+		r.pubs[pid] = pub
 	}
 	pub.tracks[kind] = track
 	others := make([]*Peer, 0, len(r.peers))
 	for opid, q := range r.peers {
-		if opid != src.ID() {
+		if opid != pid {
 			others = append(others, q)
 		}
 	}
 	// Ports (phone/WhatsApp legs) must hear injected sources too — the IVR voice
 	// playing to a phone caller rides exactly this path.
-	s.attachPortsLocked(r, src.ID(), pub)
+	s.attachPortsLocked(r, pid, pub)
 	s.mu.Unlock()
 
-	s.log.Info("source injected", "room", roomID, "participant", src.ID(), "codec", cap.MimeType)
+	s.log.Info("source injected", "room", roomID, "participant", pid, "codec", cap.MimeType)
 	for _, q := range others {
 		q.Negotiate() // subscribe existing peers to the injected source
 	}
-
-	go func() {
-		for {
-			pkt, err := src.ReadRTP()
-			if err != nil {
-				s.log.Debug("injected source read ended", "participant", src.ID(), "err", err)
-				return
-			}
-			// Ignored, as in onPublish's copy loop: one broken subscriber's
-			// error must not stop the source reaching everyone else.
-			_ = track.WriteRTP(pkt)
-			teeSinks(pub, src.ID(), pkt)
-		}
-	}()
-	return nil
+	return func(pkt *rtp.Packet) {
+		// Ignored, as in onPublish's copy loop: one broken subscriber's error
+		// must not stop the source reaching everyone else.
+		_ = track.WriteRTP(pkt)
+		teeSinks(pub, pid, pkt)
+	}, nil
 }
 
 // RemoveSource tears down an injected source: drops its publication and removes
