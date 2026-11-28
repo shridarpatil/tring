@@ -7,6 +7,8 @@ import (
 	"slices"
 
 	"github.com/google/uuid"
+
+	"github.com/shridarpatil/tring/internal/authtoken"
 )
 
 // scopeSelf is the scope of a non-admin console session. Every pre-existing
@@ -65,7 +67,7 @@ func principalFromCtx(ctx context.Context) *Principal {
 // tenant, or one whose login was removed (password_hash NULL) gets
 // pgx.ErrNoRows, and a token minted before the user's last credential change
 // (session_epoch bump) gets errStaleSession. Callers fail closed on any error.
-func (s *Server) loadPrincipal(ctx context.Context, c *ConsoleClaims) (*Principal, error) {
+func (s *Server) loadPrincipal(ctx context.Context, c *authtoken.Console) (*Principal, error) {
 	userID, err := uuid.Parse(c.Subject)
 	if err != nil {
 		return nil, err

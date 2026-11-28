@@ -58,6 +58,7 @@ func (s *Server) startIVR(roomID room.RoomID, flowID, callerRef string, vars map
 	driver := ivrdrive.New(ivrdrive.Config{
 		Prompts: &filePrompts{
 			dir:       s.cfg.AudioDir,
+			tenant:    roomTenant(roomID),
 			player:    player,
 			codec:     codec,
 			g711:      &s.g711,
@@ -171,6 +172,7 @@ func (s *Server) stopIVR(roomID room.RoomID) {
 // the room's codec, caching decoded frames so a repeated prompt isn't re-read.
 type filePrompts struct {
 	dir    string
+	tenant uuid.UUID // whose sounds the flow may play
 	player *prompt.Player
 	codec  room.Codec // the player's (the room's)
 	g711   *g711Cache // shared server-wide: decoding to G.711 runs ffmpeg
@@ -218,10 +220,9 @@ func (p *filePrompts) load(file string) ([][]byte, error) {
 	}
 	p.mu.Unlock()
 
-	// audio_file may be an absolute file_path from the sound library
-	// (<AudioDir>/<tenant>/<uuid>.ogg) or a relative path (the custom-path
-	// escape hatch); loadAudio handles both and confines the open to AudioDir.
-	frames, err := loadAudio(p.g711, p.dir, file, p.codec)
+	// audio_file is an absolute file_path from the sound library or a path
+	// relative to AudioDir; loadAudio confines either to the tenant's sounds.
+	frames, err := loadAudio(p.g711, p.dir, p.tenant, file, p.codec)
 	if err != nil {
 		return nil, err
 	}

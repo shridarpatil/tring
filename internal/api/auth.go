@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/shridarpatil/tring/internal/authtoken"
 )
 
 type ctxKey int
@@ -15,7 +17,7 @@ const (
 	tenantCtxKey ctxKey = iota
 	agentCtxKey
 	scopeCtxKey
-	consoleCtxKey   // *ConsoleClaims, set by ConsoleAuthRequired
+	consoleCtxKey   // *authtoken.Console, set by ConsoleAuthRequired
 	principalCtxKey // *Principal, set for console sessions
 )
 
@@ -125,13 +127,20 @@ func (s *Server) resolveCredentials(ctx context.Context, token string) (uuid.UUI
 	return claims.TenantID, scope, p, true
 }
 
+// hasFullScope reports whether the caller has full access: an admin console
+// session or a 'full' API key.
+func hasFullScope(r *http.Request) bool {
+	scope, _ := r.Context().Value(scopeCtxKey).(string)
+	return scope == scopeFull
+}
+
 // RequireFullScope admits only full-access callers (admin console sessions
 // and 'full' API keys) to the admin routes it wraps; a 'calls' key or a
 // non-admin console session gets 403.
 // Mount it inside the AuthRequired group.
 func (s *Server) RequireFullScope(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if scope, _ := r.Context().Value(scopeCtxKey).(string); scope != scopeFull {
+		if !hasFullScope(r) {
 			writeError(w, http.StatusForbidden, "not permitted")
 			return
 		}
@@ -184,8 +193,8 @@ func (s *Server) AgentAuthRequired(next http.Handler) http.Handler {
 	})
 }
 
-func agentFromCtx(ctx context.Context) *AgentClaims {
-	if c, ok := ctx.Value(agentCtxKey).(*AgentClaims); ok {
+func agentFromCtx(ctx context.Context) *authtoken.Agent {
+	if c, ok := ctx.Value(agentCtxKey).(*authtoken.Agent); ok {
 		return c
 	}
 	return nil

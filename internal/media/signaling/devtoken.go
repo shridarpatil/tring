@@ -5,8 +5,9 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
+
+	"github.com/shridarpatil/tring/internal/authtoken"
 )
 
 // devTenant is the fixed tenant the dev-token mint issues for, so two browser
@@ -23,14 +24,8 @@ func (s *Server) handleDevToken(w http.ResponseWriter, r *http.Request) {
 	if sip == "" {
 		sip = "dev"
 	}
-	tok := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
-		"tenant":   devTenant.String(),
-		"sip_user": sip,
-		"iss":      jwtIssuer,
-		"aud":      agentAudience,
-		"exp":      time.Now().Add(time.Hour).Unix(),
-	})
-	signed, err := tok.SignedString(s.cfg.JWTSecret)
+	signed, err := authtoken.Sign(s.cfg.JWTSecret, authtoken.Agent{TenantID: devTenant, SipUsername: sip,
+		RegisteredClaims: authtoken.Registered(authtoken.AudAgent, "", "", time.Hour)})
 	if err != nil {
 		http.Error(w, `{"error":"sign failed"}`, http.StatusInternalServerError)
 		return

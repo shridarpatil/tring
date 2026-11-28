@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/pion/rtp"
 
+	"github.com/shridarpatil/tring/internal/authtoken"
 	"github.com/shridarpatil/tring/internal/ivr"
 	"github.com/shridarpatil/tring/internal/media/room"
 	"github.com/shridarpatil/tring/internal/media/sfu"
@@ -298,10 +299,10 @@ const testControlSecret = "control-test-secret-at-least-32-bytes!!"
 
 func controlToken(t *testing.T, aud string, tenant uuid.UUID, exp time.Duration) string {
 	t.Helper()
-	tok, err := jwt.NewWithClaims(jwt.SigningMethodHS256, controlClaims{
+	tok, err := jwt.NewWithClaims(jwt.SigningMethodHS256, authtoken.Control{
 		TenantID: tenant,
 		RegisteredClaims: jwt.RegisteredClaims{
-			Issuer:    jwtIssuer,
+			Issuer:    authtoken.Issuer,
 			Audience:  []string{aud},
 			ExpiresAt: jwt.NewNumericDate(time.Now().Add(exp)),
 		},
@@ -331,16 +332,16 @@ func TestControlConnect(t *testing.T) {
 	tenant := uuid.New()
 	for name, tok := range map[string]string{
 		"no token":           "",
-		"agent token":        controlToken(t, agentAudience, tenant, time.Minute),
-		"expired":            controlToken(t, controlAudience, tenant, -time.Minute),
-		"supervisor token":   controlToken(t, supervisorAudience, tenant, time.Minute),
-		"visitor call token": controlToken(t, gatewayAudience, tenant, time.Minute),
+		"agent token":        controlToken(t, authtoken.AudAgent, tenant, time.Minute),
+		"expired":            controlToken(t, authtoken.AudControl, tenant, -time.Minute),
+		"supervisor token":   controlToken(t, authtoken.AudSupervisor, tenant, time.Minute),
+		"visitor call token": controlToken(t, authtoken.AudGateway, tenant, time.Minute),
 	} {
 		if rec := post(tok, body); rec.Code != http.StatusUnauthorized {
 			t.Errorf("%s: status %d, want 401", name, rec.Code)
 		}
 	}
-	tok := controlToken(t, controlAudience, tenant, time.Minute)
+	tok := controlToken(t, authtoken.AudControl, tenant, time.Minute)
 	if rec := post(tok, `{"agent_number":"1","client_number":"9812345678"}`); rec.Code != http.StatusBadRequest {
 		t.Errorf("bad number: status %d, want 400", rec.Code)
 	}

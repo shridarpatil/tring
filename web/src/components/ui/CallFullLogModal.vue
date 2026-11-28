@@ -5,11 +5,6 @@ import type { FullLogRow } from "../../lib/callDetail";
 
 defineProps<{ open: boolean; rows: FullLogRow[]; caller: string; callee: string }>();
 const emit = defineEmits<{ (e: "update:open", v: boolean): void; (e: "back"): void }>();
-
-// Source pill tone by lane. Both use design tokens.
-function sourceCls(source: string): string {
-  return source === "ivr" ? "bg-surface-2 text-ink-muted" : "bg-accent-soft text-accent";
-}
 </script>
 
 <template>

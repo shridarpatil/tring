@@ -16,6 +16,7 @@ package callcdr
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"os"
 	"strings"
@@ -23,6 +24,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/shridarpatil/tring/internal/blobstore"
 	"github.com/shridarpatil/tring/internal/cache"
@@ -328,6 +330,18 @@ func (l *Log) agentBySIP(ctx context.Context, tenant uuid.UUID, sip string) (uui
 		l.cache.Set(ctx, key, b, agentCacheTTL)
 	}
 	return e.ID, e.Label, nil
+}
+
+// AgentID returns the id of the tenant's user behind sip, from the cache when
+// warm, or uuid.Nil with no error when there is none. The api drops the cache
+// entry when it deletes the user or renames their SIP username, so a removed
+// agent stops resolving at once.
+func (l *Log) AgentID(ctx context.Context, tenant uuid.UUID, sip string) (uuid.UUID, error) {
+	id, _, err := l.agentBySIP(ctx, tenant, sip)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return uuid.Nil, nil
+	}
+	return id, err
 }
 
 // Answered marks the call answered (an agent joined), attributes the answering

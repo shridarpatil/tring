@@ -7,9 +7,9 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 
+	"github.com/shridarpatil/tring/internal/authtoken"
 	"github.com/shridarpatil/tring/internal/dbtest"
 )
 
@@ -31,11 +31,10 @@ func TestConnectCallViaGateway(t *testing.T) {
 	var gotBody connectCallRequest
 	status := http.StatusCreated
 	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var c ControlClaims
-		raw := r.Header.Get("Authorization")[len("Bearer "):]
-		if _, err := jwt.ParseWithClaims(raw, &c, func(*jwt.Token) (any, error) { return s.jwtSecret, nil },
-			jwt.WithAudience(controlAudience), jwt.WithIssuer(jwtIssuer), jwt.WithExpirationRequired()); err != nil {
+		c, err := authtoken.ParseControl(r.Header.Get("Authorization")[len("Bearer "):], s.jwtSecret)
+		if err != nil {
 			t.Errorf("control token: %v", err)
+			c = &authtoken.Control{}
 		}
 		gotTenant = c.TenantID
 		_ = json.NewDecoder(r.Body).Decode(&gotBody)

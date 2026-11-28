@@ -184,19 +184,6 @@ func (c *Cache) LPush(ctx context.Context, key, val string, ttl time.Duration) {
 	_, _ = pipe.Exec(ctx)
 }
 
-// LHead returns the first (oldest) element of the list at key — the head of
-// line. ok=false on a nil cache, empty list, or Redis error.
-func (c *Cache) LHead(ctx context.Context, key string) (string, bool) {
-	if c == nil {
-		return "", false
-	}
-	s, err := c.rdb.LIndex(ctx, key, 0).Result()
-	if err != nil {
-		return "", false
-	}
-	return s, true
-}
-
 // LHeadLive returns the head of the list at key, first popping every leading
 // element whose liveness key (leasePrefix+element) no longer exists. Atomic
 // (one Lua script), so a concurrent RPush or LRem can't interleave with the

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/shridarpatil/tring/internal/audiopath"
 	"github.com/shridarpatil/tring/internal/brain"
 	"github.com/shridarpatil/tring/internal/flowstore"
 )
@@ -40,13 +42,14 @@ func (s *Server) invalidateFlowList(ctx context.Context, tenantID uuid.UUID) {
 // FreeSWITCH executor (Phase 3) consumes `definition` — an IVRFlowData
 // v2 graph — to drive inbound calls.
 type Flow struct {
-	ID              uuid.UUID       `json:"id"`
-	TenantID        uuid.UUID       `json:"tenant_id"`
-	Name            string          `json:"name"`
-	Description     string          `json:"description"`
-	IsActive        bool            `json:"is_active"`
-	IsOutgoingEnd   bool            `json:"is_outgoing_end"`
-	Definition      json.RawMessage `json:"definition"`
+	ID            uuid.UUID `json:"id"`
+	TenantID      uuid.UUID `json:"tenant_id"`
+	Name          string    `json:"name"`
+	Description   string    `json:"description"`
+	IsActive      bool      `json:"is_active"`
+	IsOutgoingEnd bool      `json:"is_outgoing_end"`
+	// Definition is returned to full-access callers only (see flowSummaries).
+	Definition      json.RawMessage `json:"definition,omitempty"`
 	WelcomeAudioURL string          `json:"welcome_audio_url"`
 	CreatedAt       time.Time       `json:"created_at"`
 	UpdatedAt       time.Time       `json:"updated_at"`
@@ -79,11 +82,6 @@ func scanFlow(scanner interface{ Scan(...interface{}) error }) (Flow, error) {
 	)
 	return f, err
 }
-
-// ttsSubdir is the audio-library subdir holding prompt audio synthesized from
-// node text. A node audio_file under this subdir is TTS-managed (replaced when
-// the text changes); an uploaded file is not, so it always wins.
-const ttsSubdir = "tts"
 
 // prerenderFlowAudio synthesizes spoken audio for IVR nodes that have prompt
 // text (greeting_text) but no uploaded audio, then stamps the node's audio_file
@@ -139,12 +137,13 @@ var ttsPrompts = []struct{ text, file string }{
 }
 
 // prerenderPrompt renders one text field of a node's config into its audio
-// field, and reports whether it changed the config. An uploaded file (not
-// under the TTS subdir) is the author's and is left alone.
+// field, and reports whether it changed the config. A file under the TTS
+// subdir is ours (replaced when the text changes); an uploaded file is the
+// author's and is left alone.
 func (s *Server) prerenderPrompt(ctx context.Context, cfg map[string]any, textKey, fileKey string) bool {
 	text := strings.TrimSpace(stringOf(cfg[textKey]))
 	af := stringOf(cfg[fileKey])
-	managed := strings.Contains(af, "/"+ttsSubdir+"/")
+	managed := strings.Contains(af, "/"+audiopath.TTSDir+"/")
 	hasVars := strings.Contains(text, "{{")
 	switch {
 	case text != "" && !hasVars && (af == "" || managed):
@@ -176,7 +175,36 @@ func (s *Server) synthFlowText(ctx context.Context, text string) (string, error)
 	if err != nil {
 		return "", err
 	}
-	return s.audioDir + "/" + ttsSubdir + "/" + filepath.Base(diskPath), nil
+	return s.audioDir + "/" + audiopath.TTSDir + "/" + filepath.Base(diskPath), nil
+}
+
+// checkFlowAudio rejects a definition whose prompts name audio the tenant may
+// not play: another tenant's sound, a file outside the audio dir, or a stream
+// URL. The gateway refuses those at playback too; failing the save tells the
+// author instead of leaving a silent node. A definition that doesn't parse is
+// left to the flow's own validation.
+func (s *Server) checkFlowAudio(tenant uuid.UUID, def json.RawMessage) error {
+	var f struct {
+		Nodes []struct {
+			ID     string         `json:"id"`
+			Config map[string]any `json:"config"`
+		} `json:"nodes"`
+	}
+	if json.Unmarshal(def, &f) != nil {
+		return nil
+	}
+	for _, n := range f.Nodes {
+		for _, p := range ttsPrompts {
+			ref := stringOf(n.Config[p.file])
+			if ref == "" {
+				continue
+			}
+			if _, err := audiopath.Resolve(s.audioDir, tenant, ref); err != nil {
+				return fmt.Errorf("node %s: %s must be one of this tenant's sounds", n.ID, p.file)
+			}
+		}
+	}
+	return nil
 }
 
 func stringOf(v any) string {
@@ -202,7 +230,12 @@ func (s *Server) handleCreateFlow(w http.ResponseWriter, r *http.Request) {
 	// pre-rendered to audio here so both planes play it as a normal file.
 	var def interface{}
 	if len(req.Definition) > 0 {
-		def = s.prerenderFlowAudio(r.Context(), req.Definition)
+		rendered := s.prerenderFlowAudio(r.Context(), req.Definition)
+		if err := s.checkFlowAudio(t.ID, rendered); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		def = rendered
 	}
 
 	row := s.db.Pool.QueryRow(r.Context(), s.q.CreateFlow,
@@ -225,6 +258,16 @@ func (s *Server) handleListFlows(w http.ResponseWriter, r *http.Request) {
 	limit, offset, paged := pageParams(r)
 	if paged {
 		s.listFlowsPage(w, r, t.ID, limit, offset)
+		return
+	}
+	if !hasFullScope(r) {
+		// Uncached: the cached list carries definitions.
+		out, err := s.scanFlows(r, s.q.ListFlows, t.ID)
+		if err != nil {
+			s.writeServerError(w, r, http.StatusInternalServerError, "query failed", err)
+			return
+		}
+		writeJSON(w, http.StatusOK, pageEnvelope{Items: flowSummaries(out), Total: len(out), Limit: len(out), Offset: 0})
 		return
 	}
 
@@ -270,7 +313,21 @@ func (s *Server) listFlowsPage(w http.ResponseWriter, r *http.Request, tenantID 
 		s.writeServerError(w, r, http.StatusInternalServerError, "query failed", err)
 		return
 	}
+	if !hasFullScope(r) {
+		out = flowSummaries(out)
+	}
 	writeJSON(w, http.StatusOK, pageEnvelope{Items: out, Total: total, Limit: limit, Offset: offset})
+}
+
+// flowSummaries drops the definitions, for callers without full access (a
+// 'calls' API key). A definition holds http_callback node headers, often an
+// integration's credentials, and a CRM backend only needs a flow's id and
+// name to pick one.
+func flowSummaries(fs []Flow) []Flow {
+	for i := range fs {
+		fs[i].Definition = nil
+	}
+	return fs
 }
 
 // scanFlows runs a flow-listing query and scans every row into a non-nil slice.
@@ -308,6 +365,9 @@ func (s *Server) handleGetFlow(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "query failed")
 		return
 	}
+	if !hasFullScope(r) {
+		f.Definition = nil // see flowSummaries
+	}
 	writeJSON(w, http.StatusOK, f)
 }
 
@@ -325,7 +385,12 @@ func (s *Server) handlePatchFlow(w http.ResponseWriter, r *http.Request) {
 	}
 	var def interface{}
 	if len(req.Definition) > 0 {
-		def = s.prerenderFlowAudio(r.Context(), req.Definition)
+		rendered := s.prerenderFlowAudio(r.Context(), req.Definition)
+		if err := s.checkFlowAudio(t.ID, rendered); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		def = rendered
 	}
 	row := s.db.Pool.QueryRow(r.Context(), s.q.UpdateFlow,
 		req.Name, req.Description, req.IsActive, req.IsOutgoingEnd,

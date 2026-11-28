@@ -17,6 +17,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/shridarpatil/tring/internal/audiopath"
 	"github.com/shridarpatil/tring/internal/campaign"
 	"github.com/shridarpatil/tring/internal/dial"
 	"github.com/shridarpatil/tring/internal/ivr"
@@ -560,23 +561,14 @@ func validateCampaignFlow(f *ivr.Flow) error {
 // campaignAudio always re-encodes, including Ogg uploads (which may contain
 // Vorbis), and retains a private copy outside the deletable sound library.
 func (s *Server) campaignAudio(ctx context.Context, tenant uuid.UUID, source string, maxSeconds int) (string, error) {
-	source, err := filepath.EvalSymlinks(source)
+	source, err := audiopath.Resolve(s.audioDir, tenant, source)
 	if err != nil {
+		return "", errors.New("audio must belong to this tenant")
+	}
+	if _, err = os.Stat(source); err != nil {
 		return "", errors.New("audio file is missing")
 	}
-	root, err := filepath.EvalSymlinks(s.audioDir)
-	if err != nil {
-		return "", err
-	}
-	rel, err := filepath.Rel(root, source)
-	if err != nil || !filepath.IsLocal(rel) {
-		return "", errors.New("audio must belong to this tenant")
-	}
-	top := strings.Split(filepath.ToSlash(rel), "/")[0]
-	if top != tenant.String() && top != "tts" {
-		return "", errors.New("audio must belong to this tenant")
-	}
-	dir := filepath.Join(root, tenant.String(), "campaigns")
+	dir := filepath.Join(s.audioDir, tenant.String(), "campaigns")
 	if err = os.MkdirAll(dir, 0750); err != nil {
 		return "", err
 	}

@@ -4,8 +4,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
+
+	"github.com/shridarpatil/tring/internal/authtoken"
 )
 
 func TestIssueSupervisorToken(t *testing.T) {
@@ -18,9 +19,7 @@ func TestIssueSupervisorToken(t *testing.T) {
 	if time.Until(exp) <= 0 {
 		t.Fatal("exp must be in the future")
 	}
-	var c SupervisorClaims
-	_, err = jwt.ParseWithClaims(raw, &c, func(*jwt.Token) (any, error) { return s.jwtSecret, nil },
-		jwt.WithIssuer(jwtIssuer), jwt.WithAudience(supervisorAudience), jwt.WithValidMethods([]string{"HS256"}))
+	c, err := authtoken.ParseSupervisor(raw, s.jwtSecret)
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}

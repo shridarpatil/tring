@@ -48,7 +48,7 @@ func (s *Server) playHold(roomID room.RoomID, moh string) func() {
 		return func() {}
 	}
 	codec := s.sfu.RoomCodec(roomID)
-	frames, err := loadAudio(&s.g711, s.cfg.AudioDir, file, codec)
+	frames, err := loadAudio(&s.g711, s.cfg.AudioDir, roomTenant(roomID), file, codec)
 	if err != nil {
 		s.log.Warn("hold: load hold music failed", "room", roomID, "file", file, "err", err)
 		return func() {}
@@ -80,15 +80,22 @@ func (s *Server) playHold(roomID room.RoomID, moh string) func() {
 	}
 }
 
+// roomTenant is the tenant of a "<tenant>/<name>" room id, uuid.Nil when the
+// id isn't one.
+func roomTenant(roomID room.RoomID) uuid.UUID {
+	tenant, _, _ := strings.Cut(string(roomID), "/")
+	tid, _ := uuid.Parse(tenant)
+	return tid
+}
+
 // tenantHoldMusic resolves the tenant (from the "<tenant>/<name>" room id) and
 // returns its configured system hold music, "" when unresolvable/unset/disabled.
 func (s *Server) tenantHoldMusic(roomID room.RoomID) string {
 	if s.cfg.HoldMusic == nil {
 		return ""
 	}
-	tenant, _, _ := strings.Cut(string(roomID), "/")
-	tid, err := uuid.Parse(tenant)
-	if err != nil {
+	tid := roomTenant(roomID)
+	if tid == uuid.Nil {
 		return ""
 	}
 	moh, err := s.cfg.HoldMusic.TenantHoldMusic(context.Background(), tid)

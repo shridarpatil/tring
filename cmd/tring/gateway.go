@@ -113,6 +113,7 @@ func startGateway(d *deps) (*gatewayRole, error) {
 	var didResolver signaling.DIDResolver
 	var availability signaling.AvailabilityResolver
 	var numberMask signaling.NumberMaskResolver
+	var agentDirectory signaling.AgentDirectory
 	var trunkRes *outboundtrunks.Resolver
 	if database, dberr := db.Connect(context.Background(), k.String("dsn")); dberr != nil {
 		logger.Warn("gateway DB unavailable, IVR on web calls disabled", "err", dberr)
@@ -144,6 +145,7 @@ func startGateway(d *deps) (*gatewayRole, error) {
 		g.cdr = cdrLog
 		calls = cdrLog
 		supervisors = cdrLog
+		agentDirectory = cdrLog
 	}
 
 	sig := signaling.New(signaling.Config{
@@ -167,11 +169,12 @@ func startGateway(d *deps) (*gatewayRole, error) {
 		Campaigns:        campaignStore, // CDRs + recordings (one path for web + phone)
 		Cache:            redisCache,    // publish web team-queue depth for the dashboard
 		Events:           d.pub,
-		Supervisors:      supervisors,  // supervisor session audit (nil DB → nil, no audit)
-		HTTP:             ivrHTTP,      // SSRF-guarded client for IVR http_callback nodes
-		Webhooks:         webhooks,     // IVR node webhooks (nil without a DB)
-		Availability:     availability, // agent's Away flag sent on connect (nil without a DB)
-		NumberMask:       numberMask,   // masks the caller number on masked agents' rings (nil without a DB)
+		Supervisors:      supervisors,    // supervisor session audit (nil DB → nil, no audit)
+		HTTP:             ivrHTTP,        // SSRF-guarded client for IVR http_callback nodes
+		Webhooks:         webhooks,       // IVR node webhooks (nil without a DB)
+		Availability:     availability,   // agent's Away flag sent on connect (nil without a DB)
+		NumberMask:       numberMask,     // masks the caller number on masked agents' rings (nil without a DB)
+		AgentDirectory:   agentDirectory, // refuses a deleted or renamed agent's token (nil without a DB)
 		Logger:           logger,
 	})
 	g.sig = sig

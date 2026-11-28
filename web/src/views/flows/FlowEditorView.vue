@@ -5,7 +5,7 @@
 //   • Palette: 8 node types (click to add at viewport center)
 //   • Main: vue-flow canvas (drag/connect) + properties panel on the right
 // Uses localStorage as the persistence stub until the backend lands.
-import { ref, computed, onMounted, markRaw, watch } from "vue";
+import { ref, computed, onMounted, markRaw } from "vue";
 import { errMessage } from "../../lib/errors";
 import { useRoute, useRouter } from "vue-router";
 import {
@@ -13,7 +13,6 @@ import {
   useVueFlow,
   MarkerType,
   type NodeMouseEvent,
-  type Edge,
 } from "@vue-flow/core";
 import { Background } from "@vue-flow/background";
 import { Controls } from "@vue-flow/controls";

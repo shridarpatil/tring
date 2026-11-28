@@ -10,6 +10,8 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+
+	"github.com/shridarpatil/tring/internal/authtoken"
 )
 
 // supervisorTokenTTL bounds how long a minted supervisor RTC token is valid —
@@ -43,8 +45,8 @@ func (s *Server) ConsoleAuthRequired(next http.Handler) http.Handler {
 	})
 }
 
-func consoleFromCtx(ctx context.Context) *ConsoleClaims {
-	if c, ok := ctx.Value(consoleCtxKey).(*ConsoleClaims); ok {
+func consoleFromCtx(ctx context.Context) *authtoken.Console {
+	if c, ok := ctx.Value(consoleCtxKey).(*authtoken.Console); ok {
 		return c
 	}
 	return nil

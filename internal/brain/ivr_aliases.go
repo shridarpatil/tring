@@ -28,12 +28,10 @@ const (
 )
 
 var (
-	parseFlowDef      = ivr.Parse
 	findNode          = ivr.FindNode
 	intFromConfig     = ivr.IntFromConfig
 	stringFromConfig  = ivr.StringFromConfig
 	boolFromConfig    = ivr.BoolFromConfig
 	mapFromConfig     = ivr.MapFromConfig
-	substituteVars    = ivr.SubstituteVars
 	evalTimingOutcome = ivr.EvalTimingOutcome
 )

@@ -185,7 +185,7 @@ async function onFile(ev: Event) {
         <input
           v-model="val"
           class="mono"
-          placeholder="local_stream://moh or /usr/share/freeswitch/sounds/..."
+          placeholder="local_stream://moh or <tenant-id>/file.ogg"
         />
         <button
           v-if="previewable"

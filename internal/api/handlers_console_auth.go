@@ -4,13 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"slices"
 	"strings"
 	"time"
 
-	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"golang.org/x/crypto/bcrypt"
@@ -20,26 +18,6 @@ import (
 // during a workday, short enough that a stolen JWT has a bounded blast
 // radius. Refresh is "log in again" — no refresh tokens in v0.
 const consoleTokenTTL = 12 * time.Hour
-
-const (
-	consoleJWTIssuer   = "tring"
-	consoleJWTAudience = "tring.console"
-)
-
-// ConsoleClaims are the JWT claims for a logged-in console user.
-// Subject is the user UUID; TenantID is denormalized to avoid a lookup
-// on every authenticated request.
-type ConsoleClaims struct {
-	TenantID uuid.UUID `json:"tenant"`
-	Email    string    `json:"email"`
-	// Role is a UI hint only (which console to render); authorization always
-	// reloads the role from the DB (loadPrincipal).
-	Role string `json:"role,omitempty"`
-	// Epoch is users.session_epoch at issue time; a credential change bumps
-	// the row's epoch, which revokes this token (loadPrincipal).
-	Epoch int `json:"ep"`
-	jwt.RegisteredClaims
-}
 
 type consoleLoginRequest struct {
 	Email    string `json:"email"`
@@ -233,49 +211,4 @@ func (s *Server) consoleSession(ctx context.Context, userID, tenantID uuid.UUID,
 		Tenant:    t,
 		User:      newMeUser(principal, email),
 	}, nil
-}
-
-// IssueConsoleToken signs a console-audience JWT. Exported so tests can
-// mint authenticated requests without going through /v1/console/login.
-func (s *Server) IssueConsoleToken(userID, tenantID uuid.UUID, email, role string, epoch int, ttl time.Duration) (string, time.Time, error) {
-	now := time.Now()
-	exp := now.Add(ttl)
-	claims := ConsoleClaims{
-		TenantID: tenantID,
-		Email:    email,
-		Role:     role,
-		Epoch:    epoch,
-		RegisteredClaims: jwt.RegisteredClaims{
-			Subject:   userID.String(),
-			IssuedAt:  jwt.NewNumericDate(now),
-			ExpiresAt: jwt.NewNumericDate(exp),
-			Issuer:    consoleJWTIssuer,
-			Audience:  []string{consoleJWTAudience},
-		},
-	}
-	signed, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(s.jwtSecret)
-	if err != nil {
-		return "", time.Time{}, err
-	}
-	return signed, exp, nil
-}
-
-// parseConsoleToken validates a Bearer JWT issued by handleConsoleLogin
-// and returns the tenant_id. Used by AuthRequired's dual-mode path.
-func (s *Server) parseConsoleToken(raw string) (*ConsoleClaims, error) {
-	var c ConsoleClaims
-	_, err := jwt.ParseWithClaims(raw, &c, func(t *jwt.Token) (interface{}, error) {
-		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
-		}
-		return s.jwtSecret, nil
-	},
-		jwt.WithIssuer(consoleJWTIssuer),
-		jwt.WithAudience(consoleJWTAudience),
-		jwt.WithValidMethods([]string{"HS256"}),
-	)
-	if err != nil {
-		return nil, err
-	}
-	return &c, nil
 }

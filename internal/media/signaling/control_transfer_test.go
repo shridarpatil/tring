@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/shridarpatil/tring/internal/authtoken"
 	"github.com/shridarpatil/tring/internal/media/room"
 	"github.com/shridarpatil/tring/internal/media/sfu"
 )
@@ -41,7 +42,7 @@ func TestControlTransfer(t *testing.T) {
 	ctl := s.ControlHandler()
 	post := func(tn uuid.UUID, body string) int {
 		req := httptest.NewRequest(http.MethodPost, "/control/transfer", strings.NewReader(body))
-		req.Header.Set("Authorization", "Bearer "+controlToken(t, controlAudience, tn, time.Minute))
+		req.Header.Set("Authorization", "Bearer "+controlToken(t, authtoken.AudControl, tn, time.Minute))
 		rec := httptest.NewRecorder()
 		ctl.ServeHTTP(rec, req)
 		return rec.Code
