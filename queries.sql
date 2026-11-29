@@ -783,29 +783,29 @@ ORDER BY created_at DESC LIMIT 100;
 -- name: list-active-trunks
 -- All active trunks across every tenant — drives full gateway-XML re-render.
 SELECT id, tenant_id, name, provider_type, sip_username, sip_password, sip_realm,
-       register, proxy_ip, auth_acl_cidr, active, extra_params, created_at, updated_at
+       register, proxy_ip, auth_acl_cidr, active, extra_params, carrier_codec, created_at, updated_at
 FROM trunks WHERE active;
 
 -- name: create-trunk
 INSERT INTO trunks (
     tenant_id, name, provider_type, sip_username, sip_password, sip_realm,
-    register, proxy_ip, auth_acl_cidr, active, extra_params
+    register, proxy_ip, auth_acl_cidr, active, extra_params, carrier_codec
 ) VALUES (
     $1, $2, $3, $4, $5, $6,
     COALESCE($7, false), $8, $9, COALESCE($10, true),
-    COALESCE($11::jsonb, '{}'::jsonb)
+    COALESCE($11::jsonb, '{}'::jsonb), COALESCE(NULLIF($12, ''), 'g711')
 )
 RETURNING id, tenant_id, name, provider_type, sip_username, sip_password, sip_realm,
-          register, proxy_ip, auth_acl_cidr, active, extra_params, created_at, updated_at;
+          register, proxy_ip, auth_acl_cidr, active, extra_params, carrier_codec, created_at, updated_at;
 
 -- name: list-trunks
 SELECT id, tenant_id, name, provider_type, sip_username, sip_password, sip_realm,
-       register, proxy_ip, auth_acl_cidr, active, extra_params, created_at, updated_at
+       register, proxy_ip, auth_acl_cidr, active, extra_params, carrier_codec, created_at, updated_at
 FROM trunks WHERE tenant_id = $1 ORDER BY name;
 
 -- name: get-trunk
 SELECT id, tenant_id, name, provider_type, sip_username, sip_password, sip_realm,
-       register, proxy_ip, auth_acl_cidr, active, extra_params, created_at, updated_at
+       register, proxy_ip, auth_acl_cidr, active, extra_params, carrier_codec, created_at, updated_at
 FROM trunks WHERE id = $1 AND tenant_id = $2;
 
 -- name: update-trunk
@@ -822,10 +822,11 @@ UPDATE trunks SET
     auth_acl_cidr = COALESCE($8, auth_acl_cidr),
     active        = COALESCE($9, active),
     extra_params  = COALESCE($10::jsonb, extra_params),
+    carrier_codec = COALESCE($13, carrier_codec),
     updated_at    = now()
 WHERE id = $11 AND tenant_id = $12
 RETURNING id, tenant_id, name, provider_type, sip_username, sip_password, sip_realm,
-          register, proxy_ip, auth_acl_cidr, active, extra_params, created_at, updated_at;
+          register, proxy_ip, auth_acl_cidr, active, extra_params, carrier_codec, created_at, updated_at;
 
 -- name: delete-trunk
 DELETE FROM trunks WHERE id = $1 AND tenant_id = $2;
@@ -857,7 +858,7 @@ UPDATE trunks SET sip_password = $2 WHERE id = $1;
 
 -- name: select-outbound-trunks
 -- Active outbound DIDs joined to their active trunk, priority order.
-SELECT n.e164, tk.id, tk.provider_type
+SELECT n.e164, tk.id, tk.provider_type, tk.carrier_codec
 FROM numbers n
 JOIN trunks tk ON tk.id = n.trunk_id AND tk.tenant_id = n.tenant_id
 WHERE n.tenant_id = $1

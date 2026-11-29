@@ -67,5 +67,16 @@
       <X-PRE-PROCESS cmd="exec" data="/usr/local/bin/tring-sip-relays acl"/>
     </list>
 
+    <!-- The carrier addresses of trunks set to a compressed codec in the
+         console: dialplan/public.xml puts that codec first on their inbound
+         calls. Same file and reload as "carriers"; empty when no trunk
+         picks the codec. -->
+    <list name="carriers_amr" default="deny">
+      <X-PRE-PROCESS cmd="exec" data="/usr/local/bin/tring-carrier-acl amr"/>
+    </list>
+    <list name="carriers_g729" default="deny">
+      <X-PRE-PROCESS cmd="exec" data="/usr/local/bin/tring-carrier-acl g729"/>
+    </list>
+
   </network-lists>
 </configuration>

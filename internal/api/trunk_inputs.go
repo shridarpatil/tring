@@ -70,6 +70,8 @@ func normalizeCIDRs(s string) (string, error) {
 	return strings.Join(out, ","), nil
 }
 
+const errCarrierCodec = "carrier_codec must be g711, g729 or amr"
+
 func derefStr(p *string) string {
 	if p == nil {
 		return ""

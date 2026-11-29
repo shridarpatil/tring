@@ -121,10 +121,11 @@ func (s *Server) originateOn(ctx context.Context, roomID room.RoomID, tenant uui
 	}
 
 	leg, err := s.cfg.Originator.Originate(ctx, room.OriginateRequest{
-		To:       to,
-		CallerID: callerID,
-		Trunks:   names,
-		Codec:    s.sfu.RoomCodec(roomID),
+		To:           to,
+		CallerID:     callerID,
+		Trunks:       names,
+		Codec:        s.sfu.RoomCodec(roomID),
+		CarrierCodec: selected[0].CarrierCodec,
 	}, onProgress)
 	return leg, callerID, to, err
 }

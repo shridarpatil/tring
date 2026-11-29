@@ -93,10 +93,18 @@ func (p *Plug) Originate(ctx context.Context, req room.OriginateRequest, onProgr
 		Address: sip.Uri{Scheme: "sip", User: req.CallerID, Host: p.cfg.SIPAdvertise},
 	}
 	from.Params.Add("tag", sip.GenerateTagN(16))
-	trunk := sip.NewHeader("X-Tring-Trunk", req.Trunks[0])
-	ct := sip.NewHeader("Content-Type", "application/sdp")
+	hdrs := []sip.Header{
+		sip.NewHeader("Content-Type", "application/sdp"),
+		from,
+		sip.NewHeader("X-Tring-Trunk", req.Trunks[0]),
+	}
+	// The trunk's compressed carrier codec, which the FS outbound dialplan
+	// puts first on the carrier leg; none = G.711.
+	if req.CarrierCodec != "" {
+		hdrs = append(hdrs, sip.NewHeader("X-Tring-Carrier-Codec", req.CarrierCodec))
+	}
 
-	dlg, err := p.dc.Invite(ctx, recipient, offer, ct, from, trunk)
+	dlg, err := p.dc.Invite(ctx, recipient, offer, hdrs...)
 	if err != nil {
 		m.Close()
 		return nil, fmt.Errorf("fsplug: invite: %w", err)

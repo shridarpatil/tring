@@ -47,17 +47,24 @@ func TestWriteCarrierACL(t *testing.T) {
 	GatewayDir = t.TempDir()
 	defer func() { GatewayDir = old }()
 
-	ps := []netip.Prefix{
-		netip.MustParsePrefix("198.51.100.8/29"),
-		netip.MustParsePrefix("10.0.0.5/32"),
-		netip.MustParsePrefix("198.51.100.8/29"),
+	src := func(p, codec string) CarrierSource {
+		return CarrierSource{Prefix: netip.MustParsePrefix(p), Codec: codec}
+	}
+	// G.711 lines carry no codec (the format older images read); compressed
+	// codecs tag their line for the carriers_<codec> lists.
+	ps := []CarrierSource{
+		src("198.51.100.8/29", "g711"),
+		src("10.0.0.5/32", "amr"),
+		src("198.51.100.8/29", "g711"),
+		src("203.0.113.9/32", "g729"),
+		src("192.0.2.1/32", ""),
 	}
 	if err := WriteCarrierACL(ps); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(GatewayDir, CarrierACLFile)
 	b, _ := os.ReadFile(path)
-	if want := "10.0.0.5/32\n198.51.100.8/29\n"; string(b) != want {
+	if want := "10.0.0.5/32 amr\n192.0.2.1/32\n198.51.100.8/29\n203.0.113.9/32 g729\n"; string(b) != want {
 		t.Errorf("file = %q, want %q", b, want)
 	}
 

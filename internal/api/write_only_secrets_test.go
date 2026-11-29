@@ -55,7 +55,7 @@ func TestUpdateTrunkKeepsPasswordOnEmpty(t *testing.T) {
 	update := func(pw *string) string {
 		t.Helper()
 		row := f.DB.Pool.QueryRow(ctx, s.q.UpdateTrunk,
-			nil, nil, nil, pw, nil, nil, nil, nil, nil, nil, id, f.TenantID)
+			nil, nil, nil, pw, nil, nil, nil, nil, nil, nil, id, f.TenantID, nil)
 		tr, err := scanTrunk(row)
 		if err != nil {
 			t.Fatalf("update: %v", err)

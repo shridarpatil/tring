@@ -46,6 +46,7 @@ func TestOriginateAnswered(t *testing.T) {
 	fsClient, _ := sipgo.NewClient(ua)
 	ds := sipgo.NewDialogServerCache(fsClient, sip.ContactHeader{Address: sip.Uri{User: "fs", Host: "127.0.0.1", Port: 15090}})
 	gotTrunk := make(chan string, 1)
+	gotCodec := make(chan string, 1)
 	gotOffer := make(chan string, 1)
 	fsSrv.OnInvite(func(req *sip.Request, tx sip.ServerTransaction) {
 		sess, err := ds.ReadInvite(req, tx)
@@ -55,6 +56,11 @@ func TestOriginateAnswered(t *testing.T) {
 		if h := req.GetHeader("X-Tring-Trunk"); h != nil {
 			gotTrunk <- h.Value()
 		}
+		codec := ""
+		if h := req.GetHeader("X-Tring-Carrier-Codec"); h != nil {
+			codec = h.Value()
+		}
+		gotCodec <- codec
 		gotOffer <- string(req.Body())
 		// answer with an Opus SDP pointing at a throwaway port
 		_ = sess.RespondSDP(buildAnswer("127.0.0.1", 16000, room.Opus, 111, 101, 0))
@@ -70,7 +76,7 @@ func TestOriginateAnswered(t *testing.T) {
 	}
 
 	states := make(chan string, 4)
-	leg, err := p.Originate(ctx, room.OriginateRequest{To: "919000000001", CallerID: "911600123456", Trunks: []string{"tata"}}, func(pr room.Progress) { states <- pr.State })
+	leg, err := p.Originate(ctx, room.OriginateRequest{To: "919000000001", CallerID: "911600123456", Trunks: []string{"tata"}, CarrierCodec: "AMR"}, func(pr room.Progress) { states <- pr.State })
 	if err != nil {
 		t.Fatalf("Originate: %v", err)
 	}
@@ -84,6 +90,9 @@ func TestOriginateAnswered(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("FS never saw the INVITE / X-Tring-Trunk")
+	}
+	if c := <-gotCodec; c != "AMR" {
+		t.Errorf("X-Tring-Carrier-Codec = %q, want AMR", c)
 	}
 	// The carrier leg is G.711, so FS should run this Opus leg at 8 kHz.
 	if offer := <-gotOffer; !strings.Contains(offer, "maxplaybackrate=8000;sprop-maxcapturerate=8000") {

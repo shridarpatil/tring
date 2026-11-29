@@ -66,6 +66,25 @@
       </condition>
     </extension>
 
+    <!-- The carrier leg's codec, per trunk. A call from the carrier addresses
+         of a trunk set to AMR or G.729 in the console (carriers_amr /
+         carriers_g729, acl.conf.xml) is answered in that codec if the
+         carrier offers it, G.711 otherwise. Greedy, because carriers list
+         G.711 first; FS transcodes it to the gateway leg's G.711. Any other
+         call keeps the profile's G.711 in the carrier's order. -->
+    <extension name="tring_carrier_amr" continue="true">
+      <condition field="${acl(${network_addr} carriers_amr)}" expression="^true$">
+        <action application="set" data="absolute_codec_string=AMR,PCMA,PCMU"/>
+        <action application="set" data="rtp_codec_negotiation=greedy"/>
+      </condition>
+    </extension>
+    <extension name="tring_carrier_g729" continue="true">
+      <condition field="${acl(${network_addr} carriers_g729)}" expression="^true$">
+        <action application="set" data="absolute_codec_string=G729,PCMA,PCMU"/>
+        <action application="set" data="rtp_codec_negotiation=greedy"/>
+      </condition>
+    </extension>
+
     <!-- Carrier-inbound to the gateway plug: any numeric (optionally
          +-prefixed) destination_number is bridged into the media plane via
          the tring-gw gateway, in the codec tring_gw_codec picked. -->

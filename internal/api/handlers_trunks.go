@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/netip"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -36,8 +35,11 @@ type Trunk struct {
 	AuthACLCIDR string          `json:"auth_acl_cidr"`
 	Active      bool            `json:"active"`
 	ExtraParams json.RawMessage `json:"extra_params"`
-	CreatedAt   time.Time       `json:"created_at"`
-	UpdatedAt   time.Time       `json:"updated_at"`
+	// CarrierCodec leads the codec offer on this trunk's calls: g711, g729
+	// or amr (see freeswitch.CarrierCodecs).
+	CarrierCodec string    `json:"carrier_codec"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
 	// Live state from sofia status — populated on responses, not in DB.
 	// Values: online | offline | connecting | not_loaded | unknown.
 	Status   string   `json:"status,omitempty"`
@@ -90,6 +92,7 @@ type createTrunkRequest struct {
 	AuthACLCIDR  string          `json:"auth_acl_cidr,omitempty"`
 	Active       *bool           `json:"active,omitempty"`
 	ExtraParams  json.RawMessage `json:"extra_params,omitempty"`
+	CarrierCodec string          `json:"carrier_codec,omitempty"`
 }
 
 type patchTrunkRequest struct {
@@ -103,6 +106,7 @@ type patchTrunkRequest struct {
 	AuthACLCIDR  *string         `json:"auth_acl_cidr,omitempty"`
 	Active       *bool           `json:"active,omitempty"`
 	ExtraParams  json.RawMessage `json:"extra_params,omitempty"`
+	CarrierCodec *string         `json:"carrier_codec,omitempty"`
 }
 
 func scanTrunk(scanner interface{ Scan(...interface{}) error }) (Trunk, error) {
@@ -111,7 +115,7 @@ func scanTrunk(scanner interface{ Scan(...interface{}) error }) (Trunk, error) {
 		&t.ID, &t.TenantID, &t.Name, &t.ProviderType,
 		&t.SIPUsername, &t.SIPPassword, &t.SIPRealm,
 		&t.Register, &t.ProxyIP, &t.AuthACLCIDR,
-		&t.Active, &t.ExtraParams, &t.CreatedAt, &t.UpdatedAt,
+		&t.Active, &t.ExtraParams, &t.CarrierCodec, &t.CreatedAt, &t.UpdatedAt,
 	)
 	t.HasPassword = t.SIPPassword != ""
 	return t, err
@@ -156,8 +160,8 @@ func trunkToGateway(t Trunk) freeswitch.Gateway {
 // sync with the DB: gwSync retries it in the background, and POST
 // /v1/trunks/reload (or the next trunk op) re-renders and rescans at once.
 //
-// It also writes the carrier ACL from the active trunks' auth_acl_cidr; the
-// rescan reloads it.
+// It also writes the carrier ACL from the active trunks' auth_acl_cidr, each
+// address tagged with its trunk's carrier codec; the rescan reloads it.
 func (s *Server) rerenderAllGateways(ctx context.Context) error {
 	gws, cidrs, err := s.activeGateways(ctx)
 	if err != nil {
@@ -185,7 +189,7 @@ func (s *Server) StartGatewaySync(ctx context.Context) { s.gwSync.Run(ctx) }
 // password can't be opened (wrong or missing TRING_SECRETS_KEY) is logged and
 // left out — FreeSWITCH drops that one gateway; the rest still render. Its
 // addresses are kept: inbound calls don't go through the gateway.
-func (s *Server) activeGateways(ctx context.Context) ([]freeswitch.Gateway, []netip.Prefix, error) {
+func (s *Server) activeGateways(ctx context.Context) ([]freeswitch.Gateway, []freeswitch.CarrierSource, error) {
 	rows, err := s.db.Pool.Query(ctx, s.q.ListActiveTrunks)
 	if err != nil {
 		return nil, nil, err
@@ -193,7 +197,7 @@ func (s *Server) activeGateways(ctx context.Context) ([]freeswitch.Gateway, []ne
 	defer rows.Close()
 	var (
 		gws   []freeswitch.Gateway
-		cidrs []netip.Prefix
+		cidrs []freeswitch.CarrierSource
 	)
 	for rows.Next() {
 		t, err := scanTrunk(rows)
@@ -206,7 +210,9 @@ func (s *Server) activeGateways(ctx context.Context) ([]freeswitch.Gateway, []ne
 			s.log.Error("trunk carrier address ignored: re-enter its carrier source IPs",
 				"trunk_id", t.ID, "tenant_id", t.TenantID, "err", err)
 		} else {
-			cidrs = append(cidrs, p...)
+			for _, pfx := range p {
+				cidrs = append(cidrs, freeswitch.CarrierSource{Prefix: pfx, Codec: t.CarrierCodec})
+			}
 		}
 		if t.SIPPassword, err = s.openSecret(t.SIPPassword); err != nil {
 			s.log.Error("trunk not rendered: cannot decrypt its sip_password — re-enter it or fix TRING_SECRETS_KEY",
@@ -252,13 +258,17 @@ func (s *Server) handleCreateTrunk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.AuthACLCIDR = cidrs
+	if req.CarrierCodec != "" && !freeswitch.ValidCarrierCodec(req.CarrierCodec) {
+		writeError(w, http.StatusBadRequest, errCarrierCodec)
+		return
+	}
 	var extra interface{}
 	if len(req.ExtraParams) > 0 {
 		extra = req.ExtraParams
 	}
 	row := s.db.Pool.QueryRow(r.Context(), s.q.CreateTrunk,
 		t.ID, req.Name, req.ProviderType, req.SIPUsername, s.sealSecret(req.SIPPassword), req.SIPRealm,
-		req.Register, req.ProxyIP, req.AuthACLCIDR, req.Active, extra,
+		req.Register, req.ProxyIP, req.AuthACLCIDR, req.Active, extra, req.CarrierCodec,
 	)
 	tr, err := scanTrunk(row)
 	if isUniqueViolation(err) {
@@ -357,6 +367,10 @@ func (s *Server) handlePatchTrunk(w http.ResponseWriter, r *http.Request) {
 		}
 		req.AuthACLCIDR = &v
 	}
+	if req.CarrierCodec != nil && !freeswitch.ValidCarrierCodec(*req.CarrierCodec) {
+		writeError(w, http.StatusBadRequest, errCarrierCodec)
+		return
+	}
 	var extra interface{}
 	if len(req.ExtraParams) > 0 {
 		extra = req.ExtraParams
@@ -364,7 +378,7 @@ func (s *Server) handlePatchTrunk(w http.ResponseWriter, r *http.Request) {
 	row := s.db.Pool.QueryRow(r.Context(), s.q.UpdateTrunk,
 		req.Name, req.ProviderType, req.SIPUsername, s.sealSecretPtr(req.SIPPassword), req.SIPRealm,
 		req.Register, req.ProxyIP, req.AuthACLCIDR, req.Active, extra,
-		id, t.ID,
+		id, t.ID, req.CarrierCodec,
 	)
 	tr, err := scanTrunk(row)
 	if errors.Is(err, pgx.ErrNoRows) {

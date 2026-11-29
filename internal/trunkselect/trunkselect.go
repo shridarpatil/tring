@@ -20,6 +20,9 @@ const (
 type Trunk struct {
 	E164 string
 	Name string // FreeSWITCH gateway name (e.g. from freeswitch.GatewayName)
+	// CarrierCodec is the FreeSWITCH name of the codec the trunk leads its
+	// carrier leg with (AMR, G729; freeswitch.SIPCodec); "" = G.711.
+	CarrierCodec string
 }
 
 // SelectIndices is the pure core: given n priority-ordered trunks and the

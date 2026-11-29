@@ -58,9 +58,9 @@
     <!-- ************************************************* -->
 
     <!--<param name="aggressive-nat-detection" value="true"/>-->
-    <!-- generous (the carrier's order) unless TRING_CARRIER_CODEC picks a
-         compressed codec (vars.xml). -->
-    <param name="inbound-codec-negotiation" value="$${carrier_codec_negotiation}"/>
+    <!-- generous: the carrier's order. A call from a trunk set to a
+         compressed codec turns greedy per call (dialplan/public.xml). -->
+    <param name="inbound-codec-negotiation" value="generous"/>
     <param name="nonce-ttl" value="60"/>
     <param name="auth-calls" value="false"/>
     <!-- Carriers authenticate by IP: only the 'carriers' ACL (acl.conf.xml,

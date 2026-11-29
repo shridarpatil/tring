@@ -145,7 +145,7 @@ func TestActiveGatewaysSkipsUndecryptableTrunk(t *testing.T) {
 	if !found {
 		t.Fatalf("got %+v, want the legacy-plaintext trunk", gws)
 	}
-	if len(cidrs) != 1 || cidrs[0].String() != "203.0.113.7/32" {
+	if len(cidrs) != 1 || cidrs[0].Prefix.String() != "203.0.113.7/32" || cidrs[0].Codec != "g711" {
 		t.Fatalf("cidrs = %v, want [203.0.113.7/32]", cidrs)
 	}
 }
