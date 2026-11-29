@@ -351,6 +351,7 @@ export interface Trunk {
   auth_acl_cidr: string;
   active: boolean;
   extra_params: Record<string, unknown>;
+  carrier_codec: "g711" | "g729" | "amr";
   created_at: string;
   updated_at: string;
   // Live state from FS (sofia status). Populated on every API response.

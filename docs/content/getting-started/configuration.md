@@ -127,7 +127,6 @@ The gateway role runs browser WebRTC on `/rtc`, the IVR, agent routing and call 
 | `TRING_TRUNK_IP` | empty | IP the FreeSWITCH trunk (external) profile binds **and** advertises. Empty uses the primary interface and advertises `TRING_PUBLIC_IP`. Set it when the carrier reaches you on a private circuit on another interface. |
 | `TRING_SIP_RELAYS` | empty | Shares this server's carrier trunk with other Tring servers (a UAT box, a dedicated instance). `name=ipv4:port:numbers` entries separated by `;`, where `numbers` is a comma-separated list of E.164 numbers and `A-B` ranges (at most 1000 per relay). Calls to a relay's numbers are sent to that server; calls from that server's IP go out over the carrier, keeping their caller ID only if it is one of the relay's numbers (otherwise the relay's first number). Each relay's IP is added to the carrier ACL. Malformed entries are skipped and logged. See [Sharing a trunk with another server](#sharing-a-trunk-with-another-server). |
 | `TRING_SIP_RELAY_GATEWAY` | empty | Gateway name of the carrier trunk that relays call out on (`t_…`, shown in the FreeSWITCH log and `sofia status`). Unset rejects relays' outbound calls. |
-| `TRING_CARRIER_CODEC` | `g711` | Codec on the carrier leg: `g711`, `g729` or `amr`. `g729` and `amr` cut each call to about a third of G.711's bandwidth (G.711 stays as fallback) and FreeSWITCH transcodes to G.711 for Tring; `g729` needs the FreeSWITCH image built with `--target g729`. See [Carrier-leg codec](#carrier-leg-codec). |
 | `TRING_WHATSAPP_ENABLED` | `false` | Loads the TLS-only `whatsapp` SIP profile for inbound WhatsApp calls. Off binds nothing. Needs the certificates described in the [WhatsApp guide](/tring/guides/whatsapp-sip/). |
 | `TRING_WHATSAPP_IP` | empty | IP the `whatsapp` profile binds. Empty uses the primary interface. |
 | `TRING_WHATSAPP_PUBLIC_IP` | empty | IP advertised to Meta in SIP/SDP. Empty falls back to `TRING_PUBLIC_IP`, then the bind IP. |
@@ -255,7 +254,7 @@ These are not in `.env.example` but are read by the binaries, Compose or FreeSWI
 
 ## Carrier-leg codec
 
-A G.711 call uses about 80 kbps each way on the carrier link. When the trunk's bandwidth, not its channel count, is the limit, set `TRING_CARRIER_CODEC` to a compressed codec the carrier offers:
+A G.711 call uses about 80 kbps each way on the carrier link. When the trunk's bandwidth, not its channel count, is the limit, set the trunk's **Carrier codec** (console → Trunks → edit; API `carrier_codec`) to a compressed codec the carrier offers. Each trunk has its own setting, and a change applies to new calls without a restart:
 
 | Value | Each way | Quality | Image |
 |---|---|---|---|
@@ -263,7 +262,7 @@ A G.711 call uses about 80 kbps each way on the carrier link. When the trunk's b
 | `amr` | ~29 kbps | AMR 12.2 (mode 7), close to G.711; mobile callers' audio is often AMR already | any (`mod_amr` + opencore-amrnb) |
 | `g729` | ~24 kbps | Noticeably more compressed; degrades faster under packet loss | `--target g729` |
 
-G.711 stays in the list as a fallback, so a carrier that doesn't offer the chosen codec still negotiates G.711. Negotiation becomes greedy (our order wins) because carriers usually list G.711 first. FreeSWITCH transcodes the carrier leg to G.711 for Tring, so agents' browsers, prompts and recordings are unchanged. Transcoding is cheap: bcg729 measured about 0.12% of one core per call.
+G.711 stays in the list as a fallback, so a carrier that doesn't offer the chosen codec still negotiates G.711. Outbound calls use the codec of the trunk they go out on. Inbound calls are matched to a trunk by the source address, so the codec applies to calls from the trunk's **Carrier source IPs**. With none set, inbound calls stay G.711. Negotiation becomes greedy (our order wins) because carriers usually list G.711 first. FreeSWITCH transcodes the carrier leg to G.711 for Tring, so agents' browsers, prompts and recordings are unchanged. Transcoding is cheap: bcg729 measured about 0.12% of one core per call.
 
 Check what the carrier offers in an inbound INVITE's SDP, e.g. `m=audio … RTP/AVP 8 0 18 123 124 101` with `a=rtpmap:123 AMR/8000`: `18` is G.729 and the `AMR/8000` payload is AMR. Use RFC 2833 DTMF (`telephone-event`), since in-band tones don't survive compressed codecs.
 
@@ -276,7 +275,7 @@ docker build --target g729 -t <your-registry>/tring-freeswitch:g729 -f freeswitc
 docker push <your-registry>/tring-freeswitch:g729
 ```
 
-Point the `freeswitch` service's `image:` in `docker-compose.yml` at it, set `TRING_CARRIER_CODEC=g729` in `.env`, and recreate the container. Rebuild only when `freeswitch/` changes. On the published image `g729` falls back to G.711, since no G.729 codec is loaded.
+Point the `freeswitch` service's `image:` in `docker-compose.yml` at it, recreate the container, and set the trunk's carrier codec to G.729. Rebuild only when `freeswitch/` changes. On the published image `g729` falls back to G.711, since no G.729 codec is loaded.
 
 ### Checking a live call
 

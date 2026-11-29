@@ -113,6 +113,7 @@ const form = ref({
   auth_acl_cidr: "",
   from_domain: "",
   auth_username: "",
+  carrier_codec: "g711" as Trunk["carrier_codec"],
   active: true,
 });
 // The edited trunk's other extra_params keys, carried through save untouched.
@@ -120,6 +121,11 @@ const extraParams = ref<Record<string, unknown>>({});
 
 const providerTypes = ["generic", "airtel", "jio", "tata"];
 const providerOptions = providerTypes.map((p) => ({ value: p, label: p }));
+const codecOptions = [
+  { value: "g711", label: "G.711 (best quality)" },
+  { value: "amr", label: "AMR (low bandwidth)" },
+  { value: "g729", label: "G.729 (low bandwidth, needs g729 image)" },
+];
 
 const formTitle = computed(() => (editing.value ? "Edit trunk" : "New trunk"));
 // Editing a trunk that already has a password: the field may stay blank
@@ -140,6 +146,7 @@ function newTrunk() {
     auth_acl_cidr: "",
     from_domain: "",
     auth_username: "",
+    carrier_codec: "g711",
     active: true,
   };
   extraParams.value = {};
@@ -161,6 +168,7 @@ async function startEdit(t: Trunk) {
     auth_acl_cidr: full.auth_acl_cidr,
     from_domain: typeof full.extra_params?.from_domain === "string" ? full.extra_params.from_domain : "",
     auth_username: typeof full.extra_params?.auth_username === "string" ? full.extra_params.auth_username : "",
+    carrier_codec: full.carrier_codec,
     active: full.active,
   };
   extraParams.value = { ...(full.extra_params || {}) };
@@ -377,6 +385,12 @@ usePoll(() => load({ silent: true }), 10000, { immediate: false });
           mono
           placeholder="10.0.0.40/29, 10.0.0.50"
           hint="IPs/CIDRs this carrier sends calls from, comma-separated. Once any trunk sets this, inbound calls from other addresses are refused (403). Empty on every trunk = accept from anywhere. Applied on save, no restart."
+        />
+        <Select
+          v-model="form.carrier_codec"
+          label="Carrier codec"
+          :options="codecOptions"
+          hint="Codec offered to this carrier first. AMR and G.729 use about a third of G.711's bandwidth (G.711 stays the fallback). Inbound calls are matched by the carrier source IPs above. New calls only."
         />
       </form>
       <template #footer>

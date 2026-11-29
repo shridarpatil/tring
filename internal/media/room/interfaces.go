@@ -113,6 +113,10 @@ type OriginateRequest struct {
 	// Codec is the audio codec to negotiate for the leg: the room's, so the
 	// answered leg plugs into it without a transcode.
 	Codec Codec
+	// CarrierCodec is the codec Trunks[0] leads its carrier leg with, as the
+	// carrier side names it (AMR, G729); "" = G.711. The carrier side
+	// transcodes it to Codec.
+	CarrierCodec string
 }
 
 // Progress is an outbound call's pre-answer state, reported on the Originate

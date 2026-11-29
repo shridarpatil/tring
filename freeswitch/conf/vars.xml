@@ -284,15 +284,9 @@
        law with no transcode (dialplan/public.xml); WhatsApp and the gateway
        legs keep the prefs above.
 
-       TRING_CARRIER_CODEC=g729|amr puts a compressed codec first on the
-       carrier leg (G.711 stays as fallback) for bandwidth-capped trunks; FS
-       transcodes it to the plug's G.711. tring-carrier-codecs maps the
-       choice to the settings below. -->
-  <X-PRE-PROCESS cmd="exec-set" data="carrier_codec_prefs=/usr/local/bin/tring-carrier-codecs prefs"/>
-  <X-PRE-PROCESS cmd="exec-set" data="carrier_codec_negotiation=/usr/local/bin/tring-carrier-codecs negotiation"/>
-  <!-- Outbound carrier offer, by the plug leg's law (dialplan/default.xml). -->
-  <X-PRE-PROCESS cmd="exec-set" data="carrier_codecs_pcma=/usr/local/bin/tring-carrier-codecs pcma"/>
-  <X-PRE-PROCESS cmd="exec-set" data="carrier_codecs_pcmu=/usr/local/bin/tring-carrier-codecs pcmu"/>
+       A trunk set to G.729 or AMR in the console gets that codec first on
+       its own calls, per call in the dialplans (public.xml, default.xml). -->
+  <X-PRE-PROCESS cmd="set" data="carrier_codec_prefs=PCMA,PCMU"/>
 
   <!--
       xmpp_client_profile and xmpp_server_profile

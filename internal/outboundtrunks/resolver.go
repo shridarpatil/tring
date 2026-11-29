@@ -54,13 +54,15 @@ func (r *Resolver) OutboundTrunks(ctx context.Context, tenant uuid.UUID) ([]trun
 			e164     string
 			trunkID  uuid.UUID
 			provType string
+			codec    string
 		)
-		if err := rows.Scan(&e164, &trunkID, &provType); err != nil {
+		if err := rows.Scan(&e164, &trunkID, &provType, &codec); err != nil {
 			return nil, fmt.Errorf("scan trunk: %w", err)
 		}
 		all = append(all, trunkselect.Trunk{
-			E164: e164,
-			Name: freeswitch.GatewayName(trunkID),
+			E164:         e164,
+			Name:         freeswitch.GatewayName(trunkID),
+			CarrierCodec: freeswitch.SIPCodec(codec),
 		})
 	}
 	if err := rows.Err(); err != nil {

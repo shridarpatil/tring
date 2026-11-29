@@ -98,6 +98,7 @@ Other keys are stored and returned but ignored. A missing or malformed value is 
 | `auth_acl_cidr` | string | IPs/CIDRs the carrier sends SIP from, canonical and comma-separated. Feeds the inbound carrier ACL. |
 | `active` | boolean | Only active trunks are rendered to FreeSWITCH. |
 | `extra_params` | object | See above. |
+| `carrier_codec` | string | `g711`, `g729` or `amr`: the codec offered to the carrier first. See [Carrier-leg codec](/tring/getting-started/configuration/#carrier-leg-codec). |
 | `created_at` | timestamp | |
 | `updated_at` | timestamp | |
 | `status` | string | List responses only. Live health: `online`, `offline`, `connecting`, `not_loaded` or `unknown`. |
@@ -147,6 +148,7 @@ Create a trunk, then re-render every gateway file and rescan FreeSWITCH.
 | `auth_acl_cidr` | string | no | Comma-separated IPs/CIDRs the carrier sends SIP from. See [authentication modes](#auth-modes). |
 | `active` | boolean | no | Default `true`. |
 | `extra_params` | object | no | Default `{}`. See [`extra_params`](#extra_params). |
+| `carrier_codec` | string | no | `g711` (default), `g729` or `amr`. Inbound calls use it when they come from `auth_acl_cidr`. |
 
 The API doesn't enforce the per-mode fields. A REGISTER trunk with no credentials, or an IP trunk with no `proxy_ip`, is saved and rendered as is.
 
@@ -196,6 +198,7 @@ curl -sS -X POST "$TRING_URL/v1/trunks" \
   "auth_acl_cidr": "198.51.100.8/29",
   "active": true,
   "extra_params": {"from_domain": "203.0.113.10"},
+  "carrier_codec": "g711",
   "created_at": "2026-10-16T10:02:31.220114+05:30",
   "updated_at": "2026-10-16T10:02:31.220114+05:30"
 }
@@ -212,6 +215,7 @@ curl -sS -X POST "$TRING_URL/v1/trunks" \
 | `400` | `sip_realm and proxy_ip must be a host or IP, optionally with :port` |
 | `400` | `extra_params.from_domain must be a host or IP` / `extra_params.auth_username may only contain …` |
 | `400` | `auth_acl_cidr: "…" is not an IP or CIDR` / `auth_acl_cidr: "…" would allow every address` |
+| `400` | `carrier_codec must be g711, g729 or amr` |
 | `409` | `a trunk with this name already exists` |
 | `500` | `trunk insert failed` |
 | `502` | `trunk saved but FreeSWITCH did not reload — retry with POST /v1/trunks/reload`. The trunk **is** saved; FreeSWITCH just hasn't picked it up. |
@@ -312,6 +316,7 @@ Update any trunk fields, then re-render and rescan.
 | `auth_acl_cidr` | string | |
 | `active` | boolean | `false` removes the gateway from FreeSWITCH. |
 | `extra_params` | object | Replaces the whole object. It is not merged. |
+| `carrier_codec` | string | `g711`, `g729` or `amr`. Applies to new calls. |
 
 ```bash
 curl -sS -X PATCH "$TRING_URL/v1/trunks/4e1f0a2b-4444-4a00-8d00-000000000001" \
@@ -333,6 +338,7 @@ curl -sS -X PATCH "$TRING_URL/v1/trunks/4e1f0a2b-4444-4a00-8d00-000000000001" \
 | `400` | `sip_realm and proxy_ip must be a host or IP, optionally with :port` |
 | `400` | `extra_params.from_domain must be a host or IP` / `extra_params.auth_username may only contain …` |
 | `400` | `auth_acl_cidr: "…" is not an IP or CIDR` / `auth_acl_cidr: "…" would allow every address` |
+| `400` | `carrier_codec must be g711, g729 or amr` |
 | `404` | `trunk not found` |
 | `409` | `a trunk with this name already exists` |
 | `500` | `update failed` |
