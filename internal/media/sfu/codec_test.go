@@ -73,30 +73,6 @@ func TestWebRoomOffersOpusFirst(t *testing.T) {
 }
 
 // A phone room offers the mic only its law, so the browser must answer it.
-// Web calls ask browsers for wideband (16 kHz) Opus: fullband buys nothing for
-// speech and costs ~12 kbps more per leg.
-func TestWebRoomCapsOpusAt16kHz(t *testing.T) {
-	s, err := sfu.New(sfu.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	sig := &offerSink{}
-	p, err := s.Join("web16", "agent", sig)
-	if err != nil {
-		t.Fatalf("join: %v", err)
-	}
-	t.Cleanup(func() { s.Leave("web16", "agent") })
-	p.Negotiate()
-	sig.mu.Lock()
-	defer sig.mu.Unlock()
-	if len(sig.offers) == 0 {
-		t.Fatal("no offer sent")
-	}
-	if want := "a=fmtp:111 minptime=10;useinbandfec=1;maxplaybackrate=16000;sprop-maxcapturerate=16000"; !strings.Contains(sig.offers[0], want) {
-		t.Fatalf("offer lacks %q:\n%s", want, sig.offers[0])
-	}
-}
-
 func TestPhoneRoomOffersOnlyItsLaw(t *testing.T) {
 	s, err := sfu.New(sfu.Config{})
 	if err != nil {
@@ -276,5 +252,80 @@ func TestInjectSourceUsesPushSource(t *testing.T) {
 	time.Sleep(20 * time.Millisecond)
 	if n := src.reads.Load(); n != 0 {
 		t.Fatalf("ReadRTP called %d times on a push source", n)
+	}
+}
+
+// mungedAnswerer is a client that rewrites its Opus fmtp before answering, as
+// a browser does with its own receive parameters, and records whether the SFU
+// accepted the answer.
+type mungedAnswerer struct {
+	*client
+	fmtp      string
+	answerErr chan error
+}
+
+func (m *mungedAnswerer) SendOffer(offer string) error {
+	if err := m.setRemote(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: offer}); err != nil {
+		return err
+	}
+	answer, err := m.pc.CreateAnswer(nil)
+	if err != nil {
+		return err
+	}
+	if err := m.pc.SetLocalDescription(answer); err != nil {
+		return err
+	}
+	lines := strings.Split(answer.SDP, "\r\n")
+	for i, l := range lines {
+		if strings.HasPrefix(l, "a=fmtp:111 ") {
+			lines[i] = "a=fmtp:111 " + m.fmtp
+		}
+	}
+	err = m.server.HandleAnswer(strings.Join(lines, "\r\n"))
+	m.answerErr <- err
+	return err
+}
+
+// A browser that answers Opus with its own playback/capture rates (Firefox
+// sends maxplaybackrate=48000) must still get Opus: the IVR prompt and hold
+// music already in the room are Opus tracks, and a peer that dropped Opus
+// can't receive them ("codec is not supported by remote").
+func TestWebRoomAcceptsBrowserOpusRates(t *testing.T) {
+	for name, fmtp := range map[string]string{
+		"firefox": "maxplaybackrate=48000;stereo=1;useinbandfec=1",
+		"capture": "minptime=10;useinbandfec=1;sprop-maxcapturerate=48000",
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, err := sfu.New(sfu.Config{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			roomID := room.RoomID("web-" + name)
+			ivr := &slowSource{id: "ivr", mark: 0xAA, total: 100}
+			if err := s.InjectSource(roomID, ivr, sfu.AudioCapability(room.Opus)); err != nil {
+				t.Fatal(err)
+			}
+			pc, err := clientAPI(t).NewPeerConnection(webrtc.Configuration{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pc.Close()
+			m := &mungedAnswerer{client: &client{t: t, pc: pc}, fmtp: fmtp, answerErr: make(chan error, 4)}
+			p, err := s.Join(roomID, "caller", m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Leave(roomID, "caller")
+			m.server = p
+			p.Negotiate()
+			select {
+			case err := <-m.answerErr:
+				if err != nil {
+					t.Fatalf("answer refused: %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("no answer")
+			}
+		})
 	}
 }
