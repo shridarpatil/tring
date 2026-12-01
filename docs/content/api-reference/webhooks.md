@@ -82,6 +82,7 @@ The body is a JSON envelope:
 | `outcome` | string | The step's result: the edge the flow takes next (`default`, `digit:2`, `timeout`, `in_hours`, `http:2xx`, `no_answer`, …). A transfer sends `answered` when someone picks up. |
 | `dtmf` | string | Keys the caller pressed in this step: the menu choice, or the digits a gather collected. Empty otherwise. |
 | `vars` | object | The flow's variables so far: `caller`, `did`, gathered values and fields from HTTP callbacks. |
+| `agent_sip` | string | On a transfer's `answered` outcome, the `sip_username` of the agent who picked up. Omitted for every other outcome, and when the transfer was to a phone number. |
 
 ### `call.ended`
 
