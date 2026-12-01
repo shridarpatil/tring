@@ -114,3 +114,55 @@ func TestWrapUpQueries(t *testing.T) {
 		t.Fatalf("other tag = %d", got)
 	}
 }
+
+// TestCallCarriesAgentSIP: the call row (and so the call.answered/ended
+// webhooks) names the agent by sip_username, which unlike agent_name doesn't
+// follow display-name edits — a CRM matches its own user on it.
+func TestCallCarriesAgentSIP(t *testing.T) {
+	f := dbtest.Setup(t)
+	ctx := context.Background()
+	q := queries.MustLoad()
+	pool := f.DB.Pool
+
+	var agentID, callID uuid.UUID
+	if err := pool.QueryRow(ctx,
+		`INSERT INTO users (tenant_id, sip_username, display_name) VALUES ($1, 'crm-user-7', 'Alice A') RETURNING id`,
+		f.TenantID).Scan(&agentID); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO calls (tenant_id, direction, status, from_number, to_number, agent_id, leg_id, source)
+		VALUES ($1, 'inbound', 'answered', 'ref-1', 'Support flow', $2, 'leg-sip', 'web') RETURNING id`,
+		f.TenantID, agentID).Scan(&callID); err != nil {
+		t.Fatal(err)
+	}
+
+	c, err := callrow.Get(ctx, f.DB, q, f.TenantID, callID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.AgentSIP == nil || *c.AgentSIP != "crm-user-7" {
+		t.Fatalf("agent_sip = %v, want crm-user-7", c.AgentSIP)
+	}
+	if c.AgentName == nil || *c.AgentName != "Alice A" {
+		t.Fatalf("agent_name = %v, want Alice A", c.AgentName)
+	}
+
+	// The list selects share Scan's column order: one of them must agree too.
+	rows, err := pool.Query(ctx, q.ListCalls, f.TenantID, 10, 0, "", "", "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var listed bool
+	for rows.Next() {
+		lc, err := callrow.Scan(rows)
+		if err != nil {
+			t.Fatal(err)
+		}
+		listed = lc.ID == callID && lc.AgentSIP != nil && *lc.AgentSIP == "crm-user-7"
+	}
+	if !listed {
+		t.Fatal("list-calls row lacks agent_sip")
+	}
+}

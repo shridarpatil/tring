@@ -20,6 +20,7 @@ Unless a section says otherwise, routes take a tenant API key or a console sessi
 | `to_number` | string | Called party. For web calls, the flow's name. |
 | `agent_id` | UUID | The agent who handled the call. Omitted when none. |
 | `agent_name` | string | That agent's display name, or `sip_username` if it has none. Omitted when none. |
+| `agent_sip` | string | That agent's `sip_username`. Unlike `agent_name` it doesn't change when the display name is edited, so use it to match the agent to your own user. Omitted when none. |
 | `client_ref` | string | The trusted caller reference your backend attached when minting the visitor's call token. Omitted when none. |
 | `source` | string | Channel: `web`, `phone` or `whatsapp`. |
 | `leg_id` | string | Opaque per-call leg identifier. Treat it as an opaque string. |
@@ -228,6 +229,7 @@ curl -sS "$TRING_URL/v1/calls?status=ended&page=1&limit=25" \
       "to_number": "+919800000001",
       "agent_id": "a1b2c3d4-0000-4000-8000-000000000001",
       "agent_name": "Agent One",
+      "agent_sip": "agent1",
       "source": "phone",
       "leg_id": "7d3e9f10-0000-4000-8000-000000000001/pstn-example-call-1",
       "started_at": "2026-10-16T10:30:00.000000+05:30",
