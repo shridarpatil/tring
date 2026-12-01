@@ -251,7 +251,14 @@ func (s *Server) sendNodeWebhook(roomID room.RoomID, flowID string, ev ivrdrive.
 	if cl, ok := s.cfg.Calls.(interface{ CallID(string) uuid.UUID }); ok {
 		callID = cl.CallID(string(roomID))
 	}
-	s.cfg.Webhooks.Send(tenant, hookID, webhook.EventIVRNode, map[string]any{
+	s.cfg.Webhooks.Send(tenant, hookID, webhook.EventIVRNode, nodeWebhookData(callID, flowID, ev, s.answeringAgent(roomID, ev.Outcome)))
+}
+
+// nodeWebhookData is the ivr.node payload. agentSIP names who answered a
+// transfer (its "answered" outcome); it is omitted when empty: other outcomes,
+// or a transfer to a phone number.
+func nodeWebhookData(callID uuid.UUID, flowID string, ev ivrdrive.NodeEvent, agentSIP string) map[string]any {
+	data := map[string]any{
 		"call_id":    callID,
 		"flow_id":    flowID,
 		"node_id":    ev.Node.ID,
@@ -260,7 +267,25 @@ func (s *Server) sendNodeWebhook(roomID room.RoomID, flowID string, ev ivrdrive.
 		"outcome":    ev.Outcome,
 		"dtmf":       ev.DTMF,
 		"vars":       ev.Vars,
-	})
+	}
+	if agentSIP != "" {
+		data["agent_sip"] = agentSIP
+	}
+	return data
+}
+
+// answeringAgent is the sip_username of the agent who answered roomID's
+// transfer, for an "answered" outcome; "" otherwise. The agent's join stamps
+// the call log (Calls.Answered) before it resolves the ring, so by the time the
+// transfer reports "answered" the call log already holds who it was.
+func (s *Server) answeringAgent(roomID room.RoomID, outcome string) string {
+	if outcome != "answered" {
+		return ""
+	}
+	if cl, ok := s.cfg.Calls.(interface{ AgentSIP(string) string }); ok {
+		return cl.AgentSIP(string(roomID))
+	}
+	return ""
 }
 
 // setEndWebhook records the flow's "on call end" webhook on the room's CDR.

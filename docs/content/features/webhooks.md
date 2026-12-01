@@ -10,7 +10,7 @@ Webhooks push call events from Tring to your backend as signed HTTP `POST` reque
 
 | Where | Event | Sent when |
 |---|---|---|
-| Any IVR node: **Notify webhook** in the node's properties panel | `ivr.node` | The step finishes, with its result and the caller's input. A **Transfer** sends it when someone answers, or when nobody does. |
+| Any IVR node: **Notify webhook** in the node's properties panel | `ivr.node` | The step finishes, with its result and the caller's input. A **Transfer** sends it when someone answers (naming the agent in `agent_sip`), or when nobody does. |
 | The flow: **On call end** in the flow editor's toolbar | `call.ended` | A call through this flow ends, however it ended: the caller hung up in a menu or the queue, after talking to an agent, or the flow ended the call. |
 | The flow: **On wrap-up**, next to **On call end** | `call.wrapped_up` | The agent's [wrap-up](/tring/features/agents-and-routing/#call-wrap-up) of a call through this flow is closed, and again every time the outcome is edited through the API. |
 
