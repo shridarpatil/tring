@@ -518,7 +518,7 @@ FROM users WHERE tenant_id = $1 AND sip_username = $2;
 SELECT c.id, c.tenant_id, c.direction::text, c.status::text, c.from_number, c.to_number,
        c.agent_id, c.leg_id, c.started_at, c.answered_at, c.ended_at,
        c.duration_seconds, c.hangup_cause, c.recording_url, c.ivr_path,
-       COALESCE(NULLIF(a.display_name, ''), a.sip_username), c.client_ref, c.source::text,
+       COALESCE(NULLIF(a.display_name, ''), a.sip_username), a.sip_username, c.client_ref, c.source::text,
        COALESCE(c.room_id, ''),
        c.disposition_id, d.name, c.notes, c.wrapped_up_at, c.wrap_up_end
 FROM calls c LEFT JOIN users a ON a.id = c.agent_id
@@ -536,7 +536,7 @@ WHERE c.id = $1 AND c.tenant_id = $2;
 SELECT c.id, c.tenant_id, c.direction::text, c.status::text, c.from_number, c.to_number,
        c.agent_id, c.leg_id, c.started_at, c.answered_at, c.ended_at,
        c.duration_seconds, c.hangup_cause, c.recording_url, c.ivr_path,
-       COALESCE(NULLIF(a.display_name, ''), a.sip_username), c.client_ref, c.source::text,
+       COALESCE(NULLIF(a.display_name, ''), a.sip_username), a.sip_username, c.client_ref, c.source::text,
        COALESCE(c.room_id, ''),
        c.disposition_id, d.name, c.notes, c.wrapped_up_at, c.wrap_up_end
 FROM calls c LEFT JOIN users a ON a.id = c.agent_id
@@ -567,7 +567,7 @@ ORDER BY c.started_at DESC LIMIT $2 OFFSET $3;
 SELECT c.id, c.tenant_id, c.direction::text, c.status::text, c.from_number, c.to_number,
        c.agent_id, c.leg_id, c.started_at, c.answered_at, c.ended_at,
        c.duration_seconds, c.hangup_cause, c.recording_url, c.ivr_path,
-       COALESCE(NULLIF(a.display_name, ''), a.sip_username), c.client_ref, c.source::text,
+       COALESCE(NULLIF(a.display_name, ''), a.sip_username), a.sip_username, c.client_ref, c.source::text,
        COALESCE(c.room_id, ''),
        c.disposition_id, d.name, c.notes, c.wrapped_up_at, c.wrap_up_end,
        qs.team, qs.enqueued_at, qs.sla_seconds
@@ -1055,7 +1055,7 @@ WITH ev AS (
 SELECT c.id, c.tenant_id, c.direction::text, c.status::text, c.from_number, c.to_number,
        c.agent_id, c.leg_id, c.started_at, c.answered_at, c.ended_at,
        c.duration_seconds, c.hangup_cause, c.recording_url, c.ivr_path,
-       COALESCE(NULLIF(a.display_name, ''), a.sip_username), c.client_ref, c.source::text,
+       COALESCE(NULLIF(a.display_name, ''), a.sip_username), a.sip_username, c.client_ref, c.source::text,
        COALESCE(c.room_id, ''),
        c.disposition_id, d.name, c.notes, c.wrapped_up_at, c.wrap_up_end,
        NOT (c.agent_id IS NOT DISTINCT FROM $2 OR c.id IN (SELECT call_id FROM ev WHERE type = 'answered'))
@@ -1092,7 +1092,7 @@ WHERE c.tenant_id = $1
 SELECT c.id, c.tenant_id, c.direction::text, c.status::text, c.from_number, c.to_number,
        c.agent_id, c.leg_id, c.started_at, c.answered_at, c.ended_at,
        c.duration_seconds, c.hangup_cause, c.recording_url, c.ivr_path,
-       COALESCE(NULLIF(a.display_name, ''), a.sip_username), c.client_ref, c.source::text,
+       COALESCE(NULLIF(a.display_name, ''), a.sip_username), a.sip_username, c.client_ref, c.source::text,
        COALESCE(c.room_id, ''),
        c.disposition_id, d.name, c.notes, c.wrapped_up_at, c.wrap_up_end,
        qs.team, qs.enqueued_at, qs.sla_seconds
@@ -1294,7 +1294,7 @@ ORDER BY u.sip_username;
 SELECT c.id, c.tenant_id, c.direction::text, c.status::text, c.from_number, c.to_number,
        c.agent_id, c.leg_id, c.started_at, c.answered_at, c.ended_at,
        c.duration_seconds, c.hangup_cause, c.recording_url, c.ivr_path,
-       COALESCE(NULLIF(a.display_name, ''), a.sip_username), c.client_ref, c.source::text,
+       COALESCE(NULLIF(a.display_name, ''), a.sip_username), a.sip_username, c.client_ref, c.source::text,
        COALESCE(c.room_id, ''),
        c.disposition_id, d.name, c.notes, c.wrapped_up_at, c.wrap_up_end
 FROM calls c LEFT JOIN users a ON a.id = c.agent_id

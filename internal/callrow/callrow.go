@@ -19,14 +19,17 @@ import (
 // Call is a calls-table row. Column order matches Scan and the get-call /
 // list-calls queries.
 type Call struct {
-	ID           uuid.UUID  `json:"id"`
-	TenantID     uuid.UUID  `json:"tenant_id"`
-	Direction    string     `json:"direction"`
-	Status       string     `json:"status"`
-	FromNumber   string     `json:"from_number"`
-	ToNumber     string     `json:"to_number"`
-	AgentID      *uuid.UUID `json:"agent_id,omitempty"`
-	AgentName    *string    `json:"agent_name,omitempty"` // display_name|sip of the handling agent
+	ID         uuid.UUID  `json:"id"`
+	TenantID   uuid.UUID  `json:"tenant_id"`
+	Direction  string     `json:"direction"`
+	Status     string     `json:"status"`
+	FromNumber string     `json:"from_number"`
+	ToNumber   string     `json:"to_number"`
+	AgentID    *uuid.UUID `json:"agent_id,omitempty"`
+	AgentName  *string    `json:"agent_name,omitempty"` // display_name|sip of the handling agent
+	// AgentSIP is the handling agent's sip_username: stable across display-name
+	// edits, so a CRM can match it to its own user without an id mapping.
+	AgentSIP     *string    `json:"agent_sip,omitempty"`
 	ClientRef    *string    `json:"client_ref,omitempty"` // embedder-supplied caller identity (vs guest_*)
 	Source       string     `json:"source"`               // call channel: web | phone | whatsapp
 	LegID        string     `json:"leg_id"`               // opaque per-call leg id (FS channel UUID or pion leg)
@@ -107,7 +110,7 @@ func scan(scanner interface{ Scan(...interface{}) error }, c *Call, extra ...int
 	dest := append([]interface{}{
 		&c.ID, &c.TenantID, &c.Direction, &c.Status, &c.FromNumber, &c.ToNumber,
 		&c.AgentID, &c.LegID, &c.StartedAt, &c.AnsweredAt, &c.EndedAt,
-		&c.DurationSec, &c.HangupCause, &c.RecordingURL, &ivrPath, &c.AgentName, &c.ClientRef, &c.Source,
+		&c.DurationSec, &c.HangupCause, &c.RecordingURL, &ivrPath, &c.AgentName, &c.AgentSIP, &c.ClientRef, &c.Source,
 		&c.RoomID, &dispID, &dispName, &c.Notes, &c.WrappedUpAt, &c.WrapUpEnd,
 	}, extra...)
 	err := scanner.Scan(dest...)
