@@ -174,3 +174,26 @@ func TestCallEndedDeliveredSignedWithHeaders(t *testing.T) {
 	case <-time.After(300 * time.Millisecond):
 	}
 }
+
+// Call loads the call record the generic webhooks carry, scoped to the tenant.
+func TestCallLoadsRecord(t *testing.T) {
+	fx := dbtest.Setup(t)
+	ctx := context.Background()
+	seedAgent(t, fx, "alice")
+	l := callcdr.New(fx.DB, nil, t.TempDir(), nil, nil)
+	roomID := fx.TenantID.String() + "/call-record"
+	l.Started(ctx, fx.TenantID, roomID, "cust-42", "Support flow", "web", "cust-42", "caller-pid")
+	l.Answered(roomID, "a-pid", "alice")
+	callID := l.CallID(roomID)
+
+	c, err := l.Call(ctx, fx.TenantID, callID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.ClientRef == nil || *c.ClientRef != "cust-42" || c.AgentSIP == nil || *c.AgentSIP != "alice" {
+		t.Fatalf("call = client_ref %v agent_sip %v, want cust-42 / alice", c.ClientRef, c.AgentSIP)
+	}
+	if _, err := l.Call(ctx, uuid.New(), callID); err == nil {
+		t.Fatal("another tenant read the call")
+	}
+}

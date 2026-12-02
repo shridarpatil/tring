@@ -44,10 +44,11 @@ import (
 // Event names sent to webhooks. Kept as constants so handler code doesn't
 // drift from listener filtering on the integrator side.
 const (
-	EventCampaignAttempt = "campaign.attempt.finished" // campaign attempt reached a terminal outcome
-	EventIVRNode         = "ivr.node"                  // an IVR node with a webhook finished (a transfer: answered or not)
-	EventCallEnded       = "call.ended"                // a call whose flow has an "on call end" webhook ended
-	EventCallWrappedUp   = "call.wrapped_up"           // an agent saved, or the timer closed, a call's wrap-up
+	EventCampaignAttempt    = "campaign.attempt.finished" // campaign attempt reached a terminal outcome
+	EventIVRNode            = "ivr.node"                  // an IVR node with a webhook finished (a transfer: answered or not)
+	EventCallEnded          = "call.ended"                // a call whose flow has an "on call end" webhook ended
+	EventCallRecordingReady = "call.recording_ready"      // that call's recording was published (sent to the same webhook)
+	EventCallWrappedUp      = "call.wrapped_up"           // an agent saved, or the timer closed, a call's wrap-up
 )
 
 type Notifier struct {

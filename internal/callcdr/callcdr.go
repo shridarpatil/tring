@@ -154,12 +154,18 @@ func (l *Log) emitCallID(ctx context.Context, tenant, callID, webhookID uuid.UUI
 	if l.hooks == nil || webhookID == uuid.Nil {
 		return
 	}
-	c, err := callrow.Get(ctx, l.db, l.q, tenant, callID)
+	c, err := l.Call(ctx, tenant, callID)
 	if err != nil {
 		l.log.Warn("cdr: webhook payload lookup failed", "event", event, "call", callID, "err", err)
 		return
 	}
 	l.hooks.Send(tenant, webhookID, event, callrow.Payload(c))
+}
+
+// Call loads callID's record (row + tags) for tenant: the object every
+// webhook carries as data.call, the same one GET /v1/calls/{id} returns.
+func (l *Log) Call(ctx context.Context, tenant, callID uuid.UUID) (callrow.Call, error) {
+	return callrow.Get(ctx, l.db, l.q, tenant, callID)
 }
 
 // New builds a Log. blob may be nil (S3 off for every tenant); dir is the recordings spool;

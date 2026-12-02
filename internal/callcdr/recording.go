@@ -8,7 +8,10 @@ import (
 	"sort"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/shridarpatil/tring/internal/media/record"
+	"github.com/shridarpatil/tring/internal/webhook"
 )
 
 func (l *Log) processRecording(ctx context.Context, j *recordingJob) error {
@@ -71,6 +74,16 @@ func (l *Log) processRecording(ctx context.Context, j *recordingJob) error {
 		}
 		j.Published = true
 		j.RemoveOutput = uploaded
+		if err := l.recordings.save(j); err != nil {
+			return err
+		}
+	}
+	// Tell the flow's on-call-end webhook the recording is ready. Sent before
+	// the checkpoint, so a crash in between sends it again on recovery: at
+	// least once, never zero.
+	if j.Published && j.EndHook != uuid.Nil && !j.Notified {
+		l.emitCallID(ctx, j.Tenant, j.CallID, j.EndHook, webhook.EventCallRecordingReady)
+		j.Notified = true
 		if err := l.recordings.save(j); err != nil {
 			return err
 		}
