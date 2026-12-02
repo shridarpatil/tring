@@ -117,7 +117,9 @@ func (r *Router) Run(ctx context.Context, cfg RouteConfig, candidates func(conte
 		if time.Now().After(deadline) || ctx.Err() != nil || exhausted() {
 			return true
 		}
-		return len(r.available(ctx, cfg, candidates)) > 0 && r.queue.IsHead(ctx, qkey, waiter)
+		// Head first: only the caller at the front can be served next, so the
+		// others skip the member check (a team-sized read) on every tick.
+		return r.queue.IsHead(ctx, qkey, waiter) && len(r.available(ctx, cfg, candidates)) > 0
 	}
 
 	for {

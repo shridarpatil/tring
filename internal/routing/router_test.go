@@ -232,3 +232,49 @@ func TestRouterRingAllReservesEveryRungAgent(t *testing.T) {
 		t.Fatalf("rings = %v reserved = %v, want all three rung and reserved", spy.rings, spy.reserved)
 	}
 }
+
+// pollEffects holds by polling ready every few ms, as the pion plane does.
+type pollEffects struct{ fakeEffects }
+
+func (p *pollEffects) Hold(ctx context.Context, max time.Duration, ready func() bool) {
+	deadline := time.Now().Add(max)
+	for ctx.Err() == nil && time.Now().Before(deadline) && !ready() {
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// Only the caller at the head of the queue checks for free agents while
+// waiting: the others can't be served first, and each check reads the whole
+// team. A busy day with hundreds waiting would otherwise read the team
+// hundreds of times per tick.
+func TestQueuedCallersBehindTheHeadDontPollMembers(t *testing.T) {
+	r := newRouter()
+	cfg := RouteConfig{TenantID: "t1", Team: "sales", RingSeconds: time.Millisecond, MaxWait: time.Minute}
+	var mu sync.Mutex
+	reads := map[string]int{}
+	members := func(who string) func(context.Context) []string {
+		return func(context.Context) []string {
+			mu.Lock()
+			reads[who]++
+			mu.Unlock()
+			return nil // nobody free: both callers queue
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); r.Run(ctx, cfg, members("head"), &pollEffects{fakeEffects{alive: true}}) }()
+	time.Sleep(50 * time.Millisecond) // head queues first
+	go func() { defer wg.Done(); r.Run(ctx, cfg, members("second"), &pollEffects{fakeEffects{alive: true}}) }()
+	time.Sleep(300 * time.Millisecond)
+	cancel()
+	wg.Wait()
+	mu.Lock()
+	defer mu.Unlock()
+	if reads["head"] < 10 {
+		t.Fatalf("head read the team %d times, want it polling", reads["head"])
+	}
+	if reads["second"] > 3 {
+		t.Fatalf("caller behind the head read the team %d times while waiting, want none beyond its first look", reads["second"])
+	}
+}

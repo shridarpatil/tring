@@ -3,12 +3,14 @@ package routing
 import (
 	"context"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/shridarpatil/tring/internal/cache"
+	"github.com/shridarpatil/tring/internal/presence"
 )
 
 // testRedis returns a cache pointing at a real Redis (TRING_TEST_REDIS or the
@@ -122,3 +124,34 @@ func TestRedisQueueSkipsDeadHead(t *testing.T) {
 func TestRedisQueueEnqueueFront(t *testing.T) {
 	testRejoinFront(t, NewRedisQueue(testRedis(t)), "test:"+uuid.NewString())
 }
+
+// The batched availability filter (one round trip for reservations, one for
+// presence) keeps exactly the agents the one-by-one checks keep.
+func TestFilterAvailableBatchedMatchesSingleReads(t *testing.T) {
+	c := testRedis(t)
+	ctx := context.Background()
+	tenant := "t-" + time.Now().Format("150405.000000000")
+	pres := presence.New(c)
+	res := NewRedisReservations(c)
+	for _, sip := range []string{"a", "b", "c", "d"} {
+		pres.MarkOnline(ctx, tenant, sip)
+	}
+	pres.MarkOnCall(ctx, tenant, "b")
+	claim := Acquire(ctx, res, tenant, "c")
+	if claim == nil {
+		t.Fatal("could not reserve c")
+	}
+	defer claim.Release()
+	sips := []string{"a", "b", "c", "d", "offline"}
+	got := FilterAvailable(ctx, pres, res, tenant, sips)
+	if want := []string{"a", "d"}; !slices.Equal(got, want) {
+		t.Fatalf("FilterAvailable = %v, want %v", got, want)
+	}
+	// The one-by-one path (a store that can't batch) agrees.
+	if got := FilterAvailable(ctx, pres, singleOnly{res}, tenant, sips); !slices.Equal(got, []string{"a", "d"}) {
+		t.Fatalf("unbatched FilterAvailable = %v, want [a d]", got)
+	}
+}
+
+// singleOnly hides a store's batch read.
+type singleOnly struct{ Reservations }
