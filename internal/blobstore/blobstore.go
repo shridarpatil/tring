@@ -29,6 +29,7 @@ type Config struct {
 	SecretKey string
 	Prefix    string // object-key prefix; default "recordings"
 	UseSSL    bool
+	LinkTTL   time.Duration // lifetime of SignedURL links (tenants.s3_link_ttl_seconds)
 }
 
 // DialFunc dials S3 endpoints. The Resolver passes the safehttp guard, since
@@ -40,6 +41,7 @@ type Store struct {
 	client *minio.Client
 	bucket string
 	prefix string
+	ttl    time.Duration
 }
 
 // New builds a Store, or returns (nil, nil) when S3 isn't configured (no
@@ -80,7 +82,7 @@ func build(cfg Config, dial DialFunc) (*Store, error) {
 	if prefix == "" {
 		prefix = "recordings"
 	}
-	return &Store{client: cli, bucket: cfg.Bucket, prefix: prefix}, nil
+	return &Store{client: cli, bucket: cfg.Bucket, prefix: prefix, ttl: cfg.LinkTTL}, nil
 }
 
 // iamProvider fetches IAM-role credentials with a client of its own. Left
@@ -140,6 +142,17 @@ func (s *Store) Probe(ctx context.Context, tenant string) (leftover string, dele
 		return key, err, nil
 	}
 	return "", nil, nil
+}
+
+// SignedURL pre-signs a GET for key that works without credentials until the
+// store's LinkTTL runs out: a bearer link, so hand it only to the tenant's own
+// webhook. With IAM-role credentials AWS also ends it with the role session.
+func (s *Store) SignedURL(ctx context.Context, key string) (string, error) {
+	u, err := s.client.PresignedGetObject(ctx, s.bucket, key, s.ttl, nil)
+	if err != nil {
+		return "", err
+	}
+	return u.String(), nil
 }
 
 // Get opens an object for reading; the caller closes it. Returns an error if

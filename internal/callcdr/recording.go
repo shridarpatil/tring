@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/shridarpatil/tring/internal/callrow"
 	"github.com/shridarpatil/tring/internal/media/record"
 	"github.com/shridarpatil/tring/internal/webhook"
 )
@@ -82,7 +83,7 @@ func (l *Log) processRecording(ctx context.Context, j *recordingJob) error {
 	// the checkpoint, so a crash in between sends it again on recovery: at
 	// least once, never zero.
 	if j.Published && j.EndHook != uuid.Nil && !j.Notified {
-		l.emitCallID(ctx, j.Tenant, j.CallID, j.EndHook, webhook.EventCallRecordingReady)
+		l.emitRecordingReady(ctx, j)
 		j.Notified = true
 		if err := l.recordings.save(j); err != nil {
 			return err
@@ -112,6 +113,45 @@ func removeRecordingFile(path string) error {
 		return nil
 	}
 	return err
+}
+
+// emitRecordingReady sends call.recording_ready to the job's webhook. When the
+// recording is in the tenant's S3, recording_url is a pre-signed S3 link valid
+// for the tenant's link expiry; otherwise (or if signing fails) it stays the
+// Tring API path. Best-effort, like every webhook send.
+func (l *Log) emitRecordingReady(ctx context.Context, j *recordingJob) {
+	if l.hooks == nil {
+		return
+	}
+	c, err := l.Call(ctx, j.Tenant, j.CallID)
+	if err != nil {
+		l.log.Warn("cdr: webhook payload lookup failed", "event", webhook.EventCallRecordingReady, "call", j.CallID, "err", err)
+		return
+	}
+	if u := l.signedRecordingURL(ctx, j); u != "" {
+		c.RecordingURL = &u
+	}
+	l.hooks.Send(j.Tenant, j.EndHook, webhook.EventCallRecordingReady, callrow.Payload(c))
+}
+
+// signedRecordingURL pre-signs the call's S3 recording, or "" when it isn't in
+// S3 or can't be signed (logged; the API path is sent instead).
+func (l *Log) signedRecordingURL(ctx context.Context, j *recordingJob) string {
+	var leg string
+	var key *string
+	if err := l.db.Pool.QueryRow(ctx, l.q.GetCallRecording, j.CallID, j.Tenant).Scan(&leg, &key); err != nil || key == nil || *key == "" {
+		return ""
+	}
+	store, err := l.blob.For(ctx, j.Tenant.String())
+	if err != nil || !store.Enabled() {
+		return ""
+	}
+	u, err := store.SignedURL(ctx, *key)
+	if err != nil {
+		l.log.Warn("cdr: recording link signing failed; sending the API path", "call", j.CallID, "err", err)
+		return ""
+	}
+	return u
 }
 
 // publishRecording makes the rendered file servable: it stamps the call's

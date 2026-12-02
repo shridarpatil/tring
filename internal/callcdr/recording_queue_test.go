@@ -8,12 +8,14 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/shridarpatil/tring/internal/blobstore"
 	"github.com/shridarpatil/tring/internal/callrow"
 	"github.com/shridarpatil/tring/internal/dbtest"
 	"github.com/shridarpatil/tring/internal/media/record"
@@ -400,5 +402,36 @@ func TestRecordingReadyOldJobSendsNothing(t *testing.T) {
 	var url string
 	if err := fx.DB.Pool.QueryRow(context.Background(), "SELECT COALESCE(recording_url, '') FROM calls WHERE id=$1", j.CallID).Scan(&url); err != nil || url == "" {
 		t.Fatalf("old job not published: %q %v", url, err)
+	}
+}
+
+// A recording uploaded to the tenant's S3 is announced with a pre-signed S3
+// link as recording_url, valid for the tenant's link expiry.
+func TestRecordingReadySignsS3Recording(t *testing.T) {
+	fx := dbtest.Setup(t)
+	dir := t.TempDir()
+	spy := &readySpy{}
+	cfg := blobstore.Config{Bucket: "rec", Region: "ap-south-1", Endpoint: "s3.example.com",
+		AccessKey: "AKIAEXAMPLE", SecretKey: "secret", UseSSL: true, Prefix: "recordings", LinkTTL: time.Hour}
+	blob := blobstore.NewResolver(func(context.Context, string) (blobstore.Config, error) { return cfg, nil }, nil)
+	l := New(fx.DB, blob, dir, queueTestLogger(), nil).WithWebhooks(spy)
+	j := renderedJob(t, fx, l, dir)
+	j.EndHook = uuid.New()
+	j.Published = true // uploaded earlier; recovery only notifies and cleans up
+	ctx := context.Background()
+	if _, err := fx.DB.Pool.Exec(ctx, l.q.SetCallRecording, j.LegID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.DB.Pool.Exec(ctx, l.q.SetCallRecordingS3, j.LegID, "recordings/t/2026/12/02/"+j.LegID+".ogg"); err != nil {
+		t.Fatal(err)
+	}
+	runRecovered(t, l, j)
+
+	if len(spy.calls) != 1 || spy.calls[0].RecordingURL == nil {
+		t.Fatalf("sent %v", spy.events)
+	}
+	u := *spy.calls[0].RecordingURL
+	if !strings.HasPrefix(u, "https://s3.example.com/rec/recordings/t/2026/12/02/"+j.LegID+".ogg?") || !strings.Contains(u, "X-Amz-Expires=3600") {
+		t.Fatalf("recording_url = %q, want a 1h signed S3 link", u)
 	}
 }

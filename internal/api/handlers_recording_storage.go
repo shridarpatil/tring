@@ -23,6 +23,9 @@ type recordingStorage struct {
 	UseSSL    bool   `json:"use_ssl"`
 	AccessKey string `json:"access_key"`
 	HasSecret bool   `json:"has_secret"`
+	// LinkTTLSeconds is how long the pre-signed S3 link in a
+	// call.recording_ready webhook stays valid.
+	LinkTTLSeconds int `json:"link_ttl_seconds"`
 	// Warning is set on a save that worked but needs attention (e.g. the test
 	// file could not be deleted).
 	Warning string `json:"warning,omitempty"`
@@ -36,6 +39,8 @@ type putRecordingStorage struct {
 	UseSSL    *bool  `json:"use_ssl"` // omitted = true
 	AccessKey string `json:"access_key"`
 	SecretKey string `json:"secret_key"` // "" = keep the stored secret
+	// LinkTTLSeconds: omitted = keep the stored expiry.
+	LinkTTLSeconds *int `json:"link_ttl_seconds"`
 }
 
 var (
@@ -46,6 +51,12 @@ var (
 	s3AccessRe   = regexp.MustCompile(`^[\x21-\x7e]{0,128}$`)
 )
 
+// The pre-signed link's lifetime: 1 minute .. 7 days (S3's SigV4 maximum).
+const (
+	minLinkTTL = 60
+	maxLinkTTL = 7 * 24 * 3600
+)
+
 // storageProbeTimeout bounds the test write on save.
 const storageProbeTimeout = 15 * time.Second
 
@@ -53,8 +64,10 @@ const storageProbeTimeout = 15 * time.Second
 // (sealed).
 func (s *Server) loadRecordingStorage(ctx context.Context, tenant string) (blobstore.Config, error) {
 	var c blobstore.Config
+	var ttl int
 	err := s.db.Pool.QueryRow(ctx, s.q.GetTenantS3, tenant).Scan(
-		&c.Bucket, &c.Region, &c.Endpoint, &c.Prefix, &c.UseSSL, &c.AccessKey, &c.SecretKey)
+		&c.Bucket, &c.Region, &c.Endpoint, &c.Prefix, &c.UseSSL, &c.AccessKey, &c.SecretKey, &ttl)
+	c.LinkTTL = time.Duration(ttl) * time.Second
 	return c, err
 }
 
@@ -62,6 +75,7 @@ func storageView(c blobstore.Config) recordingStorage {
 	return recordingStorage{
 		Bucket: c.Bucket, Region: c.Region, Endpoint: c.Endpoint, Prefix: c.Prefix,
 		UseSSL: c.UseSSL, AccessKey: c.AccessKey, HasSecret: c.SecretKey != "",
+		LinkTTLSeconds: int(c.LinkTTL / time.Second),
 	}
 }
 
@@ -92,6 +106,8 @@ func (s *Server) validateStorage(req putRecordingStorage) string {
 		return "access_key must be printable ASCII without spaces"
 	case req.AccessKey == "" && req.SecretKey != "":
 		return "secret_key needs an access_key"
+	case req.LinkTTLSeconds != nil && (*req.LinkTTLSeconds < minLinkTTL || *req.LinkTTLSeconds > maxLinkTTL):
+		return "link_ttl_seconds must be between 60 (1 minute) and 604800 (7 days)"
 	case req.Bucket != "" && req.Endpoint == "" && req.Region == "":
 		// Without it minio asks AWS for the bucket's region
 		// (s3:GetBucketLocation), which a minimal recording policy lacks.
@@ -202,7 +218,7 @@ func (s *Server) handlePutRecordingStorage(w http.ResponseWriter, r *http.Reques
 	}
 
 	if _, err := s.db.Pool.Exec(r.Context(), s.q.UpdateTenantS3, t.ID,
-		req.Bucket, req.Region, req.Endpoint, req.Prefix, useSSL, req.AccessKey, newSealed); err != nil {
+		req.Bucket, req.Region, req.Endpoint, req.Prefix, useSSL, req.AccessKey, newSealed, req.LinkTTLSeconds); err != nil {
 		s.writeServerError(w, r, http.StatusInternalServerError, "update failed", err)
 		return
 	}

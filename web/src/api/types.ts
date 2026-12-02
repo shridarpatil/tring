@@ -373,6 +373,9 @@ export interface RecordingStorage {
   use_ssl: boolean;
   access_key: string;
   has_secret: boolean;
+  // Lifetime of the pre-signed S3 link in call.recording_ready webhooks
+  // (60..604800). Applies to the link only; stored files never expire.
+  link_ttl_seconds: number;
   // Set on a save that worked but needs attention (test file not deleted).
   warning?: string;
 }

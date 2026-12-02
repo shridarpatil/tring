@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"time"
 
 	"github.com/shridarpatil/tring/internal/db"
 	"github.com/shridarpatil/tring/internal/queries"
@@ -75,11 +76,13 @@ var errSealedNoKey = errors.New("s3 secret is encrypted but TRING_SECRETS_KEY is
 func DBLoader(d *db.DB, q *queries.Queries, box *secretbox.Box) Loader {
 	return func(ctx context.Context, tenant string) (Config, error) {
 		var c Config
+		var ttl int
 		if err := d.Pool.QueryRow(ctx, q.GetTenantS3, tenant).Scan(
-			&c.Bucket, &c.Region, &c.Endpoint, &c.Prefix, &c.UseSSL, &c.AccessKey, &c.SecretKey,
+			&c.Bucket, &c.Region, &c.Endpoint, &c.Prefix, &c.UseSSL, &c.AccessKey, &c.SecretKey, &ttl,
 		); err != nil {
 			return Config{}, err
 		}
+		c.LinkTTL = time.Duration(ttl) * time.Second
 		if c.SecretKey == "" {
 			return c, nil
 		}

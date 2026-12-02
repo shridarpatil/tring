@@ -48,3 +48,24 @@ func TestDescribeBlocked(t *testing.T) {
 		t.Errorf("Describe = %q", got)
 	}
 }
+
+// SignedURL pre-signs a GET for key, valid for the store's link TTL. With
+// static keys and a region it's computed locally: no request is made.
+func TestSignedURL(t *testing.T) {
+	s, err := New(Config{Bucket: "rec", Region: "ap-south-1", Endpoint: "s3.example.com",
+		AccessKey: "AKIAEXAMPLE", SecretKey: "secret", UseSSL: true, LinkTTL: 10 * time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	u, err := s.SignedURL(ctx, "recordings/t1/2026/12/02/leg.ogg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"https://s3.example.com/rec/recordings/t1/2026/12/02/leg.ogg?", "X-Amz-Expires=600", "X-Amz-Signature="} {
+		if !strings.Contains(u, want) {
+			t.Errorf("signed URL %q lacks %q", u, want)
+		}
+	}
+}
