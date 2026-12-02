@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
@@ -33,7 +32,7 @@ func (s *Server) handleAgentToken(w http.ResponseWriter, r *http.Request) {
 	// The {id} param accepts either the agent UUID or its sip_username, so an
 	// integrator can mint a token straight from their CRM user id (= sip_username)
 	// without a separate id lookup.
-	id, sipUsername, err := s.resolveAgentRef(r.Context(), t.ID, chi.URLParam(r, "id"))
+	id, sipUsername, err := s.resolveAgentRef(r.Context(), t.ID, pathParam(r, "id"))
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "agent not found")
 		return
