@@ -509,7 +509,7 @@ onMounted(async () => {
       <input v-model="flowName" placeholder="Flow name" class="fe-name-input" />
       <Toggle v-model="isActive" label="Active" />
       <Toggle v-model="isOutgoingEnd" label="Outgoing Post-Call" :disabled="!isActive" />
-      <label class="fe-endhook" title="Sent call.ended when a call through this flow ends, however it ended">
+      <label class="fe-endhook" title="Sent call.ended when a call through this flow ends, however it ended, and call.recording_ready when its recording is stored">
         <span>On call end</span>
         <select v-model="endWebhookId">
           <option value="">No webhook</option>
