@@ -4,7 +4,7 @@ description: Register webhooks for IVR flows, the ivr.node and call.ended payloa
 order: 16
 ---
 
-A webhook is a registered URL, with optional headers and an active/disabled status. IVR flows pick webhooks from this registry: a node's **Notify webhook** sends `ivr.node` when the step finishes, and a flow's **On call end** webhook sends `call.ended` when a call through that flow ends. Tring POSTs a signed JSON body. For the concepts, see [Webhooks](/tring/features/webhooks/).
+A webhook is a registered URL, with optional headers and an active/disabled status. IVR flows pick webhooks from this registry: a node's **Notify webhook** sends `ivr.node` when the step finishes, and a flow's **Call events** webhook receives every call-level event for calls through that flow: `call.answered`, `call.ended`, `call.recording_ready` and `call.wrapped_up`. Tring POSTs a signed JSON body. For the concepts, see [Webhooks](/tring/features/webhooks/).
 
 All management routes take a tenant API key with the `full` scope, or a console session. See [Authentication](/tring/api-reference/authentication/).
 
@@ -13,12 +13,13 @@ All management routes take a tenant API key with the `full` scope, or a console 
 | Event | Sent when | Picked in |
 |---|---|---|
 | `ivr.node` | An IVR step that names a webhook finishes. A transfer sends it when someone answers (`outcome: "answered"`) or nobody does. If the caller hangs up during the step, it is sent with `outcome: "hangup"` and the flow stops there. | A node's **Notify webhook** (`config.webhook_id`) |
-| `call.ended` | A call through the flow ends, however it ended: the caller hung up in the IVR or queue, after an agent, or the flow ended the call. | The flow's **On call end** (`end_webhook_id` in the definition) |
-| `call.recording_ready` | That call's recording is stored and can be downloaded. Not sent when the call wasn't recorded or the recording failed. | The flow's **On call end**: the same webhook as `call.ended` |
-| `call.wrapped_up` | A call's wrap-up is closed: the agent saved, or the timer ran out. Also on every [outcome edit](/tring/api-reference/dispositions-and-tags/#patch-v1callsidwrap-up). Never sent for calls that ran no flow. | The flow's **On wrap-up** (`wrap_up_webhook_id` in the definition) |
+| `call.answered` | An agent (or a number the flow dialled) picks up a call through the flow. A transfer to another agent sends it again for the new agent. Use it for a CRM screen-pop. | The flow's **Call events** (`end_webhook_id` in the definition) |
+| `call.ended` | A call through the flow ends, however it ended: the caller hung up in the IVR or queue, after an agent, or the flow ended the call. | The flow's **Call events** |
+| `call.recording_ready` | That call's recording is stored and can be downloaded. Not sent when the call wasn't recorded or the recording failed. | The flow's **Call events** |
+| `call.wrapped_up` | A call's wrap-up is closed: the agent saved, or the timer ran out. Also on every [outcome edit](/tring/api-reference/dispositions-and-tags/#patch-v1callsidwrap-up). Never sent for calls that ran no flow. | The flow's **Call events** |
 | `campaign.attempt.finished` | A campaign attempt reaches its final outcome. See [Campaigns](/tring/api-reference/campaigns/#results) for the payload. | The campaign's `webhook_id` |
 
-A disabled or deleted webhook is skipped silently. `ivr.node` and `call.ended` are sent by the gateway, in the background, so they never delay the call.
+A disabled or deleted webhook is skipped silently. Call and node events are sent in the background, so they never delay the call. One flow sends all its call events to one webhook, so handle them in one endpoint and ignore event types you don't use.
 
 :::caution
 - `call.ended` has no `recording_url`: the recording is merged after the call ends. Wait for `call.recording_ready`, sent to the same webhook once the file is stored.
@@ -123,6 +124,35 @@ So one handler can read `data.call.client_ref`, `data.call.agent_sip` and `data.
 
 Any step can also report `hangup` (the caller hung up during it; the flow stops there) or `error` (the step failed). A transfer that was answered sends only `answered`: there is no second `ivr.node` when that conversation ends. Use `call.ended` for that.
 
+### `call.answered`
+
+Sent to the flow's **Call events** webhook each time someone picks up a call through the flow: the first agent, a [transfer](/tring/api-reference/flows/#node-types)'s new agent, or a number the flow dialled (then `agent_sip` is absent). `data.call` has `status: "answered"`, `answered_at` and the agent who picked up. Use it to show the caller's record to that agent.
+
+```json
+{
+  "event": "call.answered",
+  "delivery_id": "2f9d1c3a-8888-4b00-9c00-000000000005",
+  "created": "2026-10-24T05:36:51.410000Z",
+  "data": {
+    "call": {
+      "id": "c0ffee00-6666-4a00-8f00-000000000001",
+      "direction": "inbound",
+      "status": "answered",
+      "from_number": "CRM-CLIENT-42",
+      "client_ref": "CRM-CLIENT-42",
+      "source": "web",
+      "agent_id": "a1b2c3d4-0000-4000-8000-000000000001",
+      "agent_name": "Agent One",
+      "agent_sip": "agent1",
+      "started_at": "2026-10-24T11:06:25.118204+05:30",
+      "answered_at": "2026-10-24T11:06:51.402190+05:30"
+    }
+  }
+}
+```
+
+The sample is shortened; the real object has every call field.
+
 ### `call.ended`
 
 `data.call` is the [call object](/tring/api-reference/calls/#the-call-object) as `GET /v1/calls/{id}` returns it once the call has settled: `status: "ended"`, `duration_seconds`, `hangup_cause` and the agent, if one answered.
@@ -156,7 +186,7 @@ Any step can also report `hangup` (the caller hung up during it; the flow stops 
 
 ### `call.recording_ready`
 
-Sent to the flow's **On call end** webhook once the call's recording is stored: merged, and uploaded when the tenant stores recordings in S3. Calls that weren't recorded, or whose recording failed, send none. `data.call` is the call object with `recording_url` set:
+Sent to the flow's **Call events** webhook once the call's recording is stored: merged, and uploaded when the tenant stores recordings in S3. Calls that weren't recorded, or whose recording failed, send none. `data.call` is the call object with `recording_url` set:
 
 - **Recording in the tenant's S3:** a pre-signed S3 link. It downloads the file with no credentials until it expires, after the **recording link expiry** set with the [S3 storage settings](/tring/api-reference/tenant/#the-recording-storage-object) (default 1 hour). Only the link expires; the stored file is kept. Treat it as a secret: anyone who has it can download the recording until then. With the server's IAM role instead of access keys, AWS also ends the link when the role's session does (a few hours).
 - **Recording on the server's disk** (or if signing fails): the API path `/v1/calls/{id}/recording`, downloaded with your API key.
@@ -228,7 +258,7 @@ Earlier releases sent `ivr.node` and `campaign.attempt.finished` with their fiel
 | `campaign.attempt.finished` | `data.call_id` | `data.call.id` (`data.call` is `null` when no call was placed) |
 | `campaign.attempt.finished` | `data.campaign_id`, `recipient_id`, `attempt_id`, `status`, `reason`, `answered`, `external_ref`, `test` | the same names under `data.campaign` |
 
-`call.ended` and `call.wrapped_up` are unchanged. `call.recording_ready` is new and goes to the flow's **On call end** webhook, so a handler for that webhook should ignore events it doesn't expect.
+`call.ended` and `call.wrapped_up` payloads are unchanged. `call.answered` and `call.recording_ready` are new. A flow's **On call end** and **On wrap-up** settings are now one setting, **Call events** (`end_webhook_id`), which receives all four call events; `wrap_up_webhook_id` in a flow definition is no longer read, so pick the wrap-up webhook as Call events instead. A handler for that webhook should ignore events it doesn't expect.
 
 ## Verifying signatures
 
@@ -375,7 +405,7 @@ Your endpoint should be idempotent: de-duplicate on `Tring-Delivery`.
 
 ### POST /v1/webhooks
 
-Register a webhook. Then pick it in a flow: a node's **Notify webhook**, or the flow's **On call end**.
+Register a webhook. Then pick it in a flow: a node's **Notify webhook**, or the flow's **Call events**.
 
 **Request body**
 

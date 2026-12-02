@@ -93,8 +93,7 @@ func (s *Server) startIVR(roomID room.RoomID, flowID, callerRef string, vars map
 		return
 	}
 
-	s.setEndWebhook(roomID, flow.EndWebhookID)
-	s.setWrapUpWebhook(roomID, flow.WrapUpWebhookID)
+	s.setCallEventWebhook(roomID, flow)
 
 	onJourney := func(path []ivr.Step) {
 		if s.cfg.Calls != nil {
@@ -261,7 +260,16 @@ func (s *Server) sendNodeWebhook(roomID room.RoomID, flowID string, ev ivrdrive.
 	}()
 }
 
-// setEndWebhook records the flow's "on call end" webhook on the room's CDR.
+// setCallEventWebhook records the flow's one "Call events" webhook on the
+// room's CDR for every call-level event: answered, ended and recording ready
+// (EndWebhook) and wrapped up, which is stored on the row because the wrap-up
+// usually closes after the live call is gone (WrapUpWebhook).
+func (s *Server) setCallEventWebhook(roomID room.RoomID, flow *ivr.Flow) {
+	s.setEndWebhook(roomID, flow.EndWebhookID)
+	s.setWrapUpWebhook(roomID, flow.EndWebhookID)
+}
+
+// setEndWebhook records the flow's call-events webhook on the room's CDR.
 func (s *Server) setEndWebhook(roomID room.RoomID, webhookID string) {
 	id, err := uuid.Parse(webhookID)
 	if err != nil {
@@ -272,7 +280,7 @@ func (s *Server) setEndWebhook(roomID room.RoomID, webhookID string) {
 	}
 }
 
-// setWrapUpWebhook records the flow's wrap-up webhook on the room's CDR.
+// setWrapUpWebhook records the webhook sent call.wrapped_up on the call row.
 func (s *Server) setWrapUpWebhook(roomID room.RoomID, webhookID string) {
 	id, err := uuid.Parse(webhookID)
 	if err != nil {

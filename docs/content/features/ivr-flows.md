@@ -36,7 +36,7 @@ The definition is JSON:
 | `entry_node` | Id of the first node. The editor always saves its Start node, `node_start`. Required. |
 | `nodes[]` | `id`, `type`, `label`, `position` (editor canvas only) and a type-specific `config` object. |
 | `edges[]` | `from` node id, `to` node id, and `condition`: the **outcome** of the `from` node that follows this edge. |
-| `end_webhook_id` | Optional. The webhook sent `call.ended` when a call through this flow ends, however it ended. Set with **On call end** in the editor's toolbar. See [Webhooks](/tring/features/webhooks/). |
+| `end_webhook_id` | Optional. The webhook that receives every call event for calls through this flow (answered, ended, recording ready, wrapped up). Set with **Call events** in the editor's toolbar. See [Webhooks](/tring/features/webhooks/). |
 
 ### How a call walks the graph
 

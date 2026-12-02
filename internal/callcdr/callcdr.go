@@ -409,6 +409,21 @@ func (l *Log) answered(roomID string, agentPID room.ParticipantID, agentSip stri
 	if l.events != nil {
 		l.events.Publish(ctx, ac.tenant.String(), events.TypeCallAnswered, answeredEvent(ac.id, answeredAgentID, answeredAgentName, time.Now()))
 	}
+	// call.answered to the flow's call-events webhook, off the join path: the
+	// row (status, agent) is already stamped above. Each answer sends one, so
+	// a transfer's new agent gets its own.
+	if agentPID != "" {
+		l.mu.Lock()
+		hook := ac.endHook
+		l.mu.Unlock()
+		if hook != uuid.Nil {
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				l.emitCall(ctx, ac, hook, webhook.EventCallAnswered)
+			}()
+		}
+	}
 	if ac.rec == nil || agentPID == "" {
 		return nil
 	}

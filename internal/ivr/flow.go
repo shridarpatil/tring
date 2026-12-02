@@ -52,13 +52,11 @@ type Flow struct {
 	Nodes     []Node `json:"nodes"`
 	Edges     []Edge `json:"edges"`
 	EntryNode string `json:"entry_node"`
-	// EndWebhookID is the registered webhook sent call.ended when a call that
-	// ran this flow ends ("" = none). A node's own webhook is its config's
-	// "webhook_id".
+	// EndWebhookID is the flow's "Call events" webhook ("" = none): every
+	// call-level event for a call that ran this flow (call.answered,
+	// call.ended, call.recording_ready, call.wrapped_up). A node's own webhook
+	// (ivr.node) is its config's "webhook_id".
 	EndWebhookID string `json:"end_webhook_id,omitempty"`
-	// WrapUpWebhookID is the registered webhook sent call.wrapped_up when the
-	// agent's wrap-up for a call that ran this flow closes ("" = none).
-	WrapUpWebhookID string `json:"wrap_up_webhook_id,omitempty"`
 }
 
 // Parse unmarshals a flow definition and enforces the one invariant the walker

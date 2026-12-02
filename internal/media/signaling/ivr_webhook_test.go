@@ -129,3 +129,24 @@ func TestWebhookCall(t *testing.T) {
 		t.Fatalf("got %v, want %s", c, want.ID)
 	}
 }
+
+// hookRecorder records which webhook the call log was given for each purpose.
+type hookRecorder struct {
+	CallLog
+	end, wrapUp uuid.UUID
+}
+
+func (h *hookRecorder) EndWebhook(_ string, id uuid.UUID)    { h.end = id }
+func (h *hookRecorder) WrapUpWebhook(_ string, id uuid.UUID) { h.wrapUp = id }
+
+// The flow's one call-events webhook gets every call-level event, wrap-up
+// included.
+func TestCallEventWebhookCoversWrapUp(t *testing.T) {
+	rec := &hookRecorder{}
+	s := &Server{cfg: Config{Calls: rec}}
+	id := uuid.New()
+	s.setCallEventWebhook("t/r", &ivr.Flow{EndWebhookID: id.String()})
+	if rec.end != id || rec.wrapUp != id {
+		t.Fatalf("end = %s, wrap-up = %s, want both %s", rec.end, rec.wrapUp, id)
+	}
+}

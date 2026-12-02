@@ -99,7 +99,7 @@ How it behaves:
 - An agent who places a call (the dial pad or a CRM click-to-call) ends their wrap-up first.
 - Your backend can set or change the outcome at any time with [`PATCH /v1/calls/{id}/wrap-up`](/tring/api-reference/dispositions-and-tags/#patch-v1callsidwrap-up). The console call log shows the outcome read-only.
 
-The outcome is part of the [call object](/tring/api-reference/calls/#the-call-object), and the flow's **On wrap-up** [webhook](/tring/features/webhooks/#choosing-what-sends) reports it.
+The outcome is part of the [call object](/tring/api-reference/calls/#the-call-object), and the flow's **Call events** [webhook](/tring/features/webhooks/#choosing-what-sends) reports it.
 
 ## Teams
 

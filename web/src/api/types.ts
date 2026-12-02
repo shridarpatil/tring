@@ -294,8 +294,7 @@ export interface IVRFlowData {
   nodes: IVRNode[];
   edges: IVREdge[];
   entry_node: string;
-  wrap_up_webhook_id?: string; // webhook sent call.wrapped_up when the agent finishes wrap-up
-  end_webhook_id?: string; // webhook sent call.ended when a call through this flow ends
+  end_webhook_id?: string; // the flow's "Call events" webhook: call.answered/ended/recording_ready/wrapped_up
 }
 
 export interface Flow {

@@ -42,6 +42,48 @@ func (h *hookSpy) Send(_, webhookID uuid.UUID, event string, data interface{}) {
 	}
 }
 
+// waitFor waits until the spy has n events (some are sent in the background).
+func (h *hookSpy) waitFor(t *testing.T, n int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		h.mu.Lock()
+		got := len(h.got)
+		h.mu.Unlock()
+		if got >= n {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("got %v, want %d events", h.got, n)
+}
+
+// only returns the last call sent with event and how many were sent.
+func (h *hookSpy) only(t *testing.T, event string) (callrow.Call, int) {
+	t.Helper()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var c callrow.Call
+	n := 0
+	for i, e := range h.got {
+		if e == event {
+			c, n = h.call[i], n+1
+		}
+	}
+	return c, n
+}
+
+func (h *hookSpy) hookFor(event string) uuid.UUID {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for i, e := range h.got {
+		if e == event {
+			return h.ids[i]
+		}
+	}
+	return uuid.Nil
+}
+
 func seedAgent(t *testing.T, fx *dbtest.Fixture, sip string) uuid.UUID {
 	t.Helper()
 	var id uuid.UUID
@@ -53,8 +95,8 @@ func seedAgent(t *testing.T, fx *dbtest.Fixture, sip string) uuid.UUID {
 	return id
 }
 
-// A call whose flow has an "on call end" webhook sends call.ended to it, once,
-// with the settled call. Answering sends nothing.
+// A call whose flow has a call-events webhook sends call.ended to it, once,
+// with the settled call (answering also sends call.answered; see below).
 func TestEndedSendsCallEndedToFlowWebhook(t *testing.T) {
 	fx := dbtest.Setup(t)
 	ctx := context.Background()
@@ -73,10 +115,11 @@ func TestEndedSendsCallEndedToFlowWebhook(t *testing.T) {
 	l.Ended(roomID, "caller_hangup")
 	l.Ended(roomID, "again") // idempotent: no second call.ended
 
-	if strings.Join(spy.got, ",") != webhook.EventCallEnded || spy.ids[0] != hookID {
+	spy.waitFor(t, 2) // call.answered is sent in the background
+	ended, n := spy.only(t, webhook.EventCallEnded)
+	if n != 1 || spy.hookFor(webhook.EventCallEnded) != hookID {
 		t.Fatalf("sent %v to %v, want one call.ended to %s", spy.got, spy.ids, hookID)
 	}
-	ended := spy.call[0]
 	if ended.Status != "ended" || ended.EndedAt == nil || ended.DurationSec == nil {
 		t.Errorf("call.ended status = %q ended_at = %v duration = %v, want settled", ended.Status, ended.EndedAt, ended.DurationSec)
 	}
@@ -99,6 +142,54 @@ func TestEndedWithoutFlowWebhookSendsNothing(t *testing.T) {
 	l.Ended(roomID, "caller_hangup")
 
 	if len(spy.got) != 0 {
+		t.Fatalf("sent %v, want nothing", spy.got)
+	}
+}
+
+// An agent answering sends call.answered to the flow's call-events webhook,
+// with the agent on the call; a transfer's second agent sends another. The
+// caller's own join is not an answer.
+func TestAnsweredSendsCallAnswered(t *testing.T) {
+	fx := dbtest.Setup(t)
+	ctx := context.Background()
+	seedAgent(t, fx, "alice")
+	seedAgent(t, fx, "bob")
+	spy := &hookSpy{}
+	l := callcdr.New(fx.DB, nil, t.TempDir(), nil, nil).WithWebhooks(spy)
+	hookID := uuid.New()
+	roomID := fx.TenantID.String() + "/answered-hooks"
+	l.Started(ctx, fx.TenantID, roomID, "cust-42", "Support", "web", "cust-42", "caller-pid")
+	l.EndWebhook(roomID, hookID)
+
+	l.Answered(roomID, "caller-pid", "")
+	l.Answered(roomID, "alice-pid", "alice")
+	spy.waitFor(t, 1)
+	c, n := spy.only(t, webhook.EventCallAnswered)
+	if n != 1 || spy.hookFor(webhook.EventCallAnswered) != hookID {
+		t.Fatalf("sent %v to %v, want one call.answered to %s", spy.got, spy.ids, hookID)
+	}
+	if c.Status != "answered" || c.AgentSIP == nil || *c.AgentSIP != "alice" || c.ClientRef == nil || *c.ClientRef != "cust-42" {
+		t.Fatalf("call.answered call = status %q agent %v client_ref %v", c.Status, c.AgentSIP, c.ClientRef)
+	}
+
+	l.Answered(roomID, "bob-pid", "bob") // transferred to bob
+	spy.waitFor(t, 2)
+	if c, n := spy.only(t, webhook.EventCallAnswered); n != 2 || c.AgentSIP == nil || *c.AgentSIP != "bob" {
+		t.Fatalf("after transfer: %d call.answered, last agent %v; want 2, bob", n, c.AgentSIP)
+	}
+}
+
+// No call-events webhook: answering sends nothing.
+func TestAnsweredWithoutFlowWebhookSendsNothing(t *testing.T) {
+	fx := dbtest.Setup(t)
+	seedAgent(t, fx, "alice")
+	spy := &hookSpy{}
+	l := callcdr.New(fx.DB, nil, t.TempDir(), nil, nil).WithWebhooks(spy)
+	roomID := fx.TenantID.String() + "/answered-nohook"
+	l.Started(context.Background(), fx.TenantID, roomID, "v", "Support", "web", "", "caller-pid")
+	l.Answered(roomID, "alice-pid", "alice")
+	time.Sleep(200 * time.Millisecond)
+	if spy.got != nil {
 		t.Fatalf("sent %v, want nothing", spy.got)
 	}
 }
