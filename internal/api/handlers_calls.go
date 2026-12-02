@@ -293,6 +293,59 @@ func (s *Server) handleGetCallRecording(w http.ResponseWriter, r *http.Request) 
 	s.serveCallRecording(w, r, t.ID, id)
 }
 
+// recordingLink is a pre-signed S3 link to a call's recording.
+type recordingLink struct {
+	URL       string    `json:"url"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// handleGetCallRecordingLink returns a fresh pre-signed S3 link to a call's
+// recording, valid for the tenant's link expiry, so a CRM can hand a browser a
+// playable URL long after the call.recording_ready link expired. A recording
+// that isn't in S3 (local disk, not recorded, bucket since cleared) is a 404:
+// the client downloads GET /v1/calls/{id}/recording instead.
+func (s *Server) handleGetCallRecordingLink(w http.ResponseWriter, r *http.Request) {
+	t := tenantFromCtx(r.Context())
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+	var leg string
+	var s3Key *string
+	err = s.db.Pool.QueryRow(r.Context(), s.q.GetCallRecording, id, t.ID).Scan(&leg, &s3Key)
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "call not found")
+		return
+	}
+	if err != nil {
+		s.writeServerError(w, r, http.StatusInternalServerError, "query failed", err)
+		return
+	}
+	const notInS3 = "recording not in S3 storage; download it from /v1/calls/{id}/recording"
+	if s3Key == nil || *s3Key == "" {
+		writeError(w, http.StatusNotFound, notInS3)
+		return
+	}
+	store, err := s.blob.For(r.Context(), t.ID.String())
+	if err != nil {
+		s.log.Error("recording store config unusable", "tenant_id", t.ID, "err", err)
+		writeError(w, http.StatusBadGateway, "recording store unavailable")
+		return
+	}
+	if !store.Enabled() {
+		writeError(w, http.StatusNotFound, notInS3)
+		return
+	}
+	u, expires, err := store.SignedURL(r.Context(), *s3Key)
+	if err != nil {
+		s.log.Error("recording link signing failed", "tenant_id", t.ID, "call", id, "err", err)
+		writeError(w, http.StatusBadGateway, "recording store unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, recordingLink{URL: u, ExpiresAt: expires.UTC()})
+}
+
 // serveCallRecording streams the recording of a call already authorized by
 // the caller; the lookup is still tenant-filtered.
 func (s *Server) serveCallRecording(w http.ResponseWriter, r *http.Request, tenantID, id uuid.UUID) {

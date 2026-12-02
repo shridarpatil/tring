@@ -59,9 +59,13 @@ func TestSignedURL(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	u, err := s.SignedURL(ctx, "recordings/t1/2026/12/02/leg.ogg")
+	before := time.Now()
+	u, exp, err := s.SignedURL(ctx, "recordings/t1/2026/12/02/leg.ogg")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if want := before.Add(10 * time.Minute); exp.Before(want) || exp.After(want.Add(2*time.Second)) {
+		t.Errorf("expiry = %v, want about %v", exp, want)
 	}
 	for _, want := range []string{"https://s3.example.com/rec/recordings/t1/2026/12/02/leg.ogg?", "X-Amz-Expires=600", "X-Amz-Signature="} {
 		if !strings.Contains(u, want) {

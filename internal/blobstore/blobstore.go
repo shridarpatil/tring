@@ -145,14 +145,16 @@ func (s *Store) Probe(ctx context.Context, tenant string) (leftover string, dele
 }
 
 // SignedURL pre-signs a GET for key that works without credentials until the
-// store's LinkTTL runs out: a bearer link, so hand it only to the tenant's own
-// webhook. With IAM-role credentials AWS also ends it with the role session.
-func (s *Store) SignedURL(ctx context.Context, key string) (string, error) {
+// store's LinkTTL runs out, and returns when that is: a bearer link, so hand
+// it only to the tenant itself. With IAM-role credentials AWS also ends it
+// with the role session.
+func (s *Store) SignedURL(ctx context.Context, key string) (string, time.Time, error) {
+	expires := time.Now().Add(s.ttl)
 	u, err := s.client.PresignedGetObject(ctx, s.bucket, key, s.ttl, nil)
 	if err != nil {
-		return "", err
+		return "", time.Time{}, err
 	}
-	return u.String(), nil
+	return u.String(), expires, nil
 }
 
 // Get opens an object for reading; the caller closes it. Returns an error if

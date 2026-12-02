@@ -161,7 +161,7 @@ Sent to the flow's **On call end** webhook once the call's recording is stored: 
 - **Recording in the tenant's S3:** a pre-signed S3 link. It downloads the file with no credentials until it expires, after the **recording link expiry** set with the [S3 storage settings](/tring/api-reference/tenant/#the-recording-storage-object) (default 1 hour). Only the link expires; the stored file is kept. Treat it as a secret: anyone who has it can download the recording until then. With the server's IAM role instead of access keys, AWS also ends the link when the role's session does (a few hours).
 - **Recording on the server's disk** (or if signing fails): the API path `/v1/calls/{id}/recording`, downloaded with your API key.
 
-Download the file soon after this event. To fetch it again later, use `GET /v1/calls/{id}/recording`, which always returns the API path and doesn't expire.
+Download the file soon after this event. Later, get a fresh link with [`GET /v1/calls/{id}/recording-link`](/tring/api-reference/calls/#get-v1callsidrecording-link), or download through the API with `GET /v1/calls/{id}/recording` (the path in `recording_url` everywhere else, which doesn't expire).
 
 ```json
 {

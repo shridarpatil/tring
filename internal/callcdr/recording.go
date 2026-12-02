@@ -146,7 +146,7 @@ func (l *Log) signedRecordingURL(ctx context.Context, j *recordingJob) string {
 	if err != nil || !store.Enabled() {
 		return ""
 	}
-	u, err := store.SignedURL(ctx, *key)
+	u, _, err := store.SignedURL(ctx, *key)
 	if err != nil {
 		l.log.Warn("cdr: recording link signing failed; sending the API path", "call", j.CallID, "err", err)
 		return ""
