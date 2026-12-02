@@ -111,6 +111,25 @@ func (r *redisReservations) Renew(ctx context.Context, key, owner string, ttl ti
 func (r *redisReservations) Release(ctx context.Context, key, owner string) {
 	_, _ = r.c.CompareDelete(ctx, resvRedisKey(key), owner)
 }
+
+// ReservedMany reports Reserved for each key in one round trip, or ok=false
+// when Redis can't answer.
+func (r *redisReservations) ReservedMany(ctx context.Context, keys []string) (map[string]bool, bool) {
+	rk := make([]string, len(keys))
+	for i, k := range keys {
+		rk[i] = resvRedisKey(k)
+	}
+	vals, ok := r.c.MGet(ctx, rk...)
+	if !ok {
+		return nil, false
+	}
+	out := make(map[string]bool, len(keys))
+	for i, k := range keys {
+		out[k] = vals[i] != nil
+	}
+	return out, true
+}
+
 func (r *redisReservations) Reserved(ctx context.Context, key string) bool {
 	_, ok := r.c.Get(ctx, resvRedisKey(key))
 	return ok

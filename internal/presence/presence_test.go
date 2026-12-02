@@ -126,3 +126,29 @@ func TestWrapUpNotAvailable(t *testing.T) {
 		t.Error("after MarkOnline the agent should be Available")
 	}
 }
+
+// One round trip reads a team's presence, with the same answers as reading
+// agent by agent.
+func TestAvailableManyMatchesSingleReads(t *testing.T) {
+	c := testRedis(t)
+	s := New(c)
+	ctx := context.Background()
+	tenant := uuid.NewString()
+	s.MarkOnline(ctx, tenant, "free")
+	s.MarkOnCall(ctx, tenant, "busy")
+	s.MarkWrapUp(ctx, tenant, "wrapping")
+	sips := []string{"free", "busy", "wrapping", "offline"}
+
+	many, ok := s.AvailableMany(ctx, tenant, sips)
+	if !ok {
+		t.Fatal("AvailableMany failed")
+	}
+	for _, sip := range sips {
+		if many[sip] != s.Available(ctx, tenant, sip) {
+			t.Errorf("%s: AvailableMany %v, Available %v", sip, many[sip], s.Available(ctx, tenant, sip))
+		}
+	}
+	if !many["free"] || many["busy"] || many["wrapping"] || many["offline"] {
+		t.Errorf("AvailableMany = %v, want only free", many)
+	}
+}

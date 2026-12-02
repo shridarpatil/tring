@@ -228,6 +228,28 @@ func (s *Store) Available(ctx context.Context, tenant, sip string) bool {
 	return ok && string(v) != StatusOnCall && string(v) != StatusWrapUp
 }
 
+// AvailableMany reports Available for each of sips in one round trip, or
+// ok=false when Redis can't answer (the caller then asks one by one).
+func (s *Store) AvailableMany(ctx context.Context, tenant string, sips []string) (map[string]bool, bool) {
+	if !s.Enabled() {
+		return nil, false
+	}
+	keys := make([]string, len(sips))
+	for i, sip := range sips {
+		keys[i] = key(tenant, sip)
+	}
+	vals, ok := s.c.MGet(ctx, keys...)
+	if !ok {
+		return nil, false
+	}
+	out := make(map[string]bool, len(sips))
+	for i, sip := range sips {
+		v := vals[i]
+		out[sip] = v != nil && string(v) != StatusOnCall && string(v) != StatusWrapUp
+	}
+	return out, true
+}
+
 // IsOnline reports whether an agent currently has a live marker (online or on a
 // call). Only meaningful when Enabled().
 func (s *Store) IsOnline(ctx context.Context, tenant, sip string) bool {

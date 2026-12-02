@@ -72,6 +72,29 @@ func (c *Cache) Get(ctx context.Context, key string) ([]byte, bool) {
 	return b, true
 }
 
+// MGet returns the bytes at each key, in order, in one round trip: nil for a
+// missing key. ok is false on a nil cache or a Redis error, so the caller can
+// fall back to reading key by key.
+func (c *Cache) MGet(ctx context.Context, keys ...string) ([][]byte, bool) {
+	if c == nil {
+		return nil, false
+	}
+	if len(keys) == 0 {
+		return nil, true
+	}
+	vals, err := c.rdb.MGet(ctx, keys...).Result()
+	if err != nil {
+		return nil, false
+	}
+	out := make([][]byte, len(vals))
+	for i, v := range vals {
+		if s, ok := v.(string); ok {
+			out[i] = []byte(s)
+		}
+	}
+	return out, true
+}
+
 // Set stores val at key with the given TTL. Best-effort: a nil cache or a
 // Redis error is ignored, since the caller already holds the value and a
 // failed write just means the next read misses again. A ttl <= 0 stores the
