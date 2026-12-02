@@ -28,6 +28,8 @@ const form = ref({
   use_ssl: true,
   access_key: "",
   secret_key: "",
+  // Minutes in the form; seconds on the wire.
+  link_minutes: "60",
 });
 const saving = ref(false);
 const error = ref("");
@@ -46,6 +48,7 @@ function fill(s: RecordingStorage) {
     use_ssl: s.use_ssl,
     access_key: s.access_key,
     secret_key: "",
+    link_minutes: String(Math.round(s.link_ttl_seconds / 60)),
   };
 }
 
@@ -77,11 +80,12 @@ async function save() {
   error.value = "";
   warning.value = "";
   try {
-    const { secret_key, ...rest } = form.value;
+    const { secret_key, link_minutes, ...rest } = form.value;
     // Local disk = no bucket; the other S3 fields are kept for switching back.
     const fields = {
       ...rest,
       bucket: kind.value === "s3" ? rest.bucket.trim() : "",
+      link_ttl_seconds: Math.round(Number(link_minutes) * 60),
     };
     const body = secret_key ? { ...fields, secret_key } : fields;
     const saved = await api.put<RecordingStorage>(PATH, body);
@@ -190,7 +194,17 @@ async function removeKeys() {
           "
         />
       </div>
-      <Toggle v-model="form.use_ssl" label="Use HTTPS" />
+      <div class="grid grid-2">
+        <TextField
+          v-model="form.link_minutes"
+          type="number"
+          label="Recording link expiry (minutes)"
+          mono
+          required
+          hint="How long the signed S3 link sent in the call.recording_ready webhook works (1 to 10080). Only the link expires; stored recordings are kept."
+        />
+      </div>
+            <Toggle v-model="form.use_ssl" label="Use HTTPS" />
     </template>
     <p v-else class="text-lighter">
       Recordings are kept in this server's recordings folder and served from

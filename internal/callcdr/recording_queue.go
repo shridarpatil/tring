@@ -47,6 +47,11 @@ type recordingJob struct {
 	Rendered     bool                `json:"rendered"`
 	Published    bool                `json:"published"`
 	RemoveOutput bool                `json:"remove_output"`
+	// EndHook is the flow's "on call end" webhook, sent call.recording_ready
+	// once the recording is published; Notified checkpoints that send. Both
+	// are omitted by jobs spooled before they existed, which send nothing.
+	EndHook  uuid.UUID `json:"end_webhook_id,omitempty"`
+	Notified bool      `json:"notified,omitempty"`
 }
 
 type recordingQueue struct {
@@ -262,7 +267,8 @@ func (q *recordingQueue) close(ctx context.Context) error {
 func (l *Log) queueRecording(ac *activeCall) {
 	j := &recordingJob{Version: 1, CallID: ac.id, LegID: ac.legID, Tenant: ac.tenant,
 		StartedAt: ac.startedAt, QueuedAt: time.Now(), Rate: ac.recRate, Format: ac.recFormat,
-		Audio: ac.rec.Tracks(), Video: ac.rec.VideoTracks(), Duration: ac.rec.Duration()}
+		Audio: ac.rec.Tracks(), Video: ac.rec.VideoTracks(), Duration: ac.rec.Duration(),
+		EndHook: ac.endHook}
 	if len(j.Audio) == 0 && len(j.Video) == 0 {
 		return // unanswered/no-media calls need no job or filesystem work
 	}

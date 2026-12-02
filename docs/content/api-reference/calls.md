@@ -337,7 +337,7 @@ curl -sS "$TRING_URL/v1/calls/c0ffee00-6666-4a00-8f00-000000000003/events" \
 
 Download a call's recording. Recording starts when the agent answers, so the IVR and queue time isn't included. Tenants turn recording on with `record_calls` in [tenant settings](/tring/api-reference/tenant/).
 
-**Auth:** tenant API key or console session. The recording is streamed through the API with your credential; there's no public or pre-signed link.
+**Auth:** tenant API key or console session. The recording is streamed through the API with your credential. For a link a browser can play without credentials, use [`GET /v1/calls/{id}/recording-link`](#get-v1callsidrecording-link).
 
 ```bash
 curl -sS "$TRING_URL/v1/calls/c0ffee00-6666-4a00-8f00-000000000003/recording" \
@@ -359,6 +359,38 @@ curl -sS "$TRING_URL/v1/calls/c0ffee00-6666-4a00-8f00-000000000003/recording" \
 :::caution
 Recordings are personal data. Fetch them server-side, store them only where your retention policy allows, and don't hand an API key to a browser to play them.
 :::
+
+### GET /v1/calls/{id}/recording-link
+
+A fresh pre-signed S3 link to a call's recording, for recordings stored in the tenant's S3 bucket. It downloads the file with no credentials until `expires_at`, after the tenant's [recording link expiry](/tring/api-reference/tenant/#the-recording-storage-object) (default 1 hour). Use it to let a browser play a recording, for example when a user opens a call in your CRM after the link in [`call.recording_ready`](/tring/api-reference/webhooks/#callrecording-ready) has expired. Each request signs a new link; only the link expires, never the stored file.
+
+**Auth:** tenant API key (`full` or `calls` scope) or console session.
+
+```bash
+curl -sS "$TRING_URL/v1/calls/c0ffee00-6666-4a00-8f00-000000000003/recording-link" \
+  -H "Authorization: Bearer $TRING_API_KEY"
+```
+
+**Response** `200 OK`:
+
+```json
+{
+  "url": "https://example-bucket.s3.ap-south-1.amazonaws.com/recordings/…/7d3e9f10-….ogg?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Expires=3600&X-Amz-Signature=…",
+  "expires_at": "2026-12-02T11:30:00Z"
+}
+```
+
+Anyone who has the link can download the recording until it expires, so sign one when a user asks to play it rather than storing it. With the server's IAM role instead of access keys, AWS also ends the link when the role's session does (a few hours).
+
+**Errors**
+
+| Status | Message |
+|---|---|
+| `400` | `invalid id` |
+| `404` | `call not found` |
+| `404` | `recording not in S3 storage; download it from /v1/calls/{id}/recording` (stored on the server's disk, not recorded, or the tenant has since removed its bucket) |
+| `502` | `recording store unavailable` (the tenant's S3 config can't be used, or signing failed) |
+| `500` | `query failed` |
 
 ## Controlling live calls
 

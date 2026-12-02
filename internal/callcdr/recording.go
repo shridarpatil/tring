@@ -8,7 +8,11 @@ import (
 	"sort"
 	"time"
 
+	"github.com/google/uuid"
+
+	"github.com/shridarpatil/tring/internal/callrow"
 	"github.com/shridarpatil/tring/internal/media/record"
+	"github.com/shridarpatil/tring/internal/webhook"
 )
 
 func (l *Log) processRecording(ctx context.Context, j *recordingJob) error {
@@ -75,6 +79,20 @@ func (l *Log) processRecording(ctx context.Context, j *recordingJob) error {
 			return err
 		}
 	}
+	// Tell the flow's on-call-end webhook the recording is ready. Handed to the
+	// notifier before the checkpoint, so a crash in between hands it over
+	// again on recovery (a possible duplicate). Delivery itself is
+	// best-effort: the gateway waits for in-flight sends on shutdown, but a
+	// hard crash mid-delivery can still lose it, as for any webhook.
+	if j.Published && j.EndHook != uuid.Nil && !j.Notified {
+		if err := l.emitRecordingReady(ctx, j); err != nil {
+			return err // job kept: sent again on the next start
+		}
+		j.Notified = true
+		if err := l.recordings.save(j); err != nil {
+			return err
+		}
+	}
 	// Keep every source until publication and its durable checkpoint succeed.
 	// A failed merge never substitutes a customer-only file for a stereo call.
 	for _, t := range j.Audio {
@@ -99,6 +117,47 @@ func removeRecordingFile(path string) error {
 		return nil
 	}
 	return err
+}
+
+// emitRecordingReady sends call.recording_ready to the job's webhook. When the
+// recording is in the tenant's S3, recording_url is a pre-signed S3 link valid
+// for the tenant's link expiry; otherwise (or if signing fails) it stays the
+// Tring API path. An error (the call record couldn't be loaded) means nothing
+// was sent, so the caller keeps the job to send it on the next start; once
+// handed to the notifier, delivery is best-effort like every webhook.
+func (l *Log) emitRecordingReady(ctx context.Context, j *recordingJob) error {
+	if l.hooks == nil {
+		return nil
+	}
+	c, err := l.Call(ctx, j.Tenant, j.CallID)
+	if err != nil {
+		return fmt.Errorf("call.recording_ready payload: %w", err)
+	}
+	if u := l.signedRecordingURL(ctx, j); u != "" {
+		c.RecordingURL = &u
+	}
+	l.hooks.Send(j.Tenant, j.EndHook, webhook.EventCallRecordingReady, callrow.Payload(c))
+	return nil
+}
+
+// signedRecordingURL pre-signs the call's S3 recording, or "" when it isn't in
+// S3 or can't be signed (logged; the API path is sent instead).
+func (l *Log) signedRecordingURL(ctx context.Context, j *recordingJob) string {
+	var leg string
+	var key *string
+	if err := l.db.Pool.QueryRow(ctx, l.q.GetCallRecording, j.CallID, j.Tenant).Scan(&leg, &key); err != nil || key == nil || *key == "" {
+		return ""
+	}
+	store, err := l.blob.For(ctx, j.Tenant.String())
+	if err != nil || !store.Enabled() {
+		return ""
+	}
+	u, _, err := store.SignedURL(ctx, *key)
+	if err != nil {
+		l.log.Warn("cdr: recording link signing failed; sending the API path", "call", j.CallID, "err", err)
+		return ""
+	}
+	return u
 }
 
 // publishRecording makes the rendered file servable: it stamps the call's

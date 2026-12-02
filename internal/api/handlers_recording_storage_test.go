@@ -252,3 +252,38 @@ func TestRecordingStorageProbeDeleteDenied(t *testing.T) {
 		t.Errorf("bucket not saved: %v", got["bucket"])
 	}
 }
+
+// The recording link expiry defaults to 1 hour, round-trips, is kept when a
+// save omits it, and is refused outside 1 minute .. 7 days.
+func TestRecordingStorageLinkTTL(t *testing.T) {
+	f := dbtest.Setup(t)
+	s := newSealingServer(f, testBox(t, 1))
+	ttl := func() any {
+		rec := serve(t, s, f, http.MethodGet, storagePath, "")
+		var got map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		return got["link_ttl_seconds"]
+	}
+	if got := ttl(); got != float64(3600) {
+		t.Fatalf("default link_ttl_seconds = %v, want 3600", got)
+	}
+	if rec := serve(t, s, f, http.MethodPut, storagePath, `{"region":"ap-south-1","link_ttl_seconds":900}`); rec.Code != http.StatusOK {
+		t.Fatalf("put: %d %s", rec.Code, rec.Body.String())
+	}
+	if got := ttl(); got != float64(900) {
+		t.Fatalf("link_ttl_seconds = %v, want 900", got)
+	}
+	if rec := serve(t, s, f, http.MethodPut, storagePath, `{"region":"ap-south-1"}`); rec.Code != http.StatusOK {
+		t.Fatalf("put without ttl: %d", rec.Code)
+	}
+	if got := ttl(); got != float64(900) {
+		t.Fatalf("omitted ttl reset it to %v, want 900 kept", got)
+	}
+	for _, bad := range []string{"59", "604801", "0", "-1"} {
+		if rec := serve(t, s, f, http.MethodPut, storagePath, `{"link_ttl_seconds":`+bad+`}`); rec.Code != http.StatusBadRequest {
+			t.Errorf("link_ttl_seconds %s: got %d, want 400", bad, rec.Code)
+		}
+	}
+}

@@ -431,6 +431,7 @@ func (s *Server) Router() http.Handler {
 				r.Patch("/calls/{id}/wrap-up", s.handlePatchWrapUp)
 				r.Get("/calls/{id}/events", s.handleGetCallEvents)
 				r.Get("/calls/{id}/recording", s.handleGetCallRecording)
+				r.Get("/calls/{id}/recording-link", s.handleGetCallRecordingLink)
 				// Backend-mediated call control (CRM backend, API key). ADR-001.
 				r.Post("/calls/{id}/hold", s.handleHoldCall)
 				r.Post("/calls/{id}/resume", s.handleResumeCall)

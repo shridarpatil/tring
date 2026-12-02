@@ -14,13 +14,14 @@ All management routes take a tenant API key with the `full` scope, or a console 
 |---|---|---|
 | `ivr.node` | An IVR step that names a webhook finishes. A transfer sends it when someone answers (`outcome: "answered"`) or nobody does. If the caller hangs up during the step, it is sent with `outcome: "hangup"` and the flow stops there. | A node's **Notify webhook** (`config.webhook_id`) |
 | `call.ended` | A call through the flow ends, however it ended: the caller hung up in the IVR or queue, after an agent, or the flow ended the call. | The flow's **On call end** (`end_webhook_id` in the definition) |
-
+| `call.recording_ready` | That call's recording is stored and can be downloaded. Not sent when the call wasn't recorded or the recording failed. | The flow's **On call end**: the same webhook as `call.ended` |
 | `call.wrapped_up` | A call's wrap-up is closed: the agent saved, or the timer ran out. Also on every [outcome edit](/tring/api-reference/dispositions-and-tags/#patch-v1callsidwrap-up). Never sent for calls that ran no flow. | The flow's **On wrap-up** (`wrap_up_webhook_id` in the definition) |
+| `campaign.attempt.finished` | A campaign attempt reaches its final outcome. See [Campaigns](/tring/api-reference/campaigns/#results) for the payload. | The campaign's `webhook_id` |
 
 A disabled or deleted webhook is skipped silently. `ivr.node` and `call.ended` are sent by the gateway, in the background, so they never delay the call.
 
 :::caution
-- `call.ended` has no `recording_url`: the recording is merged after the call ends. Fetch it later with [`GET /v1/calls/{id}/recording`](/tring/api-reference/calls/).
+- `call.ended` has no `recording_url`: the recording is merged after the call ends. Wait for `call.recording_ready`, sent to the same webhook once the file is stored.
 - Calls your backend places with [`POST /v1/calls`](/tring/api-reference/calls/#post-v1calls) or `/v1/calls/connect` don't run an IVR flow, so they send no webhooks. Poll [`GET /v1/calls/{id}`](/tring/api-reference/calls/#get-v1callsid) for their outcome.
 - For live state (routing, ringing agents, availability), use the dashboard event stream (`GET /v1/stream/dashboard`) or [`GET /v1/calls/{id}/events`](/tring/api-reference/calls/#get-v1callsidevents).
 :::
@@ -54,6 +55,18 @@ The body is a JSON envelope:
 | `created` | timestamp | When the envelope was built, in UTC. |
 | `data` | object | Event-specific payload. |
 
+### The `data` object
+
+Every event's `data` has the same core:
+
+| Field | Type | Description |
+|---|---|---|
+| `call` | object or `null` | The [call object](/tring/api-reference/calls/#the-call-object), as `GET /v1/calls/{id}` returns it at the moment the event is sent: who called (`from_number`, `client_ref`), the channel (`source`), the agent (`agent_id`, `agent_name`, `agent_sip`) and the timings so far. `null` only when no call exists yet (a campaign attempt that failed before dialing). |
+| `node` | object | `ivr.node` only: the step that finished. |
+| `campaign` | object | `campaign.attempt.finished` only: the attempt's result. |
+
+So one handler can read `data.call.client_ref`, `data.call.agent_sip` and `data.call.source` for every event.
+
 ### `ivr.node`
 
 ```json
@@ -62,27 +75,53 @@ The body is a JSON envelope:
   "delivery_id": "2f9d1c3a-8888-4b00-9c00-000000000001",
   "created": "2026-10-24T05:32:45.204117Z",
   "data": {
-    "call_id": "c0ffee00-6666-4a00-8f00-000000000001",
-    "flow_id": "f1f1f1f1-0000-4000-8000-000000000001",
-    "node_id": "n_account",
-    "node_type": "gather",
-    "node_label": "Account number",
-    "outcome": "default",
-    "dtmf": "40213",
-    "vars": { "caller": "+919800000001", "did": "+9122XXXXXXXX", "account": "40213" }
+    "call": {
+      "id": "c0ffee00-6666-4a00-8f00-000000000001",
+      "direction": "inbound",
+      "status": "ringing",
+      "from_number": "+919800000001",
+      "to_number": "+9122XXXXXXXX",
+      "source": "phone",
+      "started_at": "2026-10-24T11:02:21.118204+05:30"
+    },
+    "node": {
+      "flow_id": "f1f1f1f1-0000-4000-8000-000000000001",
+      "id": "n_account",
+      "type": "gather",
+      "label": "Account number",
+      "outcome": "default",
+      "dtmf": "40213",
+      "vars": { "caller": "+919800000001", "did": "+9122XXXXXXXX", "account": "40213" }
+    }
   }
 }
 ```
 
-| Field | Type | Description |
+`data.call` is a snapshot when the step finished: `ringing` with no agent during the IVR, `answered` with the agent filled in on a transfer that someone picked up. The sample is shortened; the real object has every call field.
+
+| `data.node` field | Type | Description |
 |---|---|---|
-| `call_id` | UUID | The call ([`GET /v1/calls/{id}`](/tring/api-reference/calls/#get-v1callsid)). |
 | `flow_id` | UUID | The flow the call is running. |
-| `node_id`, `node_type`, `node_label` | string | The step that sent it. |
+| `id`, `type`, `label` | string | The step that sent it. `id` is the step's id in the flow definition: the console generates ids like `node_1764592800123_3` (the start step is `node_start`), and the `n_…` ids on this page are illustrative. It changes if the step is deleted and re-added, so match on `type` and `outcome`, or on `label` to tell two steps of the same type apart. |
 | `outcome` | string | The step's result: the edge the flow takes next (`default`, `digit:2`, `timeout`, `in_hours`, `http:2xx`, `no_answer`, …). A transfer sends `answered` when someone picks up. |
 | `dtmf` | string | Keys the caller pressed in this step: the menu choice, or the digits a gather collected. Empty otherwise. |
-| `vars` | object | The flow's variables so far: `caller`, `did`, gathered values and fields from HTTP callbacks. |
-| `agent_sip` | string | On a transfer's `answered` outcome, the `sip_username` of the agent who picked up. Omitted for every other outcome, and when the transfer was to a phone number. |
+| `vars` | object | The flow's variables so far: `caller`, `did`, gathered values and fields from HTTP callbacks. On a web call `caller` is the `client_ref` (also in `data.call.client_ref`) and there is no `did`; on a phone call `caller` is the caller's number as the carrier sent it and `did` is the number dialled. Numbers are never masked here. |
+
+#### Outcomes by step
+
+`node.outcome` is the edge the flow takes next, so it has the values listed for each node in [Flows](/tring/api-reference/flows/#node-types):
+
+| `node.type` | `node.outcome` | `node.dtmf` |
+|---|---|---|
+| `start`, `greeting` | `default` | Empty, or the key that cut an interruptible greeting short |
+| `menu` | `digit:<d>` (for example `digit:2`), `timeout`, `max_retries` | The key pressed |
+| `gather` | `default`, `timeout` | The digits collected |
+| `http_callback` | `http:2xx`, `http:non2xx` | Empty |
+| `timing` | `in_hours`, `out_of_hours` | Empty |
+| `transfer` | `answered` (`data.call.agent_sip` names the agent), `no_answer`, `queue_timeout` (only when that edge is wired, otherwise `no_answer`) | Empty |
+| `goto_flow`, `hangup` | Empty | Empty |
+
+Any step can also report `hangup` (the caller hung up during it; the flow stops there) or `error` (the step failed). A transfer that was answered sends only `answered`: there is no second `ivr.node` when that conversation ends. Use `call.ended` for that.
 
 ### `call.ended`
 
@@ -115,6 +154,35 @@ The body is a JSON envelope:
 }
 ```
 
+### `call.recording_ready`
+
+Sent to the flow's **On call end** webhook once the call's recording is stored: merged, and uploaded when the tenant stores recordings in S3. Calls that weren't recorded, or whose recording failed, send none. `data.call` is the call object with `recording_url` set:
+
+- **Recording in the tenant's S3:** a pre-signed S3 link. It downloads the file with no credentials until it expires, after the **recording link expiry** set with the [S3 storage settings](/tring/api-reference/tenant/#the-recording-storage-object) (default 1 hour). Only the link expires; the stored file is kept. Treat it as a secret: anyone who has it can download the recording until then. With the server's IAM role instead of access keys, AWS also ends the link when the role's session does (a few hours).
+- **Recording on the server's disk** (or if signing fails): the API path `/v1/calls/{id}/recording`, downloaded with your API key.
+
+Download the file soon after this event. Later, get a fresh link with [`GET /v1/calls/{id}/recording-link`](/tring/api-reference/calls/#get-v1callsidrecording-link), or download through the API with `GET /v1/calls/{id}/recording` (the path in `recording_url` everywhere else, which doesn't expire).
+
+```json
+{
+  "event": "call.recording_ready",
+  "delivery_id": "2f9d1c3a-8888-4b00-9c00-000000000004",
+  "created": "2026-10-24T05:40:31.500100Z",
+  "data": {
+    "call": {
+      "id": "c0ffee00-6666-4a00-8f00-000000000001",
+      "status": "ended",
+      "agent_sip": "agent1",
+      "source": "phone",
+      "duration_seconds": 217,
+      "recording_url": "https://example-bucket.s3.ap-south-1.amazonaws.com/recordings/…/7d3e9f10-….ogg?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Expires=3600&X-Amz-Signature=…"
+    }
+  }
+}
+```
+
+A gateway that restarts between sending it and recording that it did may send it again: de-duplicate on `data.call.id`. A gateway that is stopped normally (a deploy) first finishes the deliveries in progress. As with every webhook, a gateway that crashes mid-delivery can lose one, so if your CRM must have every recording, also check calls that ended a while ago without one (`GET /v1/calls`, then `GET /v1/calls/{id}/recording`).
+
 ### `call.wrapped_up`
 
 `data.call` is the call object with the wrap-up filled in: `disposition` (`{id, name}` or `null`), `notes`, `tags` (`[{id, name}]`), `wrapped_up_at` and `wrap_up_end` (`done` or `timeout`). A timed-out wrap-up has `disposition: null`. It is sent once per wrap-up, by the agent's save (from the API) or the timeout (from the gateway); a timeout that loses to a save sends nothing. Each outcome edit through `PATCH /v1/calls/{id}/wrap-up` sends it again.
@@ -146,6 +214,21 @@ The call object here is shortened; the rest of its fields are as in `call.ended`
 :::note
 The call object, and so the `call.ended` payload too, now always has `disposition`, `notes`, `tags`, `wrapped_up_at` and `wrap_up_end`. At call end they are `null`, `null`, `[]`, `null` and `null`.
 :::
+
+## Upgrading from the flat format
+
+Earlier releases sent `ivr.node` and `campaign.attempt.finished` with their fields directly in `data`. They now follow [the `data` object](#the-data-object): the call is in `data.call` and the event's own fields in one block.
+
+| Event | Before | Now |
+|---|---|---|
+| `ivr.node` | `data.call_id` | `data.call.id` |
+| `ivr.node` | `data.flow_id`, `data.node_id`, `data.node_type`, `data.node_label` | `data.node.flow_id`, `data.node.id`, `data.node.type`, `data.node.label` |
+| `ivr.node` | `data.outcome`, `data.dtmf`, `data.vars` | `data.node.outcome`, `data.node.dtmf`, `data.node.vars` |
+| `ivr.node` | `data.agent_sip` | `data.call.agent_sip` |
+| `campaign.attempt.finished` | `data.call_id` | `data.call.id` (`data.call` is `null` when no call was placed) |
+| `campaign.attempt.finished` | `data.campaign_id`, `recipient_id`, `attempt_id`, `status`, `reason`, `answered`, `external_ref`, `test` | the same names under `data.campaign` |
+
+`call.ended` and `call.wrapped_up` are unchanged. `call.recording_ready` is new and goes to the flow's **On call end** webhook, so a handler for that webhook should ignore events it doesn't expect.
 
 ## Verifying signatures
 

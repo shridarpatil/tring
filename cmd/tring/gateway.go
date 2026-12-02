@@ -42,6 +42,7 @@ type gatewayRole struct {
 	pprofSrv    *http.Server // nil unless gateway_pprof_addr is set
 	hub         *events.Hub
 	cdr         *callcdr.Log
+	hooks       *webhook.Notifier // nil without a database
 }
 
 func startGateway(d *deps) (*gatewayRole, error) {
@@ -137,6 +138,7 @@ func startGateway(d *deps) (*gatewayRole, error) {
 		notifier := webhook.New(database).WithLogger(logger).WithHTTPClient(webhookHTTP).
 			WithCache(redisCache).WithSecrets(d.secrets)
 		webhooks = notifier
+		g.hooks = notifier
 		// CDRs + recordings for media-plane calls (web + phone): same calls
 		// table, spool dir, and S3 scheme. S3 stays opt-in.
 		cdrLog := callcdr.New(database, d.recordingStores(database), k.String("recordings_dir"), logger, d.pub,
@@ -346,6 +348,16 @@ func (g *gatewayRole) shutdown(ctx context.Context) {
 		defer stop()
 		if err := g.cdr.CloseRecordings(recordingCtx); err != nil {
 			g.d.log.Warn("recordings left on disk for next startup", "err", err)
+		}
+	}
+	// Let webhooks queued while calls ended and recordings drained (above all
+	// call.recording_ready) finish before exiting; 45 s covers one delivery's
+	// retry schedule (1+2+4+8+16 s) plus slow responses.
+	if g.hooks != nil {
+		hooksCtx, stop := context.WithTimeout(ctx, 45*time.Second)
+		defer stop()
+		if err := g.hooks.Wait(hooksCtx); err != nil {
+			g.d.log.Warn("webhook deliveries still in flight at exit", "err", err)
 		}
 	}
 }

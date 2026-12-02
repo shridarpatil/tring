@@ -115,7 +115,7 @@ curl -sS -X PATCH "$TRING_URL/v1/calls/c0ffee00-6666-4a00-8f00-000000000003/wrap
 | `400` | `unknown or archived disposition or tag` (including another tenant's, and one not allowed for the call's wrap-up team) |
 | `404` | `call not found` |
 
-Every successful patch sends a [`call.wrapped_up`](/tring/api-reference/webhooks/#callwrapped_up) webhook if the call's flow picked one.
+Every successful patch sends a [`call.wrapped_up`](/tring/api-reference/webhooks/#callwrapped-up) webhook if the call's flow picked one.
 
 ## Filtering the call log
 

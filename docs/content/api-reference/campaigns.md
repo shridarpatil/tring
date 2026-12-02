@@ -102,20 +102,24 @@ For agent-assisted campaigns, test calls ring the selected team first. If no age
 
 Attempt statuses: `queued`, `active`, `completed`, `incomplete`, `busy`, `no_answer`, `failed`, `unknown`, `cancelled`. Recipient retries return to `pending`, preserving earlier attempts in history. `unknown` means the gateway outcome could not be confirmed and is not automatically retried.
 
-The optional `campaign.attempt.finished` webhook includes:
+The optional `campaign.attempt.finished` webhook carries the call and the attempt's result (see [the `data` object](/tring/api-reference/webhooks/#the-data-object)):
 
 ```json
 {
-  "campaign_id": "...",
-  "recipient_id": "...",
-  "attempt_id": "...",
-  "call_id": "...",
-  "status": "completed",
-  "reason": "",
-  "answered": true,
-  "external_ref": "appointment-4821",
-  "test": false
+  "call": { "id": "...", "direction": "outbound", "status": "ended", "duration_seconds": 64, "...": "..." },
+  "campaign": {
+    "campaign_id": "...",
+    "recipient_id": "...",
+    "attempt_id": "...",
+    "status": "completed",
+    "reason": "",
+    "answered": true,
+    "external_ref": "appointment-4821",
+    "test": false
+  }
 }
 ```
 
-This object is wrapped in the standard signed webhook envelope. As with existing IVR webhook submission, a gateway crash before submission can prevent a notification; reconcile through the attempt list. The IVR variables also include `campaign_id`, `recipient_id`, `attempt_id`, `external_ref`, `caller`, and `did` for callback and node-webhook integrations.
+`call` is the [call object](/tring/api-reference/calls/#the-call-object), or `null` when the attempt failed before a call was placed.
+
+This `data` is wrapped in the standard signed webhook envelope. As with existing IVR webhook submission, a gateway crash before submission can prevent a notification; reconcile through the attempt list. The IVR variables also include `campaign_id`, `recipient_id`, `attempt_id`, `external_ref`, `caller`, and `did` for callback and node-webhook integrations.

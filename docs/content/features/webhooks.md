@@ -10,8 +10,9 @@ Webhooks push call events from Tring to your backend as signed HTTP `POST` reque
 
 | Where | Event | Sent when |
 |---|---|---|
-| Any IVR node: **Notify webhook** in the node's properties panel | `ivr.node` | The step finishes, with its result and the caller's input. A **Transfer** sends it when someone answers (naming the agent in `agent_sip`), or when nobody does. |
+| Any IVR node: **Notify webhook** in the node's properties panel | `ivr.node` | The step finishes, with its result and the caller's input. A **Transfer** sends it when someone answers (the call it carries names the agent), or when nobody does. |
 | The flow: **On call end** in the flow editor's toolbar | `call.ended` | A call through this flow ends, however it ended: the caller hung up in a menu or the queue, after talking to an agent, or the flow ended the call. |
+| The same **On call end** webhook | `call.recording_ready` | The call's recording is stored. Its `recording_url` is a pre-signed S3 link (valid for the tenant's [recording link expiry](/tring/features/recording-and-call-logs/#storage)) when recordings go to S3, otherwise the API path. |
 | The flow: **On wrap-up**, next to **On call end** | `call.wrapped_up` | The agent's [wrap-up](/tring/features/agents-and-routing/#call-wrap-up) of a call through this flow is closed, and again every time the outcome is edited through the API. |
 
 Nodes that send a webhook show a bell icon on the canvas.
@@ -27,7 +28,7 @@ Nodes that send a webhook show a bell icon on the canvas.
 A webhook that is **disabled** on the Webhooks page is never sent, from any flow. Turn it back on and every flow that picks it sends again, with no flow changes. Webhooks are sent in the background, so a slow or failing endpoint never delays the caller. This is the difference from the [HTTP callback node](/tring/features/ivr-flows/#http-callback), which waits for your response and branches on it.
 
 :::note
-- `call.ended` arrives before the recording is merged, so it has no `recording_url`. Fetch the call or its recording later.
+- `call.ended` arrives before the recording is merged, so it has no `recording_url`. `call.recording_ready` follows on the same webhook once the file is stored.
 - Calls your backend places with `POST /v1/calls` or `POST /v1/calls/connect` don't run an IVR flow and send no webhooks.
 - Agent availability changes aren't webhooks. Watch them on the dashboard event stream.
 :::
@@ -64,19 +65,21 @@ Tring-Signature: t=1760000000,v1=5d41402abc4b2a76b9719d911017c592...
   "delivery_id": "6f1c2d3e-0000-4000-8000-000000000001",
   "created": "2026-10-24T09:30:00Z",
   "data": {
-    "call_id": "…",
-    "flow_id": "…",
-    "node_id": "n_account",
-    "node_type": "gather",
-    "node_label": "Account number",
-    "outcome": "default",
-    "dtmf": "40213",
-    "vars": { "caller": "+919800000001", "did": "+9122XXXXXXXX", "account": "40213" }
+    "call": { "id": "…", "status": "ringing", "from_number": "+919800000001", "source": "phone", "…": "…" },
+    "node": {
+      "flow_id": "…",
+      "id": "n_account",
+      "type": "gather",
+      "label": "Account number",
+      "outcome": "default",
+      "dtmf": "40213",
+      "vars": { "caller": "+919800000001", "did": "+9122XXXXXXXX", "account": "40213" }
+    }
   }
 }
 ```
 
-`call.ended` and `call.wrapped_up` carry `{ "call": <call record> }`, the same shape as the [Calls API](/tring/api-reference/calls/), so one decoder works for both. Both payloads are described field by field in the [Webhooks API](/tring/api-reference/webhooks/#ivrnode). `delivery_id` matches the `Tring-Delivery` header; use it to drop duplicates, because a retry resends the same delivery.
+Every event's `data` carries the call as `data.call`, the same object as the [Calls API](/tring/api-reference/calls/), so the caller (`client_ref`, `from_number`), the agent (`agent_sip`) and the channel (`source`) are always in the same place. `ivr.node` adds the step under `data.node`, and `campaign.attempt.finished` the attempt under `data.campaign`. Every payload is described field by field in the [Webhooks API](/tring/api-reference/webhooks/#the-data-object). `delivery_id` matches the `Tring-Delivery` header; use it to drop duplicates, because a retry resends the same delivery.
 
 ## Signature
 

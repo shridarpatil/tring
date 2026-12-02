@@ -257,11 +257,13 @@ SELECT record_calls, recording_sample_rate, recording_format FROM tenants WHERE 
 -- name: get-tenant-s3
 -- The tenant's recording storage (internal/blobstore). Read by the gateway per
 -- recording upload and by the api per playback; s3_secret_key is sealed.
-SELECT s3_bucket, s3_region, s3_endpoint, s3_prefix, s3_use_ssl, s3_access_key, s3_secret_key
+SELECT s3_bucket, s3_region, s3_endpoint, s3_prefix, s3_use_ssl, s3_access_key, s3_secret_key,
+       s3_link_ttl_seconds
 FROM tenants WHERE id = $1;
 
 -- name: update-tenant-s3
--- Save the tenant's recording storage. $8 NULL keeps the stored secret.
+-- Save the tenant's recording storage. $8 NULL keeps the stored secret, $9
+-- NULL the stored link expiry.
 UPDATE tenants
 SET s3_bucket     = $2,
     s3_region     = $3,
@@ -269,7 +271,8 @@ SET s3_bucket     = $2,
     s3_prefix     = $5,
     s3_use_ssl    = $6,
     s3_access_key = $7,
-    s3_secret_key = COALESCE($8, s3_secret_key)
+    s3_secret_key = COALESCE($8, s3_secret_key),
+    s3_link_ttl_seconds = COALESCE($9, s3_link_ttl_seconds)
 WHERE id = $1;
 
 -- name: clear-tenant-s3-keys

@@ -149,6 +149,7 @@ Where finished recordings are uploaded. With no bucket, recordings stay on the s
 | `use_ssl` | boolean | Use HTTPS to the endpoint. Defaults to `true` when left out of a `PUT`. |
 | `access_key` | string | Static access key. `""` uses the server's IAM role. |
 | `has_secret` | boolean | Whether a secret key is stored. The secret itself is never returned. |
+| `link_ttl_seconds` | integer | How long the pre-signed S3 link in a [`call.recording_ready`](/tring/api-reference/webhooks/#callrecording-ready) webhook works, from `60` (1 minute) to `604800` (7 days). Default `3600`. Only the link expires; stored recordings are kept. Left out of a `PUT`, the stored value is kept. |
 
 ### GET /v1/tenants/me/recording-storage
 

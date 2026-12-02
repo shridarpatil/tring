@@ -45,6 +45,8 @@ Each tenant picks where finished recordings go under **Settings â†’ Recording â†
 
 Endpoint is empty for AWS S3 (region is then required), or your host for MinIO or Cloudflare R2. A private endpoint address must be listed in `TRING_OUTBOUND_ALLOW_CIDRS`. Saving writes `<prefix>/<tenant-id>/.tring-write-test`, and a failed write is returned instead of saved. The file is then deleted; if the role can't delete (no `s3:DeleteObject`), the config is still saved and a warning names the file to remove by hand. Changing the access key needs its secret entered again. A change applies to the next recording, with no restart.
 
+When a recording is stored in S3, the [`call.recording_ready`](/tring/api-reference/webhooks/#callrecording-ready) webhook carries a pre-signed link to it, so your backend can download it without a Tring API key. **Recording link expiry** in the same settings (default 60 minutes, up to 7 days) sets how long that link works. It only limits the link: recordings stay in the bucket until you remove them (for example with an S3 lifecycle rule).
+
 Each call stores its recording's full object key, so changing the prefix keeps older recordings playable. Moving to a different bucket does not copy older recordings, and they can't be played until the bucket is set back.
 
 ### Web video recordings

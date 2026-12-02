@@ -69,7 +69,6 @@ type activeCall struct {
 	recRate    int              // tenant's recording sample rate (Hz), read at call start
 	recFormat  string           // tenant's recording format (record.Formats), read at call start
 	answered   bool             // an agent has joined — gates RingStop's revert-to-ivr
-	agentSIP   string           // sip_username of the latest leg to answer ("" = a dialed number); guarded by Log.mu
 	ringAgents []string         // agents rung in the current window — names the no_answer event
 	ringDone   bool             // the current ring window was answered — later ring rows stay off the live dashboard
 	endHook    uuid.UUID        // the flow's "on call end" webhook (uuid.Nil = none)
@@ -128,19 +127,6 @@ func (l *Log) CallID(roomID string) uuid.UUID {
 	return uuid.Nil
 }
 
-// AgentSIP returns the sip_username of the agent who most recently answered
-// roomID's call, or "" (no call, not answered, or answered by a dialed number).
-// The agent's join records it before the transfer it answered reports
-// "answered", so the IVR's ivr.node webhook can name who picked up.
-func (l *Log) AgentSIP(roomID string) string {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if ac := l.calls[roomID]; ac != nil {
-		return ac.agentSIP
-	}
-	return ""
-}
-
 // emitCall sends event, carrying the call's current row (the same {"call": …}
 // object GET /v1/calls/{id} returns), to webhookID. Best-effort: a missing
 // row or a lookup error logs and skips it.
@@ -154,12 +140,18 @@ func (l *Log) emitCallID(ctx context.Context, tenant, callID, webhookID uuid.UUI
 	if l.hooks == nil || webhookID == uuid.Nil {
 		return
 	}
-	c, err := callrow.Get(ctx, l.db, l.q, tenant, callID)
+	c, err := l.Call(ctx, tenant, callID)
 	if err != nil {
 		l.log.Warn("cdr: webhook payload lookup failed", "event", event, "call", callID, "err", err)
 		return
 	}
 	l.hooks.Send(tenant, webhookID, event, callrow.Payload(c))
+}
+
+// Call loads callID's record (row + tags) for tenant: the object every
+// webhook carries as data.call, the same one GET /v1/calls/{id} returns.
+func (l *Log) Call(ctx context.Context, tenant, callID uuid.UUID) (callrow.Call, error) {
+	return callrow.Get(ctx, l.db, l.q, tenant, callID)
 }
 
 // New builds a Log. blob may be nil (S3 off for every tenant); dir is the recordings spool;
@@ -385,7 +377,6 @@ func (l *Log) answered(roomID string, agentPID room.ParticipantID, agentSip stri
 	if ac != nil && agentPID != "" && agentPID != ac.callerPID {
 		ac.answered = true // gate RingStop's revert-to-ivr (a late cleanup mustn't undo "talking")
 		ac.ringDone = true
-		ac.agentSIP = agentSip // "" for a dialed number, so a transfer to one never names the previous agent
 	}
 	l.mu.Unlock()
 	if ac == nil || (agentPID != "" && agentPID == ac.callerPID) {
