@@ -14,8 +14,8 @@ All management routes take a tenant API key with the `full` scope, or a console 
 |---|---|---|
 | `ivr.node` | An IVR step that names a webhook finishes. A transfer sends it when someone answers (`outcome: "answered"`) or nobody does. If the caller hangs up during the step, it is sent with `outcome: "hangup"` and the flow stops there. | A node's **Notify webhook** (`config.webhook_id`) |
 | `call.ended` | A call through the flow ends, however it ended: the caller hung up in the IVR or queue, after an agent, or the flow ended the call. | The flow's **On call end** (`end_webhook_id` in the definition) |
-
 | `call.wrapped_up` | A call's wrap-up is closed: the agent saved, or the timer ran out. Also on every [outcome edit](/tring/api-reference/dispositions-and-tags/#patch-v1callsidwrap-up). Never sent for calls that ran no flow. | The flow's **On wrap-up** (`wrap_up_webhook_id` in the definition) |
+| `campaign.attempt.finished` | A campaign attempt reaches its final outcome. See [Campaigns](/tring/api-reference/campaigns/#results) for the payload. | The campaign's `webhook_id` |
 
 A disabled or deleted webhook is skipped silently. `ivr.node` and `call.ended` are sent by the gateway, in the background, so they never delay the call.
 
@@ -78,11 +78,27 @@ The body is a JSON envelope:
 |---|---|---|
 | `call_id` | UUID | The call ([`GET /v1/calls/{id}`](/tring/api-reference/calls/#get-v1callsid)). |
 | `flow_id` | UUID | The flow the call is running. |
-| `node_id`, `node_type`, `node_label` | string | The step that sent it. |
+| `node_id`, `node_type`, `node_label` | string | The step that sent it. `node_id` is the step's id in the flow definition: the console generates ids like `node_1764592800123_3` (the start step is `node_start`), and the `n_…` ids on this page are illustrative. It changes if the step is deleted and re-added, so match on `node_type` and `outcome`, or on `node_label` to tell two steps of the same type apart. |
 | `outcome` | string | The step's result: the edge the flow takes next (`default`, `digit:2`, `timeout`, `in_hours`, `http:2xx`, `no_answer`, …). A transfer sends `answered` when someone picks up. |
 | `dtmf` | string | Keys the caller pressed in this step: the menu choice, or the digits a gather collected. Empty otherwise. |
-| `vars` | object | The flow's variables so far: `caller`, `did`, gathered values and fields from HTTP callbacks. |
+| `vars` | object | The flow's variables so far: `caller`, `did`, gathered values and fields from HTTP callbacks. On a web call `caller` is the `client_ref` your backend attached when [minting the visitor's credentials](/tring/api-reference/tenant/#post-v1guest-credentials) (empty when none) and there is no `did`; on a phone call `caller` is the caller's number as the carrier sent it and `did` is the number dialled. Numbers are never masked here. |
 | `agent_sip` | string | On a transfer's `answered` outcome, the `sip_username` of the agent who picked up. Omitted for every other outcome, and when the transfer was to a phone number. |
+
+#### Outcomes by step
+
+`outcome` is the edge the flow takes next, so it has the values listed for each node in [Flows](/tring/api-reference/flows/#node-types):
+
+| `node_type` | `outcome` | `dtmf` |
+|---|---|---|
+| `start`, `greeting` | `default` | Empty, or the key that cut an interruptible greeting short |
+| `menu` | `digit:<d>` (for example `digit:2`), `timeout`, `max_retries` | The key pressed |
+| `gather` | `default`, `timeout` | The digits collected |
+| `http_callback` | `http:2xx`, `http:non2xx` | Empty |
+| `timing` | `in_hours`, `out_of_hours` | Empty |
+| `transfer` | `answered` (with `agent_sip` for an agent), `no_answer`, `queue_timeout` (only when that edge is wired, otherwise `no_answer`) | Empty |
+| `goto_flow`, `hangup` | Empty | Empty |
+
+Any step can also report `hangup` (the caller hung up during it; the flow stops there) or `error` (the step failed). A transfer that was answered sends only `answered`: there is no second `ivr.node` when that conversation ends. Use `call.ended` for that.
 
 ### `call.ended`
 
