@@ -186,7 +186,7 @@ func (s *Server) resolveAgentRef(ctx context.Context, tenantID uuid.UUID, ref st
 
 func (s *Server) handleGetAgent(w http.ResponseWriter, r *http.Request) {
 	t := tenantFromCtx(r.Context())
-	id, _, err := s.resolveAgentRef(r.Context(), t.ID, chi.URLParam(r, "id"))
+	id, _, err := s.resolveAgentRef(r.Context(), t.ID, pathParam(r, "id"))
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "agent not found")
 		return
@@ -222,7 +222,7 @@ func (s *Server) handleSetAgentAvailability(w http.ResponseWriter, r *http.Reque
 	t := tenantFromCtx(r.Context())
 	// {id} accepts the agent UUID or its sip_username (= the integrator's CRM
 	// user id), so the Away/Break toggle can be driven by that id directly.
-	id, _, err := s.resolveAgentRef(r.Context(), t.ID, chi.URLParam(r, "id"))
+	id, _, err := s.resolveAgentRef(r.Context(), t.ID, pathParam(r, "id"))
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusNotFound, "agent not found")
 		return

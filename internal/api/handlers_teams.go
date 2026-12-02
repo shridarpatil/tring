@@ -19,21 +19,24 @@ import (
 	"github.com/shridarpatil/tring/internal/ivr"
 )
 
-// nameParam is the {name} path param (a team name), unescaped. chi routes on
-// r.URL.RawPath when Go kept one (an escape that isn't canonical, e.g. "&" sent
-// as %26), and its params are then still escaped: "R&D" arrives as "R%26D".
+// pathParam is a chi path param, unescaped. chi routes on r.URL.RawPath when
+// Go kept one (an escape that isn't canonical, e.g. "&" sent as %26 or "@" as
+// %40), and its params are then still escaped: "R&D" arrives as "R%26D".
 // Without a RawPath the param comes from the already-decoded Path, so decoding
 // it again would corrupt a literal "%".
-func nameParam(r *http.Request) string {
-	name := chi.URLParam(r, "name")
+func pathParam(r *http.Request, key string) string {
+	v := chi.URLParam(r, key)
 	if r.URL.RawPath == "" {
-		return name
+		return v
 	}
-	if u, err := url.PathUnescape(name); err == nil {
+	if u, err := url.PathUnescape(v); err == nil {
 		return u
 	}
-	return name
+	return v
 }
+
+// nameParam is the {name} path param (a team name), unescaped.
+func nameParam(r *http.Request) string { return pathParam(r, "name") }
 
 // ---- Teams --------------------------------------------------------------
 //
