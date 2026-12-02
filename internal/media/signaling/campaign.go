@@ -113,7 +113,7 @@ func (s *Server) runCampaign(tenant uuid.UUID, a campaign.Attempt) {
 			return
 		}
 		if hook, err := uuid.Parse(cfg.WebhookID); err == nil && s.cfg.Webhooks != nil {
-			s.cfg.Webhooks.Send(tenant, hook, webhook.EventCampaignAttempt, map[string]any{"campaign_id": a.CampaignID, "recipient_id": a.RecipientID, "attempt_id": a.ID, "call_id": callID, "status": outcome, "reason": reason, "answered": answered, "external_ref": a.ExternalRef, "test": a.RecipientID == nil})
+			s.cfg.Webhooks.Send(tenant, hook, webhook.EventCampaignAttempt, campaignWebhookData(s.webhookCall(cctx, tenant, callID), a, outcome, reason, answered))
 		}
 	}()
 	// Validate all prepared media before starting a billable call.

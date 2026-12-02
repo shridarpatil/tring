@@ -69,7 +69,6 @@ type activeCall struct {
 	recRate    int              // tenant's recording sample rate (Hz), read at call start
 	recFormat  string           // tenant's recording format (record.Formats), read at call start
 	answered   bool             // an agent has joined — gates RingStop's revert-to-ivr
-	agentSIP   string           // sip_username of the latest leg to answer ("" = a dialed number); guarded by Log.mu
 	ringAgents []string         // agents rung in the current window — names the no_answer event
 	ringDone   bool             // the current ring window was answered — later ring rows stay off the live dashboard
 	endHook    uuid.UUID        // the flow's "on call end" webhook (uuid.Nil = none)
@@ -126,19 +125,6 @@ func (l *Log) CallID(roomID string) uuid.UUID {
 		return ac.id
 	}
 	return uuid.Nil
-}
-
-// AgentSIP returns the sip_username of the agent who most recently answered
-// roomID's call, or "" (no call, not answered, or answered by a dialed number).
-// The agent's join records it before the transfer it answered reports
-// "answered", so the IVR's ivr.node webhook can name who picked up.
-func (l *Log) AgentSIP(roomID string) string {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if ac := l.calls[roomID]; ac != nil {
-		return ac.agentSIP
-	}
-	return ""
 }
 
 // emitCall sends event, carrying the call's current row (the same {"call": …}
@@ -391,7 +377,6 @@ func (l *Log) answered(roomID string, agentPID room.ParticipantID, agentSip stri
 	if ac != nil && agentPID != "" && agentPID != ac.callerPID {
 		ac.answered = true // gate RingStop's revert-to-ivr (a late cleanup mustn't undo "talking")
 		ac.ringDone = true
-		ac.agentSIP = agentSip // "" for a dialed number, so a transfer to one never names the previous agent
 	}
 	l.mu.Unlock()
 	if ac == nil || (agentPID != "" && agentPID == ac.callerPID) {
