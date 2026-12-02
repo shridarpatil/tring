@@ -181,7 +181,7 @@ Download the file soon after this event. Later, get a fresh link with [`GET /v1/
 }
 ```
 
-A gateway that restarts between sending it and recording that it did may send it again: de-duplicate on `data.call.id`.
+A gateway that restarts between sending it and recording that it did may send it again: de-duplicate on `data.call.id`. A gateway that is stopped normally (a deploy) first finishes the deliveries in progress. As with every webhook, a gateway that crashes mid-delivery can lose one, so if your CRM must have every recording, also check calls that ended a while ago without one (`GET /v1/calls`, then `GET /v1/calls/{id}/recording`).
 
 ### `call.wrapped_up`
 

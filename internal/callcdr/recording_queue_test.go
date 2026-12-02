@@ -435,3 +435,28 @@ func TestRecordingReadySignsS3Recording(t *testing.T) {
 		t.Fatalf("recording_url = %q, want a 1h signed S3 link", u)
 	}
 }
+
+// If the call record can't be loaded, the event isn't marked sent: the job is
+// kept, so it is sent on the next start instead of being lost.
+func TestRecordingReadyKeptWhenCallLookupFails(t *testing.T) {
+	fx := dbtest.Setup(t)
+	dir := t.TempDir()
+	spy := &readySpy{}
+	l := New(fx.DB, nil, dir, queueTestLogger(), nil).WithWebhooks(spy)
+	j := renderedJob(t, fx, l, dir)
+	j.EndHook = uuid.New()
+	j.Published = true
+	j.CallID = uuid.New() // no such call: the record lookup fails
+	runRecovered(t, l, j)
+
+	if len(spy.events) != 0 {
+		t.Fatalf("sent %v, want nothing", spy.events)
+	}
+	kept, err := os.ReadFile(l.recordings.path(j))
+	if err != nil {
+		t.Fatalf("job not kept for retry: %v", err)
+	}
+	if strings.Contains(string(kept), `"notified":true`) {
+		t.Fatalf("job marked notified though nothing was sent: %s", kept)
+	}
+}

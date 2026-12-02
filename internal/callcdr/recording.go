@@ -79,11 +79,15 @@ func (l *Log) processRecording(ctx context.Context, j *recordingJob) error {
 			return err
 		}
 	}
-	// Tell the flow's on-call-end webhook the recording is ready. Sent before
-	// the checkpoint, so a crash in between sends it again on recovery: at
-	// least once, never zero.
+	// Tell the flow's on-call-end webhook the recording is ready. Handed to the
+	// notifier before the checkpoint, so a crash in between hands it over
+	// again on recovery (a possible duplicate). Delivery itself is
+	// best-effort: the gateway waits for in-flight sends on shutdown, but a
+	// hard crash mid-delivery can still lose it, as for any webhook.
 	if j.Published && j.EndHook != uuid.Nil && !j.Notified {
-		l.emitRecordingReady(ctx, j)
+		if err := l.emitRecordingReady(ctx, j); err != nil {
+			return err // job kept: sent again on the next start
+		}
 		j.Notified = true
 		if err := l.recordings.save(j); err != nil {
 			return err
@@ -118,20 +122,22 @@ func removeRecordingFile(path string) error {
 // emitRecordingReady sends call.recording_ready to the job's webhook. When the
 // recording is in the tenant's S3, recording_url is a pre-signed S3 link valid
 // for the tenant's link expiry; otherwise (or if signing fails) it stays the
-// Tring API path. Best-effort, like every webhook send.
-func (l *Log) emitRecordingReady(ctx context.Context, j *recordingJob) {
+// Tring API path. An error (the call record couldn't be loaded) means nothing
+// was sent, so the caller keeps the job to send it on the next start; once
+// handed to the notifier, delivery is best-effort like every webhook.
+func (l *Log) emitRecordingReady(ctx context.Context, j *recordingJob) error {
 	if l.hooks == nil {
-		return
+		return nil
 	}
 	c, err := l.Call(ctx, j.Tenant, j.CallID)
 	if err != nil {
-		l.log.Warn("cdr: webhook payload lookup failed", "event", webhook.EventCallRecordingReady, "call", j.CallID, "err", err)
-		return
+		return fmt.Errorf("call.recording_ready payload: %w", err)
 	}
 	if u := l.signedRecordingURL(ctx, j); u != "" {
 		c.RecordingURL = &u
 	}
 	l.hooks.Send(j.Tenant, j.EndHook, webhook.EventCallRecordingReady, callrow.Payload(c))
+	return nil
 }
 
 // signedRecordingURL pre-signs the call's S3 recording, or "" when it isn't in

@@ -30,6 +30,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -58,6 +59,9 @@ type Notifier struct {
 	log     *slog.Logger
 	cache   *cache.Cache   // nil = no caching (every send reads the DB)
 	secrets *secretbox.Box // nil = headers stored as plaintext
+	// inflight counts sends still running, so a shutting-down process can
+	// wait for them (Wait) instead of dropping them.
+	inflight sync.WaitGroup
 }
 
 // DeliveryTimeout bounds one webhook delivery attempt.
@@ -137,7 +141,29 @@ type hook struct {
 // path never waits on the lookup, the delivery row or the HTTP request. A
 // disabled, deleted or unknown webhook is skipped.
 func (n *Notifier) Send(tenantID, webhookID uuid.UUID, event string, data interface{}) {
-	go n.send(tenantID, webhookID, event, data)
+	n.inflight.Add(1)
+	go func() {
+		defer n.inflight.Done()
+		n.send(tenantID, webhookID, event, data)
+	}()
+}
+
+// Wait blocks until every send started so far has finished (delivered, or
+// out of retries), or ctx is done. The gateway calls it on shutdown, after
+// draining recordings, so webhooks queued in the last moments (each drained
+// call's call.recording_ready) still go out before the process exits.
+func (n *Notifier) Wait(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		n.inflight.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (n *Notifier) send(tenantID, webhookID uuid.UUID, event string, data interface{}) {
