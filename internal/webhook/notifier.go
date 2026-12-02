@@ -47,7 +47,8 @@ import (
 const (
 	EventCampaignAttempt    = "campaign.attempt.finished" // campaign attempt reached a terminal outcome
 	EventIVRNode            = "ivr.node"                  // an IVR node with a webhook finished (a transfer: answered or not)
-	EventCallEnded          = "call.ended"                // a call whose flow has an "on call end" webhook ended
+	EventCallAnswered       = "call.answered"             // an agent (or dialed number) answered a call whose flow has a call-events webhook
+	EventCallEnded          = "call.ended"                // that call ended
 	EventCallRecordingReady = "call.recording_ready"      // that call's recording was published (sent to the same webhook)
 	EventCallWrappedUp      = "call.wrapped_up"           // an agent saved, or the timer closed, a call's wrap-up
 )

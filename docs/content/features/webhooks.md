@@ -11,17 +11,17 @@ Webhooks push call events from Tring to your backend as signed HTTP `POST` reque
 | Where | Event | Sent when |
 |---|---|---|
 | Any IVR node: **Notify webhook** in the node's properties panel | `ivr.node` | The step finishes, with its result and the caller's input. A **Transfer** sends it when someone answers (the call it carries names the agent), or when nobody does. |
-| The flow: **On call end** in the flow editor's toolbar | `call.ended` | A call through this flow ends, however it ended: the caller hung up in a menu or the queue, after talking to an agent, or the flow ended the call. |
-| The same **On call end** webhook | `call.recording_ready` | The call's recording is stored. Its `recording_url` is a pre-signed S3 link (valid for the tenant's [recording link expiry](/tring/features/recording-and-call-logs/#storage)) when recordings go to S3, otherwise the API path. |
-| The flow: **On wrap-up**, next to **On call end** | `call.wrapped_up` | The agent's [wrap-up](/tring/features/agents-and-routing/#call-wrap-up) of a call through this flow is closed, and again every time the outcome is edited through the API. |
+| The flow: **Call events** in the flow editor's toolbar | `call.answered` | An agent (or a dialled number) picks up a call through this flow; again for each new agent after a transfer. |
+| The same **Call events** webhook | `call.ended` | A call through this flow ends, however it ended: the caller hung up in a menu or the queue, after talking to an agent, or the flow ended the call. |
+| The same **Call events** webhook | `call.recording_ready` | The call's recording is stored. Its `recording_url` is a pre-signed S3 link (valid for the tenant's [recording link expiry](/tring/features/recording-and-call-logs/#storage)) when recordings go to S3, otherwise the API path. |
+| The same **Call events** webhook | `call.wrapped_up` | The agent's [wrap-up](/tring/features/agents-and-routing/#call-wrap-up) of a call through this flow is closed, and again every time the outcome is edited through the API. |
 
 Nodes that send a webhook show a bell icon on the canvas.
 
 - **A gather node** sends the digits the caller entered, for example an account number to look up in your CRM.
 - **A menu node** sends the option chosen (`digit:2`).
-- **A transfer node** sends `answered` the moment an agent or the dialed number picks up, useful for a CRM screen-pop, or `no_answer`.
-- **On call end** sends the settled call record: duration, hang-up cause and the agent who handled it.
-- **On wrap-up** sends the call record with the disposition, notes and tags the agent chose.
+- **A transfer node** sends `answered` the moment an agent or the dialed number picks up, or `no_answer`.
+- **Call events** sends the call record at each stage: `call.answered` with the agent who picked up (use it for a CRM screen-pop), `call.ended` with duration and hang-up cause, `call.recording_ready` with the recording link, and `call.wrapped_up` with the disposition, notes and tags the agent chose.
 
 `call.wrapped_up` is sent once per wrap-up, by whichever closes it: the agent's save (sent by the API) or the timer running out (sent by the gateway, with `disposition: null`). A timeout that loses the race to a save sends nothing. It is also sent on every [`PATCH /v1/calls/{id}/wrap-up`](/tring/api-reference/dispositions-and-tags/#patch-v1callsidwrap-up). Calls that ran no flow send none.
 

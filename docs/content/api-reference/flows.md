@@ -42,7 +42,7 @@ All routes on this page take a tenant API key or a console session. See [Authent
 | `entry_node` | string | ID of the first node. Required: a flow with an empty `entry_node` can't run or be simulated. |
 | `nodes` | array | The nodes. |
 | `edges` | array | The connections. |
-| `end_webhook_id` | UUID | Optional. A registered [webhook](/tring/api-reference/webhooks/) sent `call.ended` when a call through this flow ends ("On call end" in the editor). |
+| `end_webhook_id` | UUID | Optional. A registered [webhook](/tring/api-reference/webhooks/) that receives every call event for calls through this flow: `call.answered`, `call.ended`, `call.recording_ready` and `call.wrapped_up` ("Call events" in the editor). |
 
 **Node**
 
