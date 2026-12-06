@@ -45,7 +45,7 @@ the call logic. A future AI voice agent plugs in as just another media leg
 
 ## 3. Processes & datastores
 
-One Go binary (`cmd/tring`) running two roles, one Postgres, one Redis, one (PRIVATE) FreeSWITCH. `tring` runs both roles in one process; `tring --gateway` runs only the gateway role:
+One Go binary (`cmd/tring`) running two roles, one Postgres, one Redis, one (PRIVATE) FreeSWITCH. `tring` runs both roles in one process; `tring --gateway` runs only the gateway role and `tring --api` only the api role:
 
 | Role | Does | Faces | State | Ports |
 |---|---|---|---|---|

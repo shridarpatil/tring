@@ -61,3 +61,19 @@ func TestParseOptionsDSNAppliesToConfig(t *testing.T) {
 		t.Errorf("config dsn = %q, want the flag's %q", k.String("dsn"), o.dsn)
 	}
 }
+
+func TestParseOptionsAPI(t *testing.T) {
+	o, err := parseOptions([]string{"--api"}, config.Load())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !o.apiOnly || o.gatewayOnly {
+		t.Errorf("apiOnly = %v, gatewayOnly = %v, want true, false", o.apiOnly, o.gatewayOnly)
+	}
+}
+
+func TestParseOptionsAPIWithGatewayRejected(t *testing.T) {
+	if _, err := parseOptions([]string{"--api", "--gateway"}, config.Load()); err == nil {
+		t.Fatal("want an error: plain tring already runs both roles")
+	}
+}

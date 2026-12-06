@@ -1,7 +1,7 @@
 # Tring dev convenience. Keep targets thin — anything non-trivial belongs
 # in a script or in the README, not here.
 
-.PHONY: help up down run gateway build sdk sdk-watch test fmt vet clean demo
+.PHONY: help up down run api gateway build sdk sdk-watch test fmt vet clean demo
 
 help:
 	@echo "Common targets:"
@@ -10,6 +10,7 @@ help:
 	@echo "  make logs          - tail logs of all services"
 	@echo "  make images        - rebuild the images (forces fresh binary)"
 	@echo "  make run           - run tring (api :8085 + gateway :8087) in the foreground on the host — for dev hot-iterate"
+	@echo "  make api           - run tring --api (REST + console only, :8085)"
 	@echo "  make gateway       - run tring --gateway (call plane only, :8087)"
 	@echo "  make build         - go build ./..."
 	@echo "  make sdk           - npm run build in sdk/js"
@@ -47,6 +48,9 @@ images:
 # Host runs load .env so they share the containers' secrets.
 run: .env
 	set -a; . ./.env; set +a; go run ./cmd/tring
+
+api: .env
+	set -a; . ./.env; set +a; go run ./cmd/tring --api
 
 gateway: .env
 	set -a; . ./.env; set +a; go run ./cmd/tring --gateway
