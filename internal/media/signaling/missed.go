@@ -81,8 +81,12 @@ func (s *Server) recordMissedQueued(ctx context.Context, m inq.Missed) error {
 	if err != nil {
 		return err
 	}
+	source := m.Source
+	if source == "" {
+		source = "phone"
+	}
 	return s.recordMissed(ctx, room.MissedCall{
-		Tenant: tenant, LegID: m.ID, From: m.From, To: m.DID, Source: "phone",
+		Tenant: tenant, LegID: m.ID, From: m.From, To: m.DID, Source: source,
 		StartedAt: m.ParkedAt, EndedAt: m.EndedAt,
 	}, flowID)
 }

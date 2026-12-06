@@ -64,6 +64,7 @@ type Call struct {
 	ID       string    // FreeSWITCH UUID of the carrier leg
 	DID      string    // the dialled number
 	From     string    // the caller's number
+	Source   string    // the channel it came in on: "phone" | "whatsapp"
 	ParkedAt time.Time // when it parked: the call's start time if it is missed
 }
 
@@ -95,7 +96,7 @@ func fresh() (context.Context, func()) {
 	return context.WithTimeout(context.Background(), requeueTimeout)
 }
 func callOf(id string, f []any) Call {
-	return Call{ID: id, DID: str(f[0]), From: str(f[1]), ParkedAt: fromMS(f[2])}
+	return Call{ID: id, DID: str(f[0]), From: str(f[1]), ParkedAt: fromMS(f[2]), Source: str(f[3])}
 }
 func complete(f []any, n int) bool { return len(f) >= n && f[0] != nil }
 func scanAll(ctx context.Context, rdb *redis.Client, pattern string, fn func(key string) error) error {
@@ -118,7 +119,7 @@ func scanAll(ctx context.Context, rdb *redis.Client, pattern string, fn func(key
 
 var enqueueScript = redis.NewScript(`
 if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
-redis.call('HSET', KEYS[1], 'did', ARGV[2], 'from', ARGV[3], 'at', ARGV[4])
+redis.call('HSET', KEYS[1], 'did', ARGV[2], 'from', ARGV[3], 'at', ARGV[4], 'src', ARGV[6])
 redis.call('PEXPIRE', KEYS[1], ARGV[5])
 redis.call('RPUSH', KEYS[2], ARGV[1])
 return 1`)
@@ -128,7 +129,7 @@ return 1`)
 // false.
 func (q *Queue) Enqueue(ctx context.Context, c Call) (bool, error) {
 	n, err := enqueueScript.Run(ctx, q.rdb, []string{markKey(c.ID), waitingKey},
-		c.ID, c.DID, c.From, ms(c.ParkedAt), markTTL.Milliseconds()).Int()
+		c.ID, c.DID, c.From, ms(c.ParkedAt), markTTL.Milliseconds(), c.Source).Int()
 	return n == 1, err
 }
 
@@ -141,7 +142,7 @@ if redis.call('EXISTS', KEYS[1]) == 0 then
 end
 if not redis.call('LPOS', KEYS[2], ARGV[1]) then return false end
 redis.call('HSET', KEYS[1], 'gw', ARGV[2])
-return redis.call('HMGET', KEYS[1], 'did', 'from', 'at')`)
+return redis.call('HMGET', KEYS[1], 'did', 'from', 'at', 'src')`)
 
 // Pull waits up to wait for the oldest call and moves it to gw's in-flight
 // list. ok is false when none came (or it hung up as it was taken).
@@ -165,7 +166,7 @@ func (q *Queue) Pull(ctx context.Context, gw string, wait time.Duration) (c Call
 		_, _ = q.Requeue(rctx, gw, id)
 		return Call{}, false, err
 	}
-	if !complete(f, 3) {
+	if !complete(f, 4) {
 		return Call{}, false, nil
 	}
 	return callOf(id, f), true, nil
@@ -204,10 +205,10 @@ func (q *Queue) Done(ctx context.Context, gw, call string) (bool, error) {
 var hangupScript = redis.NewScript(`
 redis.call('LREM', KEYS[2], 0, ARGV[1])
 if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
-local f = redis.call('HMGET', KEYS[1], 'did', 'from', 'at', 'gw')
-if f[4] then redis.call('LREM', ARGV[2] .. f[4], 0, ARGV[1]) end
+local f = redis.call('HMGET', KEYS[1], 'did', 'from', 'at', 'src', 'gw')
+if f[5] then redis.call('LREM', ARGV[2] .. f[5], 0, ARGV[1]) end
 redis.call('DEL', KEYS[1])
-redis.call('HSET', KEYS[3], 'did', f[1] or '', 'from', f[2] or '', 'at', f[3] or ARGV[3], 'ended', ARGV[3])
+redis.call('HSET', KEYS[3], 'did', f[1] or '', 'from', f[2] or '', 'at', f[3] or ARGV[3], 'src', f[4] or '', 'ended', ARGV[3])
 redis.call('PEXPIRE', KEYS[3], ARGV[4])
 redis.call('RPUSH', KEYS[4], ARGV[1])
 return 1`)
@@ -232,15 +233,15 @@ func (q *Queue) PullMissed(ctx context.Context, gw string, wait time.Duration) (
 	if err != nil {
 		return Missed{}, false, err
 	}
-	f, err := q.rdb.HMGet(ctx, missedKey(id), "did", "from", "at", "ended").Result()
+	f, err := q.rdb.HMGet(ctx, missedKey(id), "did", "from", "at", "src", "ended").Result()
 	if err != nil {
 		return Missed{}, false, err // stays in gw's list; the next pull or the sweeper retries
 	}
-	if !complete(f, 4) {
+	if !complete(f, 5) {
 		// Its details expired: nothing left to record.
 		return Missed{}, false, q.rdb.LRem(ctx, missedInflightKey(gw), 0, id).Err()
 	}
-	return Missed{Call: callOf(id, f), EndedAt: fromMS(f[3])}, true, nil
+	return Missed{Call: callOf(id, f), EndedAt: fromMS(f[4])}, true, nil
 }
 
 // RequeueMissed gives back a missed call gw could not record (the database

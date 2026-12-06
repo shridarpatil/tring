@@ -41,7 +41,7 @@ func pullQueue(t *testing.T) *inq.Queue {
 	if addr == "" {
 		t.Skip("TRING_TEST_REDIS not set")
 	}
-	rdb := redis.NewClient(&redis.Options{Addr: addr, Password: os.Getenv("TRING_TEST_REDIS_PASSWORD"), DB: 15})
+	rdb := redis.NewClient(&redis.Options{Addr: addr, Password: os.Getenv("TRING_TEST_REDIS_PASSWORD"), DB: 13})
 	ctx := context.Background()
 	if err := rdb.Ping(ctx).Err(); err != nil {
 		t.Skipf("redis unreachable: %v", err)

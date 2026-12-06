@@ -13,7 +13,8 @@ import (
 )
 
 // testQueue is a queue in Redis DB 15, emptied first: the keys are fixed, so
-// the tests keep off the DB other packages use.
+// the tests keep off the DB other packages use. The freeswitch and signaling
+// tests that use the queue take DBs 14 and 13, so the three can run in parallel.
 func testQueue(t *testing.T) (*Queue, *redis.Client) {
 	t.Helper()
 	addr := os.Getenv("TRING_TEST_REDIS")
@@ -35,7 +36,7 @@ func testQueue(t *testing.T) (*Queue, *redis.Client) {
 var parked = time.UnixMilli(1_700_000_000_000)
 
 func call(id string) Call {
-	return Call{ID: id, DID: "+91800" + id, From: "+91900" + id, ParkedAt: parked}
+	return Call{ID: id, DID: "+91800" + id, From: "+91900" + id, Source: "whatsapp", ParkedAt: parked}
 }
 
 func enqueue(t *testing.T, q *Queue, ids ...string) {
