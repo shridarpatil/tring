@@ -172,9 +172,8 @@ var defaults = map[string]any{
 	// outbound-leg work; unused today.
 	// fsplug_sip_listen must NOT be :5080 — that's FreeSWITCH's own external
 	// profile SIP port (vars.xml external_sip_port). The gateway's SIP UAS
-	// convention is :5090 (vars.xml tring_gateway_sip / TRING_GATEWAY_SIP_PORT,
-	// and freeswitch/conf/sip_profiles/external/tring-gw.xml proxies there) —
-	// keep this in sync with TRING_GATEWAY_SIP_PORT.
+	// convention is :5090. FreeSWITCH is told where to send each pulled call
+	// (fsplug_sip_advertise on this port), so nothing else has to match it.
 	"fsplug_enabled":       false,
 	"fsplug_sip_listen":    ":5090",
 	"fsplug_sip_advertise": "127.0.0.1",

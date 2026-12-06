@@ -74,7 +74,6 @@ COPY conf/autoload_configs/local_stream.conf.xml /usr/share/freeswitch/conf/vani
 COPY conf/autoload_configs/switch.conf.xml       /usr/share/freeswitch/conf/vanilla/autoload_configs/switch.conf.xml
 COPY conf/sip_profiles/external.xml              /usr/share/freeswitch/conf/vanilla/sip_profiles/external.xml
 COPY conf/sip_profiles/internal.xml              /usr/share/freeswitch/conf/vanilla/sip_profiles/internal.xml
-COPY conf/sip_profiles/external/tring-gw.xml     /usr/share/freeswitch/conf/vanilla/sip_profiles/external/tring-gw.xml
 COPY conf/sip_profiles/whatsapp.xml              /usr/share/freeswitch/conf/vanilla/sip_profiles/whatsapp.xml
 COPY conf/sip_profiles/whatsapp/profile.xml      /usr/share/freeswitch/conf/vanilla/sip_profiles/whatsapp/profile.xml
 

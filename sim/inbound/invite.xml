@@ -9,12 +9,12 @@
 
   Offer is plain G.711 (PCMU/8000) + RFC 2833 telephone-event, exactly
   what a real Indian carrier trunk sends. FreeSWITCH's public context
-  (freeswitch/conf/dialplan/public.xml) forces absolute_codec_string=opus
-  and bridges to sofia/gateway/tring-gw/${destination_number}, which
-  proxies to the gateway's fsplug SIP UAS on :5090 (Opus only). Proving
-  that FreeSWITCH transcodes this PCMU offer down to Opus toward the plug
-  is the unique thing this test can show that the loopback smoke-test
-  (sim/sipp-uas.xml, raw L16 legs) cannot.
+  (freeswitch/conf/dialplan/public.xml) rings and parks the call; a
+  gateway pulls it from the inbound queue and tring_pull.xml bridges it
+  to that gateway's fsplug SIP UAS on :5090 in the carrier's G.711. A real
+  carrier offer through that whole path is the unique thing this test can
+  show that the loopback smoke-test (sim/sipp-uas.xml, raw L16 legs)
+  cannot.
 
   Run standalone:
     sipp -sf invite.xml -m 1 -s <DID> <fs-external-ip>:5080
