@@ -13,6 +13,18 @@ docker compose up -d
 
 The `tring` container drains on restart: it stops taking new calls and lets live ones finish, for up to `TRING_GATEWAY_DRAIN_SECONDS` (300 by default). Upgrade outside call hours when you can.
 
+## One-time: the inbound queue
+
+From this release inbound phone and WhatsApp calls are no longer sent straight to the gateway: FreeSWITCH holds each call ringing and the gateway pulls it (see [the inbound queue](/tring/getting-started/configuration/#the-inbound-queue)). Both images change, and they must be upgraded together:
+
+- The new `tring-freeswitch` image only works with the new `tring`. With an old `tring`, every inbound phone call rings and is never answered.
+- `docker compose pull && docker compose up -d` upgrades both. FreeSWITCH restarts, which drops calls in progress, so do it outside call hours.
+- Redis is now required for inbound phone calls, not only for web-call tokens.
+- `TRING_GATEWAY_ADVERT_IP` and `TRING_GATEWAY_SIP_PORT` are no longer read; remove them from `.env`. Two new optional settings exist, `TRING_PARK_SECONDS` and `TRING_GATEWAY_CIDRS`; the defaults are right for a single host.
+- Afterwards, place one inbound phone call. To roll back, go back to the previous tag for both images together.
+
+One new thing your CRM may see: a call that ends before Tring picks it up is now recorded, with `hangup_cause: "missed"`, and sends `call.ended` without a `call.started` first (see [missed calls](/tring/features/recording-and-call-logs/#missed-calls)).
+
 ## One-time: the single `tring` image
 
 From this release Tring ships as one image, `shridh0r/tring`, which runs both the api role (REST API, console) and the gateway role (call plane). The old `tring-api` and `tring-gateway` images get no new versions.
