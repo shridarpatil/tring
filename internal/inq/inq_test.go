@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -61,6 +63,25 @@ func pullMissed(t *testing.T, q *Queue, gw string) (Missed, bool) {
 		t.Fatal(err)
 	}
 	return m, ok
+}
+
+// noKeys fails if the queue left anything in Redis.
+func noKeys(t *testing.T, rdb *redis.Client) {
+	t.Helper()
+	keys, err := rdb.Keys(context.Background(), prefix+"*").Result()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 0 {
+		t.Fatalf("keys left behind: %v", keys)
+	}
+}
+
+func sweepAll(t *testing.T, q *Queue, live func(string) bool) {
+	t.Helper()
+	if _, _, err := q.Sweep(context.Background(), live); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func depth(t *testing.T, q *Queue) (int64, int64) {
@@ -296,4 +317,206 @@ func TestBridgeContractFrozen(t *testing.T) {
 	if got, want := string(b), `{"call":"c","gateway":"g","target":"t"}`; got != want {
 		t.Fatalf("bridge = %s, want %s (contract drift)", got, want)
 	}
+}
+
+// The caller hangs up in the instant a gateway is pulling: the ID has moved to
+// the gateway's list but the claim has not run. The call is missed once, the
+// gateway gets nothing, and no entry is left behind.
+func TestHangupDuringPullIsMissedOnce(t *testing.T) {
+	q, rdb := testQueue(t)
+	ctx := context.Background()
+	enqueue(t, q, "c1")
+	if err := rdb.LMove(ctx, waitingKey, inflightKey("a"), "LEFT", "RIGHT").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if missed, err := q.Hangup(ctx, "c1", parked.Add(time.Second)); err != nil || !missed {
+		t.Fatalf("Hangup = %v %v, want missed", missed, err)
+	}
+	// The claim half of the pull now runs and must find nothing to take.
+	if err := claimScript.Run(ctx, rdb, []string{markKey("c1"), inflightKey("a")}, "c1", "a").Err(); !isNil(err) {
+		t.Fatalf("claim after hangup = %v, want nothing", err)
+	}
+	if n, _ := rdb.LLen(ctx, inflightKey("a")).Result(); n != 0 {
+		t.Fatalf("in-flight entry left behind: %d", n)
+	}
+	if ok, _ := q.Done(ctx, "a", "c1"); ok {
+		t.Fatal("Done on a hung-up call = true")
+	}
+	if w, m := depth(t, q); w != 0 || m != 1 {
+		t.Fatalf("depth = %d waiting %d missed, want 0 and 1", w, m)
+	}
+}
+
+// Whatever way a call leaves the queue, nothing of it stays in Redis.
+func TestNoKeysLeftBehind(t *testing.T) {
+	ctx := context.Background()
+	alive := func(gw string) bool { return gw == "a" }
+	later := parked.Add(time.Second)
+	cases := map[string]func(t *testing.T, q *Queue, rdb *redis.Client){
+		"answered": func(t *testing.T, q *Queue, rdb *redis.Client) {
+			enqueue(t, q, "c1")
+			pull(t, q, "a")
+			q.RequestBridge(ctx, Bridge{Call: "c1", Gateway: "a", Target: "127.0.0.1:5090"})
+			q.NextBridge(ctx, time.Second)
+			q.Done(ctx, "a", "c1")
+			q.Hangup(ctx, "c1", later) // the call's normal end, long after
+		},
+		"missed while waiting": func(t *testing.T, q *Queue, rdb *redis.Client) {
+			enqueue(t, q, "c1")
+			q.Hangup(ctx, "c1", later)
+			pullMissed(t, q, "a")
+			q.AckMissed(ctx, "a", "c1")
+		},
+		"missed after a pull, late requeue": func(t *testing.T, q *Queue, rdb *redis.Client) {
+			enqueue(t, q, "c1")
+			pull(t, q, "a")
+			q.Hangup(ctx, "c1", later)
+			q.Requeue(ctx, "a", "c1") // the gateway's timer fires afterwards
+			pullMissed(t, q, "a")
+			q.AckMissed(ctx, "a", "c1")
+		},
+		"hangup in the middle of a pull": func(t *testing.T, q *Queue, rdb *redis.Client) {
+			enqueue(t, q, "c1")
+			rdb.LMove(ctx, waitingKey, inflightKey("a"), "LEFT", "RIGHT")
+			q.Hangup(ctx, "c1", later)
+			sweepAll(t, q, alive) // the claim never ran: the sweeper clears the ID
+			pullMissed(t, q, "a")
+			q.AckMissed(ctx, "a", "c1")
+		},
+		"requeued then answered elsewhere": func(t *testing.T, q *Queue, rdb *redis.Client) {
+			enqueue(t, q, "c1")
+			pull(t, q, "dead")
+			sweepAll(t, q, alive)
+			pull(t, q, "a")
+			q.Done(ctx, "a", "c1")
+		},
+		"missed record failed once": func(t *testing.T, q *Queue, rdb *redis.Client) {
+			enqueue(t, q, "c1")
+			q.Hangup(ctx, "c1", later)
+			pullMissed(t, q, "a")
+			q.RequeueMissed(ctx, "a", "c1")
+			pullMissed(t, q, "a")
+			q.AckMissed(ctx, "a", "c1")
+		},
+		"hangup never seen, marker expired": func(t *testing.T, q *Queue, rdb *redis.Client) {
+			enqueue(t, q, "c1", "c2")
+			pull(t, q, "a") // c1, never arrives
+			rdb.Del(ctx, markKey("c1"), markKey("c2"))
+			sweepAll(t, q, alive)
+		},
+		"missed never recorded, details expired": func(t *testing.T, q *Queue, rdb *redis.Client) {
+			enqueue(t, q, "c1", "c2")
+			q.Hangup(ctx, "c1", later)
+			q.Hangup(ctx, "c2", later)
+			pullMissed(t, q, "a") // c1 stuck with a live gateway
+			rdb.Del(ctx, missedKey("c1"), missedKey("c2"))
+			sweepAll(t, q, alive)
+		},
+		"gateway died holding a call and a missed call": func(t *testing.T, q *Queue, rdb *redis.Client) {
+			enqueue(t, q, "c1", "c2")
+			q.Hangup(ctx, "c2", later)
+			pull(t, q, "dead")
+			pullMissed(t, q, "dead")
+			sweepAll(t, q, alive)
+			pull(t, q, "a")
+			q.Done(ctx, "a", "c1")
+			pullMissed(t, q, "a")
+			q.AckMissed(ctx, "a", "c2")
+		},
+	}
+	for name, run := range cases {
+		t.Run(name, func(t *testing.T) {
+			q, rdb := testQueue(t)
+			run(t, q, rdb)
+			noKeys(t, rdb)
+		})
+	}
+}
+
+// Bridge requests nobody reads (the api is down) do not pile up for ever, and
+// one read late is not acted on once its gateway no longer holds the call.
+func TestBridgeRequestsExpireAndHolds(t *testing.T) {
+	q, rdb := testQueue(t)
+	ctx := context.Background()
+	enqueue(t, q, "c1")
+	pull(t, q, "a")
+	q.RequestBridge(ctx, Bridge{Call: "c1", Gateway: "a", Target: "127.0.0.1:5090"})
+	if ttl, _ := rdb.TTL(ctx, bridgeKey).Result(); ttl <= 0 || ttl > bridgeTTL {
+		t.Fatalf("bridge list TTL = %v, want within %v", ttl, bridgeTTL)
+	}
+	if ok, _ := q.Holds(ctx, "a", "c1"); !ok {
+		t.Fatal("Holds = false for the gateway that pulled the call")
+	}
+	if ok, _ := q.Holds(ctx, "b", "c1"); ok {
+		t.Fatal("Holds = true for another gateway")
+	}
+	q.Requeue(ctx, "a", "c1")
+	if ok, _ := q.Holds(ctx, "a", "c1"); ok {
+		t.Fatal("Holds = true after the gateway gave the call back")
+	}
+	pull(t, q, "b")
+	q.Done(ctx, "b", "c1")
+	if ok, _ := q.Holds(ctx, "b", "c1"); ok {
+		t.Fatal("Holds = true for a call already taken")
+	}
+}
+
+// Many gateways pulling at once never get the same call: every queued call
+// goes to exactly one of them, and only that one can take it.
+func TestConcurrentPullsNeverShareACall(t *testing.T) {
+	q, rdb := testQueue(t)
+	ctx := context.Background()
+	const calls, gateways = 200, 8
+	for i := range calls {
+		enqueue(t, q, "c"+strconv.Itoa(i))
+	}
+	type got struct{ gw, call string }
+	out := make(chan got, calls*2)
+	var wg sync.WaitGroup
+	for g := range gateways {
+		gw := "gw" + strconv.Itoa(g)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				c, ok, err := q.Pull(ctx, gw, 200*time.Millisecond)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if !ok {
+					return // queue drained
+				}
+				out <- got{gw, c.ID}
+			}
+		}()
+	}
+	wg.Wait()
+	close(out)
+	owner := map[string]string{}
+	for g := range out {
+		if prev, dup := owner[g.call]; dup {
+			t.Fatalf("call %s pulled by both %s and %s", g.call, prev, g.gw)
+		}
+		owner[g.call] = g.gw
+	}
+	if len(owner) != calls {
+		t.Fatalf("%d calls pulled, want %d", len(owner), calls)
+	}
+	// Only the gateway that pulled a call can take it; every other is refused.
+	for call, gw := range owner {
+		for g := range gateways {
+			other := "gw" + strconv.Itoa(g)
+			if other == gw {
+				continue
+			}
+			if ok, _ := q.Done(ctx, other, call); ok {
+				t.Fatalf("%s took call %s that %s pulled", other, call, gw)
+			}
+		}
+		if ok, _ := q.Done(ctx, gw, call); !ok {
+			t.Fatalf("%s could not take its own call %s", gw, call)
+		}
+	}
+	noKeys(t, rdb)
 }

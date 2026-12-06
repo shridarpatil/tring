@@ -12,7 +12,15 @@
 // it) that lives as long as the call waits or is being bridged; the lists hold
 // only IDs. Each step is one Lua script, so a hangup racing a pull, or a
 // gateway dying mid-bridge, leaves no call both queued and in flight, and no
-// ghost entries. The scripts build keys from arguments, so this needs a single
+// ghost entries.
+//
+// No key outlives its call. Lists empty out as calls move on (Redis deletes an
+// empty list); a marker goes when the call is taken or hangs up, a missed
+// call's details when its record is written. Each also has a backstop for the
+// step that never ran: markers and missed details expire, unread bridge
+// requests expire, and Sweep removes list entries whose call is gone.
+//
+// The scripts build keys from arguments, so this needs a single
 // Redis node, not Redis Cluster (like internal/cache).
 package inq
 
@@ -235,6 +243,12 @@ func (q *Queue) PullMissed(ctx context.Context, gw string, wait time.Duration) (
 	return Missed{Call: callOf(id, f), EndedAt: fromMS(f[3])}, true, nil
 }
 
+// RequeueMissed gives back a missed call gw could not record (the database
+// was down), to the front of the missed list for the next attempt.
+func (q *Queue) RequeueMissed(ctx context.Context, gw, call string) error {
+	return requeueMissedScript.Run(ctx, q.rdb, []string{missedInflightKey(gw), missedKey(call), missedListKey}, call).Err()
+}
+
 // AckMissed records that gw wrote the missed call's record: it is gone.
 func (q *Queue) AckMissed(ctx context.Context, gw, call string) error {
 	pipe := q.rdb.TxPipeline()
@@ -257,13 +271,32 @@ type Bridge struct {
 	Target  string `json:"target"`  // the gateway's SIP address on the private network (host:port)
 }
 
+// bridgeTTL drops bridge requests nobody read: with the api down they would
+// pile up, and each is useless once its gateway has given the call back.
+const bridgeTTL = time.Minute
+
 // RequestBridge asks the api to bridge a pulled call to the gateway.
 func (q *Queue) RequestBridge(ctx context.Context, b Bridge) error {
 	raw, err := json.Marshal(b)
 	if err != nil {
 		return err
 	}
-	return q.rdb.RPush(ctx, bridgeKey, raw).Err()
+	pipe := q.rdb.TxPipeline()
+	pipe.RPush(ctx, bridgeKey, raw)
+	pipe.Expire(ctx, bridgeKey, bridgeTTL)
+	_, err = pipe.Exec(ctx)
+	return err
+}
+
+// Holds reports whether gw still holds call: pulled, not yet arrived, not
+// given back and not hung up. The api checks it before moving the call, so a
+// request read late never pulls away a call that is by now somewhere else.
+func (q *Queue) Holds(ctx context.Context, gw, call string) (bool, error) {
+	owner, err := q.rdb.HGet(ctx, markKey(call), "gw").Result()
+	if isNil(err) {
+		return false, nil
+	}
+	return owner == gw && gw != "", err
 }
 
 // NextBridge waits up to wait for a bridge request. ok is false when none came.
@@ -320,14 +353,21 @@ func (q *Queue) Sweep(ctx context.Context, live func(gw string) bool) (requeued,
 		return requeued, dropped, err
 	}
 	err = scanAll(ctx, q.rdb, missedInflightPfx+"*", func(k string) error {
-		if live(gatewayOf(k, missedInflightPfx)) {
-			return nil
-		}
+		alive := live(gatewayOf(k, missedInflightPfx))
 		calls, err := q.rdb.LRange(ctx, k, 0, -1).Result()
 		if err != nil {
 			return err
 		}
 		for i := len(calls) - 1; i >= 0; i-- {
+			if alive {
+				// Being recorded. Only an entry whose details expired is
+				// dropped; the script below does that and nothing else.
+				if n, err := q.rdb.Exists(ctx, missedKey(calls[i])).Result(); err != nil {
+					return err
+				} else if n == 1 {
+					continue
+				}
+			}
 			if err := requeueMissedScript.Run(ctx, q.rdb, []string{k, missedKey(calls[i]), missedListKey}, calls[i]).Err(); err != nil {
 				return err
 			}
@@ -336,6 +376,23 @@ func (q *Queue) Sweep(ctx context.Context, live func(gw string) bool) (requeued,
 	})
 	if err != nil {
 		return requeued, dropped, err
+	}
+	// Missed calls no gateway recorded before their details expired.
+	missed, err := q.rdb.LRange(ctx, missedListKey, 0, -1).Result()
+	if err != nil {
+		return requeued, dropped, err
+	}
+	for _, call := range missed {
+		n, err := q.rdb.Exists(ctx, missedKey(call)).Result()
+		if err != nil {
+			return requeued, dropped, err
+		}
+		if n == 0 {
+			if err := q.rdb.LRem(ctx, missedListKey, 0, call).Err(); err != nil {
+				return requeued, dropped, err
+			}
+			dropped++
+		}
 	}
 	waiting, err := q.rdb.LRange(ctx, waitingKey, 0, -1).Result()
 	if err != nil {
