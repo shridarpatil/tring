@@ -72,7 +72,7 @@ See the [documentation](https://shridarpatil.github.io/tring/) for the quickstar
 
 ## Developers
 
-The backend is one Go binary, `cmd/tring`, with FreeSWITCH as the carrier edge. `tring` runs the api role (REST API, console) and the gateway role (call plane); `tring --gateway` runs only the call plane. The console is Vue 3.
+The backend is one Go binary, `cmd/tring`, with FreeSWITCH as the carrier edge. `tring` runs the api role (REST API, console) and the gateway role (call plane); `tring --gateway` runs only the call plane and `tring --api` only the api. The console is Vue 3.
 
 ```bash
 docker compose up -d   # Postgres, Redis, FreeSWITCH

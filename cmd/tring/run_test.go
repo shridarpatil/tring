@@ -91,3 +91,16 @@ func TestAPIStartFailureStopsBeforeGateway(t *testing.T) {
 		t.Errorf("gateway started after api failure: %v", r.calls)
 	}
 }
+
+// --api is the other half of --gateway: the console and REST api with no call
+// plane in the process, so nothing drains when it stops.
+func TestAPIModeSkipsGateway(t *testing.T) {
+	var r recorder
+	if err := run(options{apiOnly: true}, r.roles(nil), stopped()); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"api.start", "api.shutdown"}
+	if !slices.Equal(r.calls, want) {
+		t.Errorf("calls = %v, want %v", r.calls, want)
+	}
+}

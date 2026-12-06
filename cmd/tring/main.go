@@ -3,7 +3,8 @@
 // `tring` runs everything on this machine: the api role (REST, admin console,
 // token minting, FreeSWITCH callbacks, migrations) and the gateway role (the
 // /rtc call plane: pion SFU with the brain in-process). `tring --gateway` runs
-// only the gateway role, for a machine that adds call capacity.
+// only the gateway role and `tring --api` only the api role, so the two can run
+// as separate processes: an api restart then leaves live calls alone.
 package main
 
 import (
@@ -30,6 +31,7 @@ var version = "dev"
 // flag > env > default.
 type options struct {
 	gatewayOnly bool
+	apiOnly     bool
 	addr        string // api listen addr (ignored with --gateway)
 	dsn         string
 	seedTenant  string
@@ -40,12 +42,16 @@ func parseOptions(args []string, k *koanf.Koanf) (options, error) {
 	var o options
 	fs := flag.NewFlagSet("tring", flag.ContinueOnError)
 	fs.BoolVar(&o.gatewayOnly, "gateway", false, "Run only the gateway (call plane), not the api")
+	fs.BoolVar(&o.apiOnly, "api", false, "Run only the api (REST, console), not the gateway")
 	fs.StringVar(&o.addr, "addr", k.String("api_addr"), "api HTTP listen address")
 	fs.StringVar(&o.dsn, "dsn", k.String("dsn"), "Postgres connection string")
 	fs.StringVar(&o.seedTenant, "seed-tenant", "", "If set, creates a tenant with the given name, prints the API key, then exits")
 	fs.BoolVar(&o.showVersion, "version", false, "Print the version and exit")
 	if err := fs.Parse(args); err != nil {
 		return o, err
+	}
+	if o.gatewayOnly && o.apiOnly {
+		return o, errors.New("--api can't be combined with --gateway: plain tring runs both")
 	}
 	// Seeding writes through the api role (migrations, bootstrap); a gateway-only
 	// node never touches the schema.
@@ -100,16 +106,21 @@ func run(o options, r roles, stop <-chan struct{}) error {
 			return err
 		}
 	}
-	g, err := r.gateway()
-	if err != nil {
-		if a != nil {
-			a.shutdown(context.Background())
+	var g gatewayStopper
+	if !o.apiOnly {
+		var err error
+		if g, err = r.gateway(); err != nil {
+			if a != nil {
+				a.shutdown(context.Background())
+			}
+			return err
 		}
-		return err
 	}
 	<-stop
-	g.drain(context.Background())
-	g.shutdown(context.Background())
+	if g != nil {
+		g.drain(context.Background())
+		g.shutdown(context.Background())
+	}
 	if a != nil {
 		a.shutdown(context.Background())
 	}
