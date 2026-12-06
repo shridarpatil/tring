@@ -74,6 +74,10 @@ type InboundCall struct {
 	CallID CallID
 	From   string // caller line identity (E.164)
 	To     string // dialed number (the DID — resolves the tenant + IVR flow)
+	// Pulled is the queued call this gateway pulled and asked to be sent
+	// (the inbound queue, internal/inq): its FreeSWITCH UUID. "" for a call
+	// FreeSWITCH bridged straight here.
+	Pulled string
 }
 
 // Leg is one ANSWERED call's media + events, ready to plug into a room

@@ -109,6 +109,9 @@ type Config struct {
 	// SSRF-guarded (internal/safehttp); nil → the guarded default with no
 	// private-range allowlist.
 	HTTP *http.Client
+	// Inbound pulls phone calls from the inbound queue (inbound.go). nil: this
+	// gateway pulls nothing and takes only calls bridged straight to it.
+	Inbound *Inbound
 	// Webhooks sends the IVR's node webhooks (webhook.Notifier); nil = off.
 	Webhooks Webhooks
 	// Availability reads an agent's backend Away/Break flag when their presence
@@ -274,6 +277,7 @@ type Server struct {
 	dialing      map[room.RoomID]bool                                 // rooms with an agent-initiated outbound call in progress (outbound.go)
 	agentDials   map[string]int                                       // "tenant|sip" → that agent's outbound calls in progress
 	wrapUps      map[string]*wrapUp                                   // "tenant|sip" → agent in after-call wrap-up: never a ring candidate (wrapup.go)
+	pulled       pulls                                                // queued calls pulled, awaiting their INVITE (inbound.go)
 
 	draining  atomic.Bool  // shutting down: no new calls (drain.go)
 	portCalls atomic.Int64 // phone/connect calls in progress (drain.go)

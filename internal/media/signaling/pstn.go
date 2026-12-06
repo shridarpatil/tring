@@ -46,14 +46,32 @@ func (s *Server) AttachOriginator(o Originator, t TrunkResolver) {
 	s.log.Info("originator attached")
 }
 
+// refuse turns an inbound call away. retry asks FreeSWITCH to park it again
+// for another gateway (the inbound queue) instead of hanging up on the caller.
+func (s *Server) refuse(id room.CallID, retry bool) {
+	if r, ok := s.pstnGW.(interface{ RejectRetry(room.CallID) error }); ok && retry {
+		_ = r.RejectRetry(id)
+		return
+	}
+	_ = s.pstnGW.Reject(id)
+}
+
 // handleInboundPhone runs one phone call: resolve → answer → port → IVR → end.
 func (s *Server) handleInboundPhone(ic room.InboundCall) {
 	if !s.startPortCall() {
 		s.log.Warn("pstn: draining, rejecting call", "did", ic.To)
-		_ = s.pstnGW.Reject(ic.CallID)
+		// A pulled call can go to another gateway: retryable.
+		s.refuse(ic.CallID, ic.Pulled != "")
 		return
 	}
 	defer s.endPortCall()
+	// Only the call this gateway pulled: taking it here is what removes it
+	// from the queue, so a call that hung up or was given back is refused.
+	if !s.admitPulled(ic) {
+		s.log.Warn("pstn: refusing a call this gateway doesn't hold", "pulled", ic.Pulled, "did", ic.To)
+		s.refuse(ic.CallID, true)
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	tenant, flowID, err := s.pstnDID.ResolveDID(ctx, ic.To)
 	if err == nil && flowID != "" {

@@ -496,3 +496,44 @@ func TestPlugReInviteIsNotANewCall(t *testing.T) {
 	go dlg.Bye(ctx)
 	<-leg.Done
 }
+
+// A call a gateway pulled from the inbound queue names itself in X-Tring-Call,
+// and a call refused as "not pulled here" gets a 503, which FreeSWITCH's
+// tring_pull context parks again instead of hanging up (a plain reject is 480).
+func TestPlugPulledHeaderAndRetryReject(t *testing.T) {
+	cfg := Config{SIPListen: "127.0.0.1:15170", SIPAdvertise: "127.0.0.1", RTPMin: 12600, RTPMax: 12700, OpusPT: 111, DTMFPT: 101}
+	p, err := New(cfg, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go p.Run(ctx)
+	got := make(chan room.InboundCall, 2)
+	p.OnInbound(func(ic room.InboundCall) { got <- ic; _ = p.RejectRetry(ic.CallID) })
+
+	ua, _ := sipgo.NewUA()
+	client, _ := sipgo.NewClient(ua)
+	contact := sip.ContactHeader{Address: sip.Uri{User: "fs", Host: "127.0.0.1", Port: 15171}}
+	dc := sipgo.NewDialogClientCache(client, contact)
+	invite := func(hdrs ...sip.Header) room.InboundCall {
+		t.Helper()
+		hdrs = append(hdrs, sip.NewHeader("Content-Type", "application/sdp"))
+		dlg, err := dc.Invite(ctx, sip.Uri{User: "999", Host: "127.0.0.1", Port: 15170}, []byte(fsOffer), hdrs...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = dlg.WaitAnswer(ctx, sipgo.AnswerOptions{})
+		var dialogErr *sipgo.ErrDialogResponse
+		if !errors.As(err, &dialogErr) || dialogErr.Res.StatusCode != sip.StatusServiceUnavailable {
+			t.Fatalf("RejectRetry answered %v, want a 503", err)
+		}
+		return <-got
+	}
+	if ic := invite(sip.NewHeader(PulledHeader, "fs-uuid-1")); ic.Pulled != "fs-uuid-1" {
+		t.Fatalf("Pulled = %q, want fs-uuid-1", ic.Pulled)
+	}
+	if ic := invite(); ic.Pulled != "" {
+		t.Fatalf("Pulled = %q for an INVITE without the header", ic.Pulled)
+	}
+}
