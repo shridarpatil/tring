@@ -65,6 +65,7 @@ func (s *Server) handleInboundPhone(ic room.InboundCall) {
 		return
 	}
 	defer s.endPortCall()
+	rang := time.Now()
 	// Only the call this gateway pulled: taking it here is what removes it
 	// from the queue, so a call that hung up or was given back is refused.
 	if !s.admitPulled(ic) {
@@ -89,7 +90,22 @@ func (s *Server) handleInboundPhone(ic room.InboundCall) {
 
 	leg, err := s.pstnGW.Answer(ic.CallID)
 	if err != nil {
-		s.log.Error("pstn: answer failed", "call", ic.CallID, "err", err)
+		// Almost always the caller hanging up as the call arrived. This
+		// gateway took the call, so it is no longer on the queue's missed
+		// list: the record is written here, or the call would leave no trace.
+		s.log.Warn("pstn: answer failed, recording a missed call", "call", ic.CallID, "err", err)
+		legID := ic.Pulled
+		if legID == "" {
+			legID = string(ic.CallID)
+		}
+		mctx, mcancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer mcancel()
+		if err := s.recordMissed(mctx, room.MissedCall{
+			Tenant: tenant, LegID: legID, From: ic.From, To: ic.To, Source: "phone",
+			StartedAt: rang, EndedAt: time.Now(),
+		}, flowID); err != nil {
+			s.log.Error("pstn: missed call not recorded", "call", ic.CallID, "err", err)
+		}
 		return
 	}
 	roomID := room.RoomID(tenant.String() + "/pstn-" + string(ic.CallID))
