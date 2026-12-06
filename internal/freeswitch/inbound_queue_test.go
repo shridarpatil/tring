@@ -217,15 +217,3 @@ func TestResyncQueuesMissedParks(t *testing.T) {
 		}
 	}
 }
-
-func TestParsePrefixes(t *testing.T) {
-	got, err := ParsePrefixes("127.0.0.0/8, 10.0.1.0/24")
-	if err != nil || len(got) != 2 || got[1] != netip.MustParsePrefix("10.0.1.0/24") {
-		t.Fatalf("ParsePrefixes = %v %v", got, err)
-	}
-	for _, bad := range []string{"", " ", "10.0.1.7", "nonsense", "10.0.1.0/24,"} {
-		if _, err := ParsePrefixes(bad); err == nil {
-			t.Errorf("ParsePrefixes(%q) accepted", bad)
-		}
-	}
-}

@@ -16,9 +16,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/shridarpatil/tring/internal/callcdr"
@@ -27,6 +30,8 @@ import (
 	"github.com/shridarpatil/tring/internal/events"
 	"github.com/shridarpatil/tring/internal/flowstore"
 	"github.com/shridarpatil/tring/internal/fsplug"
+	"github.com/shridarpatil/tring/internal/gwbeat"
+	"github.com/shridarpatil/tring/internal/inq"
 	"github.com/shridarpatil/tring/internal/media/sfu"
 	"github.com/shridarpatil/tring/internal/media/signaling"
 	"github.com/shridarpatil/tring/internal/outboundtrunks"
@@ -42,7 +47,9 @@ type gatewayRole struct {
 	pprofSrv    *http.Server // nil unless gateway_pprof_addr is set
 	hub         *events.Hub
 	cdr         *callcdr.Log
-	hooks       *webhook.Notifier // nil without a database
+	hooks       *webhook.Notifier  // nil without a database
+	stopQueue   context.CancelFunc // stops the inbound queue loops and the heartbeat
+	queueDone   sync.WaitGroup
 }
 
 func startGateway(d *deps) (*gatewayRole, error) {
@@ -150,7 +157,27 @@ func startGateway(d *deps) (*gatewayRole, error) {
 		agentDirectory = cdrLog
 	}
 
+	// Inbound phone calls are pulled from the inbound queue (internal/inq):
+	// FreeSWITCH parks each one and this gateway collects it when it has a
+	// free slot. The ID is new on every start, so a restarted gateway never
+	// inherits what a dead one held; the api returns those calls to the queue.
+	gatewayID := gwbeat.NewID()
+	phoneMax := k.Int("fsplug_rtp_max") - k.Int("fsplug_rtp_min") + 1 // one RTP port per call
+	var inbound *signaling.Inbound
+	if k.Bool("fsplug_enabled") && didResolver != nil {
+		if d.rdb == nil {
+			logger.Error("redis unavailable: this gateway takes no inbound phone calls (the inbound queue needs it)")
+		} else {
+			target, terr := sipTarget(k.String("fsplug_sip_advertise"), k.String("fsplug_sip_listen"))
+			if terr != nil {
+				return nil, terr
+			}
+			inbound = &signaling.Inbound{Queue: inq.New(d.rdb), Gateway: gatewayID, Target: target, Max: phoneMax}
+		}
+	}
+
 	sig := signaling.New(signaling.Config{
+		Inbound:          inbound,
 		SFU:              mediaSFU,
 		JWTSecret:        []byte(k.String("jwt_secret")),
 		STUNURL:          k.String("stun_url"),
@@ -249,6 +276,26 @@ func startGateway(d *deps) (*gatewayRole, error) {
 		}
 	}
 
+	// The heartbeat tells the api this gateway is alive; the queue loops pull
+	// parked calls and write the records of calls that ended before pickup.
+	// All three run until shutdown: a draining gateway pulls nothing new but
+	// still beats and still records missed calls.
+	qctx, stopQueue := context.WithCancel(context.Background())
+	g.stopQueue = stopQueue
+	if d.rdb != nil {
+		g.queueDone.Go(func() {
+			gwbeat.Run(qctx, d.rdb, func() gwbeat.Info {
+				calls, draining := sig.Load()
+				return gwbeat.Info{ID: gatewayID, Calls: calls, Max: phoneMax, Draining: draining}
+			})
+		})
+	}
+	if inbound != nil {
+		g.queueDone.Go(func() { sig.RunInbound(qctx) })
+		g.queueDone.Go(func() { sig.RunMissed(qctx) })
+		logger.Info("inbound queue: pulling", "gateway", gatewayID, "target", inbound.Target, "max", phoneMax)
+	}
+
 	sigHandler := sig.Handler()
 	root := http.NewServeMux()
 	root.Handle("/rtc", sigHandler)
@@ -308,6 +355,20 @@ func startGateway(d *deps) (*gatewayRole, error) {
 	return g, nil
 }
 
+// sipTarget is where FreeSWITCH reaches this gateway's SIP plug for a pulled
+// call: its private IP (fsplug_sip_advertise) on fsplug_sip_listen's port.
+func sipTarget(advertise, listen string) (string, error) {
+	ip, err := netip.ParseAddr(advertise)
+	if err != nil || ip.IsUnspecified() {
+		return "", fmt.Errorf("fsplug_sip_advertise %q must be an IP", advertise)
+	}
+	_, port, err := net.SplitHostPort(listen)
+	if err != nil || port == "" {
+		return "", fmt.Errorf("fsplug_sip_listen %q has no port", listen)
+	}
+	return net.JoinHostPort(ip.String(), port), nil
+}
+
 // endCallsTimeout bounds the teardown of the calls a timed-out drain ends: BYEs,
 // CDR settles and webhook dispatch, before the HTTP servers stop.
 const endCallsTimeout = 10 * time.Second
@@ -335,6 +396,10 @@ func (g *gatewayRole) drain(ctx context.Context) int {
 }
 
 func (g *gatewayRole) shutdown(ctx context.Context) {
+	// Stop pulling and drop the heartbeat first: the api then returns any call
+	// still on its way here to the queue for another gateway.
+	g.stopQueue()
+	g.queueDone.Wait()
 	httpCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	_ = g.srv.Shutdown(httpCtx)

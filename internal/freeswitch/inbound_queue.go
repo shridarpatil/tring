@@ -47,25 +47,11 @@ const sweepEvery = 5 * time.Second
 // gets queued rather than ringing until its park limit.
 const resyncEvery = 10 * time.Second
 
-// ParsePrefixes reads a comma-separated list of CIDRs: the private addresses
-// gateways run on, the only places a queued call may be sent.
-func ParsePrefixes(list string) ([]netip.Prefix, error) {
-	var out []netip.Prefix
-	for _, item := range strings.Split(list, ",") {
-		p, err := netip.ParsePrefix(strings.TrimSpace(item))
-		if err != nil {
-			return nil, fmt.Errorf("gateway CIDR %q: %w", item, err)
-		}
-		out = append(out, p)
-	}
-	return out, nil
-}
-
 // RunInboundQueue serves the inbound queue until ctx ends: it queues parked
 // calls, turns ones that hang up into missed calls, bridges pulled calls to
 // their gateway, and sweeps calls stranded on a dead gateway back into the
-// queue. live reports the gateways that are running; allow is where a call may
-// be sent (ParsePrefixes). It blocks.
+// queue. live reports the gateways that are running; allow is the private
+// addresses gateways run on, the only places a call may be sent. It blocks.
 func (c *Client) RunInboundQueue(ctx context.Context, q *inq.Queue, live func(context.Context) (map[string]bool, error), allow []netip.Prefix, log *slog.Logger) {
 	log = log.With("component", "inbound-queue")
 	go c.watchParks(ctx, q, log)

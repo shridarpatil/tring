@@ -184,6 +184,11 @@ var defaults = map[string]any{
 	// fsplug_allow_cidrs: extra sources the plug accepts SIP from, beyond
 	// this host's own addresses. Set only when FreeSWITCH is on another host.
 	"fsplug_allow_cidrs": "",
+	// gateway_cidrs (api): the private addresses gateways run on, the only
+	// places the inbound queue sends a call. Loopback covers a gateway on the
+	// api's own box; add the gateways' subnet when they run elsewhere.
+	// FreeSWITCH reads the same TRING_GATEWAY_CIDRS to trust their SIP.
+	"gateway_cidrs": "127.0.0.0/8",
 
 	// secrets_key (api only) encrypts trunk SIP passwords at rest
 	// with AES-256-GCM: 64 hex chars or base64 of 32 bytes. Empty = stored in
