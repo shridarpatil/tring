@@ -34,11 +34,14 @@
              - loopback, for loopback-dev (TRING_INTERNAL_IP=127.0.0.1)
              - $${tring_internal_ip}/32, the gateway's private IP in LAN/VPC
                prod (a /32, not all of RFC1918, to keep the trust tight)
+             - TRING_GATEWAY_CIDRS, the addresses of gateways on other boxes
+               (see tring-gateway-acl)
            Matching here is treated "as if digest authenticated", so
            auth-calls=true still gates everything else. -->
       <node type="allow" cidr="127.0.0.0/8"/>
       <node type="allow" cidr="::1/128"/>
       <node type="allow" cidr="$${tring_internal_ip}/32"/>
+      <X-PRE-PROCESS cmd="exec" data="/usr/local/bin/tring-gateway-acl"/>
     </list>
 
     <!-- Tring: ONLY the media gateway's own SIP source addresses (the same
@@ -51,6 +54,7 @@
       <node type="allow" cidr="127.0.0.0/8"/>
       <node type="allow" cidr="::1/128"/>
       <node type="allow" cidr="$${tring_internal_ip}/32"/>
+      <X-PRE-PROCESS cmd="exec" data="/usr/local/bin/tring-gateway-acl"/>
     </list>
 
     <!-- Tring: who may send INBOUND calls to the external (trunk) profile —

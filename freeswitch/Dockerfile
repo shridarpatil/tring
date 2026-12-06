@@ -59,11 +59,13 @@ FROM safarov/freeswitch@sha256:f156e01a96d48944078ed7f0e24304be63ea15f6466cf607a
 # Static config → vanilla templates (mirrors the docker-compose :ro mounts).
 COPY --chmod=755 tring-carrier-acl.sh             /usr/local/bin/tring-carrier-acl
 COPY --chmod=755 tring-sip-relays.sh              /usr/local/bin/tring-sip-relays
+COPY --chmod=755 tring-gateway-acl.sh             /usr/local/bin/tring-gateway-acl
 COPY --chmod=755 healthcheck.sh                    /healthcheck.sh
 COPY conf/vars.xml                               /usr/share/freeswitch/conf/vanilla/vars.xml
 COPY conf/dialplan/default.xml                   /usr/share/freeswitch/conf/vanilla/dialplan/default.xml
 COPY conf/dialplan/public.xml                     /usr/share/freeswitch/conf/vanilla/dialplan/public.xml
 COPY conf/dialplan/whatsapp.xml                  /usr/share/freeswitch/conf/vanilla/dialplan/whatsapp.xml
+COPY conf/dialplan/tring_pull.xml                /usr/share/freeswitch/conf/vanilla/dialplan/tring_pull.xml
 COPY conf/directory/default.xml                  /usr/share/freeswitch/conf/vanilla/directory/default.xml
 COPY conf/autoload_configs/modules.conf.xml      /usr/share/freeswitch/conf/vanilla/autoload_configs/modules.conf.xml
 COPY conf/autoload_configs/acl.conf.xml          /usr/share/freeswitch/conf/vanilla/autoload_configs/acl.conf.xml

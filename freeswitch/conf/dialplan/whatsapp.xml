@@ -6,16 +6,23 @@
     number in Tring with the leading + (inbound lookup is an exact match).
 
     The WhatsApp leg must be SRTP (SDES — set srtp_key_exchange_protocol=SDES
-    on the business number); the hop to the gateway plug is plain RTP, as in
-    the public context.
+    on the business number). The call rings parked until a gateway pulls it,
+    exactly as in the public context; the hop to the gateway plug is plain
+    RTP, in Opus.
 -->
 <include>
   <context name="whatsapp">
-    <extension name="whatsapp_inbound_to_gateway">
+    <extension name="whatsapp_inbound_park">
       <condition field="destination_number" expression="^(\+?\d+)$">
         <action application="set" data="outside_call=true"/>
         <action application="set" data="rtp_secure_media_inbound=mandatory:AES_CM_128_HMAC_SHA1_80"/>
-        <action application="bridge" data="{absolute_codec_string=opus,rtp_secure_media=false}sofia/gateway/tring-gw/${destination_number}"/>
+        <action application="set" data="tring_gw_codec=opus"/>
+        <action application="set" data="tring_did=${destination_number}"/>
+        <action application="set" data="tring_source=whatsapp"/>
+        <action application="set" data="tring_queue=1"/>
+        <action application="set" data="park_timeout=$${tring_park_seconds}:NO_ANSWER"/>
+        <action application="ring_ready"/>
+        <action application="park"/>
       </condition>
     </extension>
 

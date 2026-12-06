@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Tring 'tring_pull' dialplan context: sends a queued inbound call to the
+    gateway that pulled it. No SIP profile routes here; the api moves a parked
+    call in over ESL (uuid_transfer <uuid> tring_pull XML tring_pull) after
+    setting:
+      tring_target  the gateway's SIP plug, ip:port (checked by the api)
+      tring_call    this call's UUID, sent as X-Tring-Call: the gateway admits
+                    only the call it pulled
+    tring_did and tring_gw_codec were set when the call parked (public.xml,
+    whatsapp.xml).
+
+    A gateway that answers 503 (the call went back to the queue meanwhile, or
+    the gateway is shutting down or full) gets the call parked again, still
+    ringing, for the gateway that will take it. Any other failure ends the
+    call.
+-->
+<include>
+  <context name="tring_pull">
+    <extension name="tring_pull">
+      <condition field="destination_number" expression="^tring_pull$"/>
+      <condition field="${tring_target}" expression="^[0-9A-Fa-f.:\[\]]+:\d+$">
+        <action application="set" data="continue_on_fail=true"/>
+        <action application="set" data="hangup_after_bridge=true"/>
+        <!-- The codec (and plain RTP) on the GATEWAY leg only, as {} vars on
+             the bridge: set on the carrier leg, absolute_codec_string broke
+             negotiation with the carrier (FS sent it 488). The gateway leg is
+             offered only tring_gw_codec, which the plug answers. -->
+        <action application="bridge" data="{absolute_codec_string=${tring_gw_codec},rtp_secure_media=false,sip_h_X-Tring-Call=${tring_call}}sofia/external/${tring_did}@${tring_target}"/>
+        <action application="transfer" data="pull_failed_${originate_disposition} XML tring_pull"/>
+      </condition>
+    </extension>
+
+    <extension name="tring_pull_retry">
+      <condition field="destination_number" expression="^pull_failed_NORMAL_TEMPORARY_FAILURE$">
+        <action application="unset" data="tring_target"/>
+        <action application="park"/>
+      </condition>
+    </extension>
+
+    <extension name="tring_pull_failed">
+      <condition field="destination_number" expression="^pull_failed_">
+        <action application="hangup" data="${originate_disposition}"/>
+      </condition>
+    </extension>
+  </context>
+</include>

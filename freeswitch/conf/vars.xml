@@ -78,6 +78,10 @@
        TRING_GATEWAY_SIP_PORT must equal the port in TRING_FSPLUG_SIP_LISTEN.
        Defaults to loopback:5090 (gateway co-located with FS). -->
   <X-PRE-PROCESS cmd="exec-set" data="tring_gateway_sip=sh -c 'echo ${TRING_GATEWAY_ADVERT_IP:-127.0.0.1}:${TRING_GATEWAY_SIP_PORT:-5090}'"/>
+  <!-- How long an inbound call rings parked, waiting for a gateway to pull
+       it, before it ends as a missed call (dialplan public.xml, whatsapp.xml).
+       Whole seconds; anything else falls back to 60. -->
+  <X-PRE-PROCESS cmd="exec-set" data="tring_park_seconds=sh -c 'case x${TRING_PARK_SECONDS} in x|x*[!0-9]*|x0*) echo 60;; *) echo ${TRING_PARK_SECONDS};; esac'"/>
   <!-- Shared secrets, read from the same .env the api uses (docker-compose
        env_file), so FreeSWITCH and the api always agree:
          tring_esl_password  -> event_socket.conf.xml (api -> FS ESL)
