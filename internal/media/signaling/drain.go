@@ -127,6 +127,12 @@ func (s *Server) endCallRecord(rid room.RoomID) {
 // activeCalls counts the live calls: web rooms (which include phone rooms an
 // agent has joined) plus phone/connect calls running outside the room manager.
 // A call can be counted twice; Drain only needs zero vs not.
+// Load reports this gateway's live calls and whether it is draining, for its
+// heartbeat (internal/gwbeat).
+func (s *Server) Load() (calls int, draining bool) {
+	return s.activeCalls(), s.draining.Load()
+}
+
 func (s *Server) activeCalls() int {
 	return s.rooms.Len() + int(s.portCalls.Load())
 }

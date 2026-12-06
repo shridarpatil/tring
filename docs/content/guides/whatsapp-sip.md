@@ -34,7 +34,7 @@ All IP addresses, hostnames and numbers below are placeholders (`203.0.113.10`, 
 
 1. Meta opens a TLS connection to the hostname and port you register on the business number, and sends a SIP `INVITE` to `sip:+<your number>@<your hostname>`.
 2. FreeSWITCH's `whatsapp` profile accepts the connection **only** if Meta presents its client certificate (`client.sip.fbclientcerts.com`), signed by Meta's outbound API CA.
-3. The `whatsapp` dialplan context accepts encrypted audio (SDES-SRTP) only, and bridges the call to the Tring gateway, the same path a carrier (PSTN) call takes.
+3. The `whatsapp` dialplan context accepts encrypted audio (SDES-SRTP) only, and holds the call ringing until the Tring gateway pulls it, the same path a carrier (PSTN) call takes.
 4. The gateway looks up the dialed number, runs its IVR flow, and routes to agents. Call records, recordings and webhooks work the same as for phone calls.
 
 The `whatsapp` profile is independent of your carrier trunk profile. Both run at the same time on different IPs and ports.
@@ -56,7 +56,7 @@ Once SIP is enabled on a number, Meta's Graph API calling endpoints stop working
 ### Tring side
 
 - Tring is deployed with Docker Compose (`tring-fs` and `tring` running).
-- The SIP plug is on: `TRING_FSPLUG_ENABLED=true`, with `TRING_GATEWAY_ADVERT_IP` / `TRING_GATEWAY_SIP_PORT` matching `TRING_FSPLUG_SIP_ADVERTISE` / `TRING_FSPLUG_SIP_LISTEN`. If inbound phone calls from a carrier already work, this is done.
+- The SIP plug is on: `TRING_FSPLUG_ENABLED=true`. If inbound phone calls from a carrier already work, this is done.
 - An IVR flow exists for WhatsApp callers (it can be the same flow your phone number uses).
 - A Tring API key for your tenant (for the API steps), or console access.
 
@@ -321,7 +321,7 @@ You don't need the Meta-generated SIP password (`include_sip_credentials=true`) 
 
 4. You should see, in order:
    - an `INVITE sip:+91XXXXXXXXXX@wa-sip.example.com;transport=tls` arriving on the `whatsapp` profile;
-   - the dialplan `whatsapp_inbound_to_gateway` bridging to `tring-gw`;
+   - the dialplan `whatsapp_inbound_park` parking the call, then `tring_pull` bridging it to the gateway;
    - the gateway answering and starting the flow;
    - FreeSWITCH replying `200 OK` with `m=audio … RTP/SAVP`, an `a=crypto:` line and `c=IN IP4 203.0.113.10`.
 
@@ -349,7 +349,7 @@ Meta's extra headers (`x-wa-meta-user-id`, `x-wa-meta-username`, `x-wa-meta-waci
 | `488 Not Acceptable Here` | Meta is offering DTLS or plain RTP | Set `srtp_key_exchange_protocol` to `SDES` (section 7.1). |
 | `404 Not Found` | The request URI isn't a `+digits` number | Check the `INVITE` line in the trace. Meta must be dialing the phone number (no `request_uri_user_params` such as `;tgrp=` unless you also change the dialplan). |
 | Call reaches the gateway but is rejected / no flow | Number format | The number in Tring must match the `INVITE` user exactly, including the `+`. |
-| `503 Service Unavailable` | Gateway unreachable | `TRING_FSPLUG_ENABLED=true`; `tring` running; `TRING_GATEWAY_ADVERT_IP:TRING_GATEWAY_SIP_PORT` matches the plug's listen address. Phone calls from your carrier would fail the same way. |
+| Rings, then `480` after `TRING_PARK_SECONDS` | No gateway pulled the call | `TRING_FSPLUG_ENABLED=true`; `tring` and Redis running; `TRING_FSPLUG_SIP_ADVERTISE` inside `TRING_GATEWAY_CIDRS`. Phone calls from your carrier would fail the same way. |
 | Call connects, no audio either way | RTP blocked or wrong advertised IP | The `200 OK` SDP `c=` line must be `TRING_WHATSAPP_PUBLIC_IP`; UDP RTP range open to Meta; on AWS the Elastic IP is on the interface you bind. |
 | Call never ends when the WhatsApp user hangs up | In-dialog requests not reaching you | Meta sends `BYE` to the `Contact` (`…@<public IP>:5061;transport=tls`). Check the security group, and that `TRING_WHATSAPP_PUBLIC_IP` is correct. |
 | Works, then fails after ~90 days | Certificate expired | Check the renewal hook (section 5.3); `openssl x509 -enddate`. |
@@ -385,6 +385,6 @@ docker exec tring-fs fs_cli -x "sofia profile whatsapp restart"
 |---|---|
 | `freeswitch/conf/sip_profiles/whatsapp/profile.xml` | The TLS-only `whatsapp` SIP profile |
 | `freeswitch/conf/sip_profiles/whatsapp.xml` | Loads the profile only when `TRING_WHATSAPP_ENABLED=true` |
-| `freeswitch/conf/dialplan/whatsapp.xml` | `whatsapp` context: SRTP required, bridge to the gateway, 404 otherwise |
+| `freeswitch/conf/dialplan/whatsapp.xml` | `whatsapp` context: SRTP required, park for the gateway to pull, 404 otherwise |
 | `freeswitch/conf/vars.xml` | Reads the `TRING_WHATSAPP_*` variables |
 | `freeswitch/tls/whatsapp/` (host, gitignored) | `agent.pem`, `cafile.pem`, mounted read-only into `tring-fs` |

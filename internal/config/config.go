@@ -172,9 +172,8 @@ var defaults = map[string]any{
 	// outbound-leg work; unused today.
 	// fsplug_sip_listen must NOT be :5080 — that's FreeSWITCH's own external
 	// profile SIP port (vars.xml external_sip_port). The gateway's SIP UAS
-	// convention is :5090 (vars.xml tring_gateway_sip / TRING_GATEWAY_SIP_PORT,
-	// and freeswitch/conf/sip_profiles/external/tring-gw.xml proxies there) —
-	// keep this in sync with TRING_GATEWAY_SIP_PORT.
+	// convention is :5090. FreeSWITCH is told where to send each pulled call
+	// (fsplug_sip_advertise on this port), so nothing else has to match it.
 	"fsplug_enabled":       false,
 	"fsplug_sip_listen":    ":5090",
 	"fsplug_sip_advertise": "127.0.0.1",
@@ -184,6 +183,11 @@ var defaults = map[string]any{
 	// fsplug_allow_cidrs: extra sources the plug accepts SIP from, beyond
 	// this host's own addresses. Set only when FreeSWITCH is on another host.
 	"fsplug_allow_cidrs": "",
+	// gateway_cidrs (api): the private addresses gateways run on, the only
+	// places the inbound queue sends a call. Loopback covers a gateway on the
+	// api's own box; add the gateways' subnet when they run elsewhere.
+	// FreeSWITCH reads the same TRING_GATEWAY_CIDRS to trust their SIP.
+	"gateway_cidrs": "127.0.0.0/8",
 
 	// secrets_key (api only) encrypts trunk SIP passwords at rest
 	// with AES-256-GCM: 64 hex chars or base64 of 32 bytes. Empty = stored in

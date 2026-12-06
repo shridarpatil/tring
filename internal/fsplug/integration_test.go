@@ -4,10 +4,10 @@
 //
 // Requires the Tring FreeSWITCH (the CI compose stack) on this host: ESL on
 // TRING_INTEGRATION_FS_ADDR / TRING_INTEGRATION_FS_PASSWORD (as
-// internal/freeswitch's integration tests), and its tring-gw gateway pointing
-// at TRING_INTEGRATION_PLUG_SIP (default 127.0.0.1:5090, where this test runs
-// the plug). The fake carrier calls the external profile on the address
-// FreeSWITCH reports over ESL.
+// internal/freeswitch's integration tests). The test runs the plug on
+// TRING_INTEGRATION_PLUG_SIP (default 127.0.0.1:5090) and, with no api or
+// gateway running, collects the parked call itself over ESL. The fake carrier
+// calls the external profile on the address FreeSWITCH reports over ESL.
 
 package fsplug
 
@@ -37,7 +37,8 @@ func intEnv(key, def string) string {
 }
 
 // TestCarrierCallRelaysG711: a G.711 carrier call through the real FreeSWITCH
-// (public.xml → tring-gw) reaches the plug in the carrier's own law, both
+// (public.xml parks it, tring_pull.xml bridges it) reaches the plug in the
+// carrier's own law, carrying the X-Tring-Call header, both
 // FreeSWITCH legs run that one codec (a relay, no transcode), and audio and the
 // carrier's DTMF still get through.
 func TestCarrierCallRelaysG711(t *testing.T) {
@@ -58,7 +59,9 @@ func TestCarrierCallRelaysG711(t *testing.T) {
 	}
 	go p.Run(ctx)
 	legs := make(chan *room.Leg, 1)
+	pulled := make(chan string, 1)
 	p.OnInbound(func(ic room.InboundCall) {
+		pulled <- ic.Pulled
 		leg, err := p.Answer(ic.CallID)
 		if err != nil {
 			t.Errorf("Answer: %v", err)
@@ -85,11 +88,16 @@ func TestCarrierCallRelaysG711(t *testing.T) {
 	if err != nil {
 		t.Fatalf("carrier INVITE: %v", err)
 	}
+	// The call rings parked; do what the api does when a gateway pulls it.
+	parked := pullParked(ctx, t, esl, "912240000089", plugSIP)
 	var leg *room.Leg
 	select {
 	case leg = <-legs:
 	case <-ctx.Done():
 		t.Fatal("the call never reached the plug")
+	}
+	if got := <-pulled; got != parked {
+		t.Errorf("the plug's INVITE names call %q, want the parked call %q", got, parked)
 	}
 	if leg.Codec != room.PCMU {
 		t.Fatalf("plug leg codec = %q, want the carrier's PCMU", leg.Codec)
@@ -209,9 +217,43 @@ func TestCarrierCallRelaysG711(t *testing.T) {
 }
 
 type fsChannel struct {
-	Name       string `json:"name"`
-	ReadCodec  string `json:"read_codec"`
-	WriteCodec string `json:"write_codec"`
+	UUID        string `json:"uuid"`
+	Application string `json:"application"`
+	Dest        string `json:"dest"`
+	Name        string `json:"name"`
+	ReadCodec   string `json:"read_codec"`
+	WriteCodec  string `json:"write_codec"`
+}
+
+// pullParked waits for did's call to park, checks it is marked for the inbound
+// queue, and moves it to the tring_pull context aimed at target: the api's
+// part of a pull (internal/freeswitch bridgeToGateway). It returns the call's
+// FreeSWITCH UUID.
+func pullParked(ctx context.Context, t *testing.T, esl *freeswitch.Client, did, target string) string {
+	t.Helper()
+	var id string
+	for deadline := time.Now().Add(5 * time.Second); id == "" && time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+		for _, c := range fsChannels(ctx, t, esl) {
+			if c.Application == "park" && c.Dest == did {
+				id = c.UUID
+			}
+		}
+	}
+	if id == "" {
+		t.Fatalf("the call to %s never parked", did)
+	}
+	for name, want := range map[string]string{"tring_queue": "1", "tring_did": did, "tring_source": "phone"} {
+		if got, err := esl.Command(ctx, "uuid_getvar", id+" "+name); err != nil || got != want {
+			t.Errorf("parked call's %s = %q (%v), want %q", name, got, err, want)
+		}
+	}
+	if _, err := esl.Command(ctx, "uuid_setvar_multi", id+" tring_target="+target+";tring_call="+id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := esl.Command(ctx, "uuid_transfer", id+" tring_pull XML tring_pull"); err != nil {
+		t.Fatal(err)
+	}
+	return id
 }
 
 // codecsKnown reports whether both legs are listed with their codecs filled in.

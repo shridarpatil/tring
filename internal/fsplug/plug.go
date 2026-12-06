@@ -100,6 +100,10 @@ type outboundCall struct {
 	m   *mediaSession
 }
 
+// PulledHeader carries, on FreeSWITCH's INVITE, the FreeSWITCH UUID of a
+// queued call a gateway pulled (set by the tring_pull dialplan context).
+const PulledHeader = "X-Tring-Call"
+
 func New(cfg Config, log *slog.Logger) (*Plug, error) {
 	ua, err := sipgo.NewUA()
 	if err != nil {
@@ -274,6 +278,11 @@ func (p *Plug) onInvite(req *sip.Request, tx sip.ServerTransaction) {
 	p.mu.Unlock()
 
 	ic := room.InboundCall{CallID: id, From: req.From().Address.User, To: req.To().Address.User}
+	// A call this gateway pulled from the inbound queue names itself, so the
+	// gateway admits only what it asked for (signaling/inbound.go).
+	if h := req.GetHeader(PulledHeader); h != nil {
+		ic.Pulled = h.Value()
+	}
 	if cb != nil {
 		cb(ic)
 	}
@@ -418,6 +427,20 @@ func (p *Plug) Reject(id room.CallID) error {
 		return fmt.Errorf("fsplug: unknown call %s", id)
 	}
 	err := c.sess.Respond(sip.StatusTemporarilyUnavailable, "No Flow", nil)
+	c.markResponded()
+	p.forget(id)
+	return err
+}
+
+// RejectRetry refuses a call with 503: not for this gateway, another may take
+// it. FreeSWITCH's tring_pull context parks such a call again (as
+// NORMAL_TEMPORARY_FAILURE) instead of hanging up, unlike Reject's 480.
+func (p *Plug) RejectRetry(id room.CallID) error {
+	c := p.get(id)
+	if c == nil {
+		return fmt.Errorf("fsplug: unknown call %s", id)
+	}
+	err := c.sess.Respond(sip.StatusServiceUnavailable, "Not Pulled Here", nil)
 	c.markResponded()
 	p.forget(id)
 	return err

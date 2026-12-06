@@ -149,20 +149,27 @@ A relay's IP can place calls over your carrier, so only list hosts you control.
 
 ### Inbound phone calls (SIP plug)
 
-The SIP plug is a SIP endpoint inside the gateway. FreeSWITCH bridges inbound carrier calls to it, and each call then runs the same IVR and routing as a web call. It also places outbound calls that the IVR or an agent dials. It is **off** by default; turn it on once a trunk is live.
+The SIP plug is a SIP endpoint inside the gateway. FreeSWITCH holds each inbound carrier call ringing; the gateway pulls it when it has a free slot (see [the inbound queue](#the-inbound-queue)), and the call then runs the same IVR and routing as a web call. It also places outbound calls that the IVR or an agent dials. It is **off** by default; turn it on once a trunk is live.
 
 | Variable | Default | What it does |
 |---|---|---|
 | `TRING_FSPLUG_ENABLED` | `false` | Turns the SIP plug on. Needs the gateway's database connection to map dialed numbers to flows. |
-| `TRING_FSPLUG_SIP_LISTEN` | `:5090` | The plug's SIP bind address. Must not be `:5080` (FreeSWITCH's trunk profile). The port must equal `TRING_GATEWAY_SIP_PORT`. |
+| `TRING_FSPLUG_SIP_LISTEN` | `:5090` | The plug's SIP bind address. Must not be `:5080` (FreeSWITCH's trunk profile). |
 | `TRING_FSPLUG_ALLOW_CIDRS` | *(empty)* | Extra IPs/CIDRs (comma-separated) the plug accepts SIP from. It always accepts this host's own addresses, which covers FreeSWITCH on the same host; anything else gets `403`. Set this only when FreeSWITCH runs on another host. Keep port 5090 closed in the firewall either way. |
-| `TRING_FSPLUG_SIP_ADVERTISE` | `127.0.0.1` | IP the plug advertises. Must equal `TRING_GATEWAY_ADVERT_IP`. |
+| `TRING_FSPLUG_SIP_ADVERTISE` | `127.0.0.1` | The gateway's IP as FreeSWITCH reaches it: the gateway asks for each call it pulls to be sent here, on the port in `TRING_FSPLUG_SIP_LISTEN`. Must be an IP inside `TRING_GATEWAY_CIDRS`. |
 | `TRING_FSPLUG_RTP_MIN` / `TRING_FSPLUG_RTP_MAX` | `12000` / `12100` | UDP range for the FreeSWITCH-to-gateway audio leg (separate from the browser range). Open it on the host firewall. |
-| `TRING_GATEWAY_ADVERT_IP` | `127.0.0.1` | Read by FreeSWITCH: where it sends inbound carrier calls. Keep equal to `TRING_FSPLUG_SIP_ADVERTISE`. |
-| `TRING_GATEWAY_SIP_PORT` | `5090` | Read by FreeSWITCH: the plug's port. Keep equal to the port in `TRING_FSPLUG_SIP_LISTEN`. |
+
+#### The inbound queue
+
+An inbound phone or WhatsApp call is not sent straight to a gateway. FreeSWITCH answers the carrier with ringing and holds the call; the api puts it on a queue in Redis; a gateway with a free slot pulls it and FreeSWITCH connects the caller to that gateway. It takes a few tens of milliseconds, and the caller hears normal ringing throughout.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `TRING_PARK_SECONDS` | `60` | Read by FreeSWITCH: how long a call may ring waiting for a gateway. A call nobody collects in that time ends (the carrier gets "no answer") and is recorded as a [missed call](/tring/features/recording-and-call-logs/#missed-calls). Keep it under your carrier's own ring limit. |
+| `TRING_GATEWAY_CIDRS` | `127.0.0.0/8` | Read by the api and FreeSWITCH: the private addresses gateways run on, comma-separated. The api sends a queued call only to a gateway inside them, and FreeSWITCH places outbound calls only for gateways inside them. Loopback is right while the gateway shares the host; with a gateway on another host, add its subnet (`127.0.0.0/8,10.0.2.0/24`) and keep that subnet for gateways only. The api refuses to start if it is empty or invalid. |
 
 :::caution
-If the FreeSWITCH pair (`TRING_GATEWAY_ADVERT_IP`, `TRING_GATEWAY_SIP_PORT`) and the gateway pair (`TRING_FSPLUG_SIP_ADVERTISE`, `TRING_FSPLUG_SIP_LISTEN`) disagree, inbound calls never reach the gateway.
+Inbound phone calls need Redis and the api. While either is down, callers ring and nobody answers; calls still ringing when it comes back are answered, and the rest end at `TRING_PARK_SECONDS` as missed calls. There is no fallback path.
 :::
 
 ## 6. Call recording storage

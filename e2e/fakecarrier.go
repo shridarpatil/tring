@@ -4,6 +4,7 @@ package e2e
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -190,13 +191,35 @@ func (c *carrierCore) onInvite(req *sip.Request, tx sip.ServerTransaction) {
 	l.answer()
 }
 
-// Dial places an inbound call: INVITE did@fsExternal, offering PCMU.
+// Dial places an inbound call and waits for it to be answered: INVITE
+// did@fsExternal, offering PCMU.
 func (c *Carrier) Dial(fsExternal, did string, tone float64) *Leg {
+	c.t.Helper()
+	l, err := c.Ring(fsExternal, did, tone).Wait(20 * time.Second)
+	if err != nil {
+		c.t.Fatalf("carrier: %s not answered: %v", did, err)
+	}
+	return l
+}
+
+// Ringing is an inbound call the carrier placed that may still be ringing:
+// the caller's side before anyone picks up.
+type Ringing struct {
+	leg    *Leg
+	cancel context.CancelFunc
+	Rang   chan struct{} // closed on the first 180
+	done   chan struct{} // closed when the ring ends, either way
+	err    error         // why it ended unanswered; nil = answered
+	ended  time.Time
+}
+
+// Ring places an inbound call and returns while it rings.
+func (c *Carrier) Ring(fsExternal, did string, tone float64) *Ringing {
 	c.t.Helper()
 	l := newLeg(c.t, c.ip, tone)
 	host, port := splitHostPort(fsExternal)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
+	ctx, cancel := context.WithCancel(context.Background())
+	c.t.Cleanup(cancel)
 	dlg, err := c.dc.Invite(ctx, sip.Uri{User: did, Host: host, Port: port}, l.sdp(), sip.NewHeader("Content-Type", "application/sdp"))
 	if err != nil {
 		c.t.Fatalf("carrier: invite %s: %v", did, err)
@@ -204,20 +227,78 @@ func (c *Carrier) Dial(fsExternal, did string, tone float64) *Leg {
 	c.mu.Lock()
 	c.byCall[dlg.InviteRequest.CallID().Value()] = l
 	c.mu.Unlock()
-	if err := dlg.WaitAnswer(ctx, sipgo.AnswerOptions{}); err != nil {
-		c.t.Fatalf("carrier: %s not answered: %v", did, err)
+	r := &Ringing{leg: l, cancel: cancel, Rang: make(chan struct{}), done: make(chan struct{})}
+	go func() {
+		defer close(r.done)
+		var once sync.Once
+		r.err = dlg.WaitAnswer(ctx, sipgo.AnswerOptions{OnResponse: func(res *sip.Response) error {
+			if res.StatusCode == sip.StatusRinging {
+				once.Do(func() { close(r.Rang) })
+			}
+			return nil
+		}})
+		r.ended = time.Now()
+		if r.err != nil {
+			return
+		}
+		ip, rport, err := parseSDP(dlg.InviteResponse.Body())
+		if err != nil {
+			r.err = fmt.Errorf("answer for %s: %w", did, err)
+			return
+		}
+		l.setRemote(ip, rport)
+		actx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		if err := dlg.Ack(actx); err != nil {
+			r.err = fmt.Errorf("ack %s: %w", did, err)
+			return
+		}
+		l.mu.Lock()
+		l.client = dlg
+		l.mu.Unlock()
+		l.answer()
+	}()
+	return r
+}
+
+// Wait returns the answered leg, or how the ring ended. A call still ringing
+// after d is cancelled and reported as an error.
+func (r *Ringing) Wait(d time.Duration) (*Leg, error) {
+	select {
+	case <-r.done:
+	case <-time.After(d):
+		r.Cancel()
+		if r.err == nil {
+			return r.leg, nil // answered as it was being cancelled
+		}
+		return nil, fmt.Errorf("still ringing after %v", d)
 	}
-	ip, rport, err := parseSDP(dlg.InviteResponse.Body())
-	if err != nil {
-		c.t.Fatalf("carrier: answer for %s: %v", did, err)
+	if r.err != nil {
+		return nil, r.err
 	}
-	l.setRemote(ip, rport)
-	if err := dlg.Ack(ctx); err != nil {
-		c.t.Fatalf("carrier: ack %s: %v", did, err)
+	return r.leg, nil
+}
+
+// Cancel is the caller hanging up while it rings (SIP CANCEL); it returns
+// once the ring has ended.
+func (r *Ringing) Cancel() {
+	r.cancel()
+	<-r.done
+}
+
+// Status is the SIP status that ended the ring unanswered (0: none, e.g. the
+// caller cancelled), and when the ring ended.
+func (r *Ringing) Status() (int, time.Time) {
+	<-r.done
+	var pe *sipgo.ErrDialogResponse
+	var ve sipgo.ErrDialogResponse
+	switch {
+	case errors.As(r.err, &pe):
+		return pe.Res.StatusCode, r.ended
+	case errors.As(r.err, &ve):
+		return ve.Res.StatusCode, r.ended
 	}
-	l.client = dlg
-	l.answer()
-	return l
+	return 0, r.ended
 }
 
 // Leg is one carrier call leg: its RTP socket, what it plays, what it got.

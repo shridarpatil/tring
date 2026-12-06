@@ -2,6 +2,9 @@ package room
 
 import (
 	"context"
+	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/pion/rtp"
 )
@@ -74,6 +77,23 @@ type InboundCall struct {
 	CallID CallID
 	From   string // caller line identity (E.164)
 	To     string // dialed number (the DID — resolves the tenant + IVR flow)
+	// Pulled is the queued call this gateway pulled and asked to be sent
+	// (the inbound queue, internal/inq): its FreeSWITCH UUID. "" for a call
+	// FreeSWITCH bridged straight here.
+	Pulled string
+}
+
+// MissedCall is an inbound call that ended before it was answered here: the
+// caller hung up while it waited for a gateway (the inbound queue), or before
+// the plug could answer. It was never a room, so its record is written closed.
+type MissedCall struct {
+	Tenant     uuid.UUID
+	LegID      string    // the carrier leg's id at the plug (FreeSWITCH UUID): one record per leg
+	From, To   string    // caller and dialled number
+	Source     string    // 'phone' | 'whatsapp'
+	StartedAt  time.Time // when it started ringing
+	EndedAt    time.Time // when the caller hung up
+	EndWebhook uuid.UUID // the flow's "Call events" webhook; uuid.Nil = none
 }
 
 // Leg is one ANSWERED call's media + events, ready to plug into a room

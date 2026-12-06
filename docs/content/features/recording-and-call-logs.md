@@ -85,7 +85,7 @@ Recordings contain personal data. Tell callers they are recorded where the law r
 | `client_ref` | Your verified caller identity from `POST /v1/guest-credentials`. |
 | `leg_id` | Opaque per-call leg id; also the recording file name. |
 | `started_at`, `answered_at`, `ended_at`, `duration_seconds` | Timing. |
-| `hangup_cause` | Who ended the call: `client` (web caller hung up or lost connection), `agent` (hung up or lost connection), `caller_hangup` (phone caller), `callee_hangup` (the dialed party on an outbound or IVR-dialed call), or `system` (IVR hangup node, no answer, flow end). |
+| `hangup_cause` | Who ended the call: `client` (web caller hung up or lost connection), `agent` (hung up or lost connection), `caller_hangup` (phone caller), `callee_hangup` (the dialed party on an outbound or IVR-dialed call), `system` (IVR hangup node, no answer, flow end), or `missed` (a [missed call](#missed-calls)). |
 | `recording_url` | Set when a recording exists. |
 | `ivr_path` | The IVR journey: an ordered list of steps with `node_id`, `node_type`, `action`, `detail`, `dtmf_input`, `outcome` and `at` (when the step ran). |
 | `room_id` | The gateway room, for live calls that can be supervised. |
@@ -99,6 +99,14 @@ List options:
 | `page`, `limit` | Numbered pages (`limit` defaults to 25, max 200). Without `page`, the first 50 calls (or `limit`) are returned. |
 
 Responses are an envelope: `{ "items": [...], "total": n, "limit": n, "offset": n }`.
+
+### Missed calls
+
+A phone or WhatsApp call that ends before Tring picks it up still gets a call record. That happens when the caller hangs up in the moment before a gateway takes the call, or when no gateway takes it within `TRING_PARK_SECONDS` (all gateways down or full).
+
+The record has `status: "ended"`, `hangup_cause: "missed"`, no `answered_at`, no agent and no recording; `started_at` is when the call arrived and `duration_seconds` is how long it rang. If the number's flow has a "Call events" webhook, it gets one `call.ended` for the call, and no `call.started`.
+
+A missed call never reached the IVR, so `ivr_path` is empty. Calls for a number Tring doesn't know are not recorded.
 
 ## Call events
 

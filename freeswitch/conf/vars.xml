@@ -70,14 +70,10 @@
   <X-PRE-PROCESS cmd="set" data="domain_name=$${domain}"/>
   <X-PRE-PROCESS cmd="set" data="hold_music=local_stream://moh"/>
   <X-PRE-PROCESS cmd="set" data="use_profile=external"/>
-  <!-- Tring media gateway SIP endpoint. Where FS bridges inbound carrier DIDs
-       (dialplan/public.xml -> the SIP plug) and agent legs (ADR-001 M4b, see
-       external/tring-gw.xml). This is the gateway's SIP UAS (internal/fsplug).
-       Keep this host:port in sync with the gateway's own bind:
-       TRING_GATEWAY_ADVERT_IP must equal TRING_FSPLUG_SIP_ADVERTISE, and
-       TRING_GATEWAY_SIP_PORT must equal the port in TRING_FSPLUG_SIP_LISTEN.
-       Defaults to loopback:5090 (gateway co-located with FS). -->
-  <X-PRE-PROCESS cmd="exec-set" data="tring_gateway_sip=sh -c 'echo ${TRING_GATEWAY_ADVERT_IP:-127.0.0.1}:${TRING_GATEWAY_SIP_PORT:-5090}'"/>
+  <!-- How long an inbound call rings parked, waiting for a gateway to pull
+       it, before it ends as a missed call (dialplan public.xml, whatsapp.xml).
+       Whole seconds; anything else falls back to 60. -->
+  <X-PRE-PROCESS cmd="exec-set" data="tring_park_seconds=sh -c 'case x${TRING_PARK_SECONDS} in x|x*[!0-9]*|x0*) echo 60;; *) echo ${TRING_PARK_SECONDS};; esac'"/>
   <!-- Shared secrets, read from the same .env the api uses (docker-compose
        env_file), so FreeSWITCH and the api always agree:
          tring_esl_password  -> event_socket.conf.xml (api -> FS ESL)

@@ -95,21 +95,51 @@ Browsers (visitor `voice.js`, agent `agent.js`) peer with the gateway over raw
 WebRTC. No SIP, ever. The visitor presents a single-use gateway call token; the
 agent presents an agent JWT. See the flow in §6a.
 
-### 5b. Phone — the FreeSWITCH plug (seam ready; adapter is future work)
+### 5b. Phone — the FreeSWITCH plug and the inbound queue
 `room.Plug` + `room.Leg` (in `internal/media/room/interfaces.go`) is **THE
 PLUG** — the channel-source contract: `OnInbound`/`Answer`/`Reject`/`Hangup`,
-returning a `Leg` (Opus source in, room audio out via `Write`, DTMF channel,
-`Done`). `signaling.AttachPstn(room.Plug, DIDResolver)` wires any plug into the
-media plane; an inbound call becomes a room, resolves DID→tenant+flow, and runs
-the **same** IVR/transfer/CDR as a web call.
+returning a `Leg` (frames in the room's codec in, room audio out via `Write`,
+DTMF channel, `Done`). `signaling.AttachPstn(room.Plug, DIDResolver)` wires any
+plug into the media plane; an inbound call becomes a room, resolves
+DID→tenant+flow, and runs the **same** IVR/transfer/CDR as a web call.
 
-The seam is **test-proven** today via `fakePstn` (`signaling_test.go`), but
-**no FreeSWITCH adapter is wired yet** — the old ESL inbound path
-(`cmd/orchestrator`) was deleted in the convergence migration, and the clean FS
-plug package is future work (gated on provisioning a real SIP trunk). Outbound
-PSTN still goes through FreeSWITCH today, originated by the api role over ESL.
-**Swapping/adding a channel** = implementing `room.Plug` in a sibling package;
-nothing in `internal/media` changes.
+`internal/fsplug` is the FreeSWITCH adapter: a sipgo UAS + RTP endpoint in the
+gateway (`fsplug_enabled`). FreeSWITCH terminates the carrier trunk and
+transcodes the carrier's codec to the room's.
+
+FreeSWITCH never picks a gateway. Inbound calls go through **the inbound
+queue** (`internal/inq`, Redis), and gateways pull:
+
+1. `dialplan/public.xml` (and `whatsapp.xml`) answers the carrier with ringing
+   and **parks** the call, with a park limit (`TRING_PARK_SECONDS`).
+2. The **api role** watches FreeSWITCH over ESL
+   (`internal/freeswitch/inbound_queue.go`) and puts each parked call on the
+   queue. If the caller hangs up, or the park limit ends the call, it marks the
+   call missed.
+3. A **gateway** with a free phone slot pulls the oldest call
+   (`signaling/inbound.go`) and asks for it to be sent to its SIP plug. The api
+   checks the address is one gateways run on (`gateway_cidrs`) and moves the
+   call into `dialplan/tring_pull.xml`, which bridges it there with an
+   `X-Tring-Call` header.
+4. The plug admits only the call it pulled. Anything else gets a 503 and
+   FreeSWITCH parks the call again for the gateway that will take it.
+
+A call belongs to exactly one side at any moment: the api's "caller hung up"
+and the gateway's "I have it" are each one atomic step on the same Redis key,
+so a caller who hangs up during pickup is either an ordinary answered call or
+one missed call, never both and never neither. Missed calls are written by a
+gateway (`signaling/missed.go` → `callcdr.Missed`), which also sends the flow's
+`call.ended` webhook.
+
+Each gateway takes a new ID on start and keeps a heartbeat in Redis
+(`internal/gwbeat`). The api returns calls held by a gateway whose heartbeat
+has stopped to the front of the queue. There is one path for one gateway or
+many, and no fallback: without Redis or the api, callers ring to the park
+limit.
+
+Outbound PSTN is originated through the same plug. **Swapping/adding a
+channel** = implementing `room.Plug` in a sibling package; nothing in
+`internal/media` changes.
 
 ### 5c. WhatsApp (future)
 Another `ParticipantSource`/adapter feeding the WhatsApp Business Calling media
@@ -180,12 +210,13 @@ window + reattach token (`media_grace_seconds`) lets the browser rejoin the same
 room. A full page reload or a gateway restart *does* end it — live media can't be
 relocated (see [State & high availability](/tring/architecture/state-and-ha/)).
 
-### 6b. Inbound phone (target design — FS plug pending)
-This is the shape the `room.Plug` seam is built for, once an FS adapter is wired
-(no SIP trunk yet, so it isn't live):
+### 6b. Inbound phone
 ```
-telco → FreeSWITCH (terminate trunk, G.711↔Opus) → dialplan → FS plug adapter
-  → answers Opus, exposes the call as a room.Leg → AttachPstn wires it to a room
+telco → FreeSWITCH (terminate trunk, carrier codec ↔ room codec)
+  → dialplan: ring + park      → api (ESL) queues the call in Redis
+  → a gateway pulls it          → api moves the call to tring_pull
+  → FreeSWITCH bridges to that gateway's SIP plug (internal/fsplug)
+  → the plug exposes the call as a room.Leg → AttachPstn wires it to a room
   → resolve DID → tenant + flow (numbers.flow_id)
   → SAME IVR, SAME transfer-to-web-agent, SAME CDR + recording as 6a
 ```
@@ -295,17 +326,17 @@ writes/reads them and the API serves recordings; they are no longer under
 | API | **private** (recommended) | `8085` (server→server mint; `/admin` over VPN) |
 | Postgres / Redis | **private** | `5432`/`5434`, `6379` |
 
-`/rtc` (WebSocket) is the only browser-facing signaling endpoint. The future FS
-PSTN plug (§5b) will add a private gateway↔FS SIP/RTP leg; it isn't wired today.
+`/rtc` (WebSocket) is the only browser-facing signaling endpoint. The FS plug
+(§5b) uses a private gateway↔FS SIP/RTP leg (`:5090` + the `fsplug_rtp_*` range).
 
 The **API can stay fully private**: the browser only needs the SDK JS (CDN), a
 token (minted by your backend over server→server), and the gateway (public).
 
 ### Networking gotchas (the time-sinks)
 - **Two gateway IPs, don't conflate:** `TRING_PUBLIC_IP` is browser-facing (pion
-  rewrites the host ICE candidate to it — public/elastic IP). `TRING_GATEWAY_ADVERT_IP`
-  is FS-facing (the SIP/RTP bind — must be locally assigned; keep `127.0.0.1` on
-  AWS, you can't bind an elastic IP). `TRING_GATEWAY_PUBLIC_URL` is the
+  rewrites the host ICE candidate to it — public/elastic IP). `TRING_FSPLUG_SIP_ADVERTISE`
+  is FS-facing (where FreeSWITCH sends a pulled call — the gateway's private
+  IP, inside `TRING_GATEWAY_CIDRS`; keep `127.0.0.1` when both share a host). `TRING_GATEWAY_PUBLIC_URL` is the
   browser-reachable signaling URL.
 - **STUN is off and usually unneeded** — calls aren't P2P; the browser connects
   to the gateway (a public server), which learns the reflexive address itself
@@ -366,4 +397,5 @@ Scale by adding **gateway** instances (horizontal); FS scales vertically.
 | Config | `internal/config` (koanf) |
 | Admin UI | `web/` (Vue 3), embedded via `internal/webui` |
 | Browser SDK | `sdk/js/` → served at `/sdk/*` |
-| FS dialplan / plug | `freeswitch/conf/dialplan/default.xml`, `sip_profiles/external/tring-gw.xml` |
+| FS dialplan / plug | `freeswitch/conf/dialplan/{public,whatsapp,tring_pull,default}.xml`, `internal/fsplug` |
+| Inbound queue | `internal/inq` (Redis), `internal/freeswitch/inbound_queue.go` (api), `media/signaling/{inbound,missed}.go` (gateway), `internal/gwbeat` |

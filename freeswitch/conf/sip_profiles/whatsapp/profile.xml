@@ -4,7 +4,7 @@
     Meta's SIP edge (wa.meta.vc) sends the INVITE for a user-initiated call to
     the hostname:port configured on the business number, over TLS, with SDES
     SRTP + Opus media. This profile terminates that and hands the call to the
-    'whatsapp' dialplan context, which bridges it into the gateway plug exactly
+    'whatsapp' dialplan context, which parks it for a gateway to pull exactly
     like a carrier DID.
 
     It is public-facing, so it is locked down to Meta and nothing else:

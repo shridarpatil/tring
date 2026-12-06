@@ -9,15 +9,21 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 
 	"github.com/shridarpatil/tring/internal/api"
 	"github.com/shridarpatil/tring/internal/bootstrap"
 	"github.com/shridarpatil/tring/internal/campaign"
 	"github.com/shridarpatil/tring/internal/db"
 	"github.com/shridarpatil/tring/internal/events"
+	"github.com/shridarpatil/tring/internal/freeswitch"
+	"github.com/shridarpatil/tring/internal/gwbeat"
+	"github.com/shridarpatil/tring/internal/inq"
 	tringmigrate "github.com/shridarpatil/tring/internal/migrate"
 	"github.com/shridarpatil/tring/internal/queries"
 	"github.com/shridarpatil/tring/internal/safehttp"
@@ -33,6 +39,7 @@ type apiRole struct {
 	db           *db.DB
 	campaignDone chan struct{}
 	gwSyncDone   chan struct{}
+	queueDone    chan struct{} // inbound queue work; nil without Redis
 }
 
 // openDB migrates, connects and runs first-boot bootstrap: what both the api
@@ -77,6 +84,13 @@ func startAPI(d *deps, o options) (*apiRole, error) {
 	k, logger := d.k, d.log
 	// The hub outlives the signal: it runs until shutdown, so the console keeps
 	// live updates while the gateway role drains.
+	// Checked before anything starts: a bad list would otherwise surface as
+	// every pulled call being refused.
+	gatewayAllow, err := gatewayCIDRs(k.String("gateway_cidrs"))
+	if err != nil {
+		return nil, err
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	a := &apiRole{d: d, cancel: cancel}
 
@@ -153,6 +167,21 @@ func startAPI(d *deps, o options) (*apiRole, error) {
 	a.gwSyncDone = make(chan struct{})
 	go func() { defer close(a.gwSyncDone); apiSrv.StartGatewaySync(ctx) }()
 
+	// The inbound queue's FreeSWITCH side: queue parked calls, mark the ones
+	// whose caller hangs up as missed, bridge pulled calls to their gateway.
+	// Every inbound phone call goes through it, so without Redis none is
+	// answered: callers ring until the park limit.
+	if d.rdb == nil {
+		logger.Error("redis unavailable: inbound phone calls will not be answered (the inbound queue needs it)")
+	} else {
+		fs := freeswitch.New(k.String("esl_addr"), k.String("esl_password"))
+		a.queueDone = make(chan struct{})
+		go func() {
+			defer close(a.queueDone)
+			fs.RunInboundQueue(ctx, inq.New(d.rdb), liveGateways(d.rdb), gatewayAllow, logger)
+		}()
+	}
+
 	// Register live forwards + coalesced recomputers, then start the subscriber.
 	// Forward/Recompute write hub maps lock-free and MUST complete before Run
 	// starts reading them.
@@ -226,8 +255,41 @@ func (a *apiRole) close() {
 	if a.gwSyncDone != nil {
 		<-a.gwSyncDone
 	}
+	if a.queueDone != nil {
+		<-a.queueDone
+	}
 	a.hub.Close()
 	a.db.Close()
+}
+
+// gatewayCIDRs parses gateway_cidrs, the private addresses gateways run on.
+// An empty list is an error rather than "anywhere": the inbound queue sends
+// calls only to addresses inside it.
+func gatewayCIDRs(v string) ([]netip.Prefix, error) {
+	allow, err := safehttp.ParseCIDRs(csv(v))
+	if err != nil {
+		return nil, fmt.Errorf("invalid gateway_cidrs: %w", err)
+	}
+	if len(allow) == 0 {
+		return nil, errors.New("gateway_cidrs is empty: set TRING_GATEWAY_CIDRS to the addresses gateways run on")
+	}
+	return allow, nil
+}
+
+// liveGateways reports the gateways with a current heartbeat (internal/gwbeat),
+// for the queue sweep that returns a dead gateway's calls to the queue.
+func liveGateways(rdb *redis.Client) func(context.Context) (map[string]bool, error) {
+	return func(ctx context.Context) (map[string]bool, error) {
+		infos, err := gwbeat.Live(ctx, rdb)
+		if err != nil {
+			return nil, err
+		}
+		live := make(map[string]bool, len(infos))
+		for _, i := range infos {
+			live[i.ID] = true
+		}
+		return live, nil
+	}
 }
 
 func seedTenant(ctx context.Context, database *db.DB, name string, out io.Writer) error {

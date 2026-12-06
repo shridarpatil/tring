@@ -5,19 +5,19 @@ This is a **gated** end-to-end test for the FreeSWITCH inbound SIP plug
 the far end of an *outbound* trunk call, no real RTP), this scenario is
 a SIPp **UAC** that impersonates an Indian carrier SBC placing an
 **inbound** call into Tring, with a real G.711 (PCMU) SDP offer. That's
-the detail that makes this test worth having: it proves FreeSWITCH's
-`public` dialplan transcodes the carrier's PCMU leg down to Opus before
-handing the call to the gateway's fsplug SIP UAS — the loopback smoke
-test can't show that (loopback legs are raw L16, no transcode involved).
+the detail that makes this test worth having: it drives a real carrier
+offer through FreeSWITCH's `public` dialplan, the inbound queue and the
+gateway's fsplug SIP UAS — the loopback smoke test can't show that
+(loopback legs are raw L16).
 
 ## Topology under test
 
 ```
 sipp (this scenario, PCMU offer)
   -> FreeSWITCH EXTERNAL profile :5080 (vars.xml: external_sip_port=5080)
-  -> dialplan/public.xml: absolute_codec_string=opus, bridge to
-     sofia/gateway/tring-gw/<DID>
-  -> gateway's fsplug SIP UAS :5090 (Opus only)
+  -> dialplan/public.xml: ring + park; the api queues the call
+  -> the gateway pulls it; dialplan/tring_pull.xml bridges to
+  -> gateway's fsplug SIP UAS :5090 (the carrier's G.711)
   -> internal/media/room.Plug -> pion room -> IVR (internal/brain + ivrdrive)
   -> internal/callcdr writes a `calls` row with source='phone'
 ```
@@ -26,8 +26,9 @@ sipp (this scenario, PCMU offer)
 
 This scaffolding was authored in an environment where:
 - `sipp` is **not installed**.
-- The full stack (FreeSWITCH with the `public`/`tring-gw` config baked
-  in, the gateway with `fsplug_enabled=true`, Postgres, a seeded
+- The full stack (FreeSWITCH with the `public`/`tring_pull` config baked
+  in, the api and Redis for the inbound queue, the gateway with
+  `fsplug_enabled=true`, Postgres, a seeded
   tenant/DID/flow) is **not running**.
 
 So `go test ./sim/inbound/` here only proves the test **compiles** and
@@ -47,7 +48,7 @@ real stack up.
    `TRING_FSPLUG_ENABLED=true` for the gateway (env or `.env`), then:
    ```bash
    make images   # rebuilds tring-freeswitch so dialplan/public.xml +
-                  # sip_profiles/external/tring-gw.xml are baked in
+                  # dialplan/tring_pull.xml are baked in
    make up
    ```
    Confirm the gateway logs `fsplug enabled sip=:5090` on startup.
@@ -65,10 +66,10 @@ real stack up.
    `TRING_E2E_DID` if you use a different one.)
 
 4. **Confirm FreeSWITCH's external profile is reachable** on
-   `:5080` (`vars.xml: external_sip_port=5080`) and that
-   `sip_profiles/external/tring-gw.xml` points at the gateway's
-   advertised SIP address (`TRING_GATEWAY_ADVERT_IP:TRING_GATEWAY_SIP_PORT`,
-   default `127.0.0.1:5090`).
+   `:5080` (`vars.xml: external_sip_port=5080`), that the api and
+   Redis are up (the inbound queue), and that the gateway's
+   `TRING_FSPLUG_SIP_ADVERTISE` (default `127.0.0.1`) is inside
+   `TRING_GATEWAY_CIDRS`.
 
 5. **Run the gated test:**
    ```bash

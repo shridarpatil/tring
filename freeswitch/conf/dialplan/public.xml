@@ -15,16 +15,17 @@
     it (see freeswitch/Dockerfile, which now COPYs this into the vanilla
     template dir, same pattern as dialplan/default.xml).
 
-    Every inbound carrier DID is bridged straight to the Tring media gateway's
-    SIP UAS via the existing 'tring-gw' gateway (sip_profiles/external/tring-gw.xml,
-    proxies to $${tring_gateway_sip} = TRING_GATEWAY_ADVERT_IP:TRING_GATEWAY_SIP_PORT,
-    default 127.0.0.1:5090 — co-located dev). The gateway's SIP plug
-    (internal/fsplug, fsplug_sip_listen, default :5090) answers, resolves the
-    dialed DID to a flow via room.Plug, and the call runs on the pion media
-    plane exactly like a web call. The gateway leg carries the carrier's own G.711
-    law (tring_gw_codec), so FreeSWITCH relays the frames without transcoding;
-    rtp_secure_media=false because that is a plain-RTP loopback/LAN hop to the
-    gateway, not a public-facing SRTP leg.
+    Every inbound carrier DID is parked here, ringing, and queued (the api
+    sees the park over ESL and puts the call on the inbound queue, internal/inq).
+    A media gateway with a free slot pulls it and the api moves the call into
+    the tring_pull context (dialplan/tring_pull.xml), which bridges it to that
+    gateway's SIP plug (internal/fsplug). The plug answers, resolves the dialed
+    DID to a flow, and the call runs on the pion media plane exactly like a web
+    call. A call no gateway collects within the park limit
+    ($${tring_park_seconds}, TRING_PARK_SECONDS) ends as a missed call.
+
+    The gateway leg carries the carrier's own G.711 law (tring_gw_codec), so
+    FreeSWITCH relays the frames without transcoding.
 -->
 <!-- http://wiki.freeswitch.org/wiki/Dialplan_XML -->
 <include>
@@ -85,18 +86,19 @@
       </condition>
     </extension>
 
-    <!-- Carrier-inbound to the gateway plug: any numeric (optionally
-         +-prefixed) destination_number is bridged into the media plane via
-         the tring-gw gateway, in the codec tring_gw_codec picked. -->
-    <extension name="tring_inbound_to_gateway">
+    <!-- Carrier-inbound: any numeric (optionally +-prefixed)
+         destination_number rings parked until a gateway pulls it
+         (tring_pull.xml). tring_queue marks it for the api's queue;
+         park_timeout ends a call nobody collected, as no-answer to the
+         carrier. -->
+    <extension name="tring_inbound_park">
       <condition field="destination_number" expression="^(\+?\d+)$">
-        <!-- The codec (and plain RTP) on the GATEWAY leg only, as {} vars on
-             the bridge. Set on this (carrier) leg instead, absolute_codec_string
-             restricted the carrier side to it and broke negotiation with the
-             carrier (FS sent it 488). The carrier leg negotiates its own codec;
-             the gateway leg is offered only tring_gw_codec, which the plug
-             answers (a single codec, so FS can't pick a mismatched one). -->
-        <action application="bridge" data="{absolute_codec_string=${tring_gw_codec},rtp_secure_media=false}sofia/gateway/tring-gw/${destination_number}"/>
+        <action application="set" data="tring_did=${destination_number}"/>
+        <action application="set" data="tring_source=phone"/>
+        <action application="set" data="tring_queue=1"/>
+        <action application="set" data="park_timeout=$${tring_park_seconds}:NO_ANSWER"/>
+        <action application="ring_ready"/>
+        <action application="park"/>
       </condition>
     </extension>
 

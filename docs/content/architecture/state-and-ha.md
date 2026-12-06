@@ -87,6 +87,9 @@ Postgres (`calls`/CDR, tenants, agents, flows, numbers), finished recordings
 | Orchestrator restart | FS-path calls drop; **masking pool lost** (active masked calls misroute) | ❌ masking loss |
 | Deploy (`docker compose up`) | hard kill mid-call | ❌ no drain |
 | Add a 2nd gateway | calls/agents split across processes with no affinity → broken | ❌ no routing story |
+| Gateway down, inbound phone call arrives | caller keeps ringing in FreeSWITCH (parked); answered when a gateway is back, else ends at `TRING_PARK_SECONDS` and is recorded as missed | ✅ handled (inbound queue) |
+| Gateway dies holding a call it pulled but had not answered | its heartbeat expires (15 s); the api puts the call back at the front of the queue | ✅ handled |
+| Redis or api down | inbound phone calls ring unanswered to the park limit (no fallback); a caller who hangs up while Redis is down leaves no missed-call record | ⚠️ accepted |
 
 ## 5. The posture (decisions)
 

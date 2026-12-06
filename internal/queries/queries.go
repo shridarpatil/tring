@@ -133,6 +133,7 @@ type Queries struct {
 	GetAgentSipUsername     string `query:"get-agent-sip-username"`
 	CreateCallOutbound      string `query:"create-call-outbound"`
 	CreateCallInbound       string `query:"create-call-inbound"`
+	CreateCallMissed        string `query:"create-call-missed"`
 	SetCallIVRPath          string `query:"set-call-ivr-path"`
 	SetCallAgentID          string `query:"set-call-agent-id"`
 	InsertCallEvent         string `query:"insert-call-event"`

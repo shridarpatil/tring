@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/knadh/koanf/v2"
+	"github.com/redis/go-redis/v9"
 
 	"github.com/shridarpatil/tring/internal/blobstore"
 	"github.com/shridarpatil/tring/internal/cache"
@@ -27,6 +28,7 @@ type deps struct {
 	secrets       *secretbox.Box // nil when secrets_key is unset
 	outboundAllow []netip.Prefix
 	cache         *cache.Cache      // nil when Redis is unreachable
+	rdb           *redis.Client     // the inbound queue and gateway heartbeat; nil when cache is
 	pub           *events.Publisher // nil when Redis is unreachable
 }
 
@@ -67,6 +69,11 @@ func newDeps(k *koanf.Koanf, gatewayOnly bool) (*deps, error) {
 	if err != nil {
 		logger.Warn("redis unavailable, cache, presence and flow-cache invalidation disabled", "err", err)
 	}
+	if d.cache != nil {
+		// The inbound queue needs blocking pops and scripts, which the cache
+		// wrapper doesn't expose: a client of its own on the same Redis.
+		d.rdb = redis.NewClient(cache.Options(k.String("redis_addr"), k.String("redis_password")))
+	}
 
 	// Dashboard live-update publisher. Best-effort: nil when Redis is off, and
 	// events simply don't fire.
@@ -93,6 +100,9 @@ func (d *deps) recordingStores(database *db.DB) *blobstore.Resolver {
 func (d *deps) close() {
 	d.pub.Close()
 	d.cache.Close()
+	if d.rdb != nil {
+		_ = d.rdb.Close()
+	}
 }
 
 // csv splits a comma-separated config value into trimmed, non-empty entries.

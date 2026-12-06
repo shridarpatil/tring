@@ -1,0 +1,109 @@
+// Package gwbeat announces a live gateway in Redis. Each gateway keeps one
+// key, tring:gw:<id>:alive, rewritten every few seconds with a short TTL: its
+// live calls, its call limit and whether it is draining. While the key exists
+// the gateway is alive; when the process dies it expires, which is how the
+// api learns the gateway is gone and returns the calls it held to the inbound
+// queue (internal/inq).
+//
+// A set, tring:gw:ids, lists the IDs so readers find the keys without scanning
+// Redis; an ID whose key has expired is dropped from it.
+package gwbeat
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
+)
+
+// TTL is how long a gateway counts as alive after its last beat. Every is the
+// refresh interval: three beats per TTL, so one slow Redis write doesn't make
+// a live gateway look dead.
+const (
+	TTL   = 15 * time.Second
+	Every = 5 * time.Second
+)
+
+const idsKey = "tring:gw:ids"
+
+// Info is what a gateway announces about itself.
+type Info struct {
+	ID       string `json:"id"`
+	Calls    int    `json:"calls"`    // live calls
+	Max      int    `json:"max"`      // phone calls it takes at once (0: no limit known)
+	Draining bool   `json:"draining"` // shutting down: takes no new calls
+}
+
+// NewID returns a fresh gateway ID. A gateway takes a new one on every start,
+// so a restarted process never inherits work a dead one left behind.
+func NewID() string { return uuid.NewString() }
+
+// Key is the Redis key holding id's beat.
+func Key(id string) string { return "tring:gw:" + id + ":alive" }
+
+// Run beats every Every with what info returns until ctx ends, then deletes
+// the key so the gateway is gone at once rather than after TTL. It blocks.
+func Run(ctx context.Context, rdb *redis.Client, info func() Info) {
+	t := time.NewTicker(Every)
+	defer t.Stop()
+	for {
+		i := info()
+		raw, _ := json.Marshal(i) // plain fields can't fail to marshal
+		wctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		_, _ = rdb.TxPipelined(wctx, func(p redis.Pipeliner) error {
+			p.Set(wctx, Key(i.ID), raw, TTL)
+			p.SAdd(wctx, idsKey, i.ID)
+			return nil
+		})
+		cancel()
+		select {
+		case <-ctx.Done():
+			dctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_, _ = rdb.TxPipelined(dctx, func(p redis.Pipeliner) error {
+				p.Del(dctx, Key(i.ID)) // best-effort: the TTL removes it anyway
+				p.SRem(dctx, idsKey, i.ID)
+				return nil
+			})
+			cancel()
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// Live lists the live gateways, dropping IDs whose beat has expired.
+func Live(ctx context.Context, rdb *redis.Client) ([]Info, error) {
+	ids, err := rdb.SMembers(ctx, idsKey).Result()
+	if err != nil {
+		return nil, fmt.Errorf("gwbeat: list gateways: %w", err)
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	keys := make([]string, len(ids))
+	for i, id := range ids {
+		keys[i] = Key(id)
+	}
+	vals, err := rdb.MGet(ctx, keys...).Result()
+	if err != nil {
+		return nil, fmt.Errorf("gwbeat: read gateways: %w", err)
+	}
+	var out []Info
+	var dead []any
+	for i, v := range vals {
+		s, ok := v.(string)
+		var info Info
+		if !ok || json.Unmarshal([]byte(s), &info) != nil || info.ID != ids[i] {
+			dead = append(dead, ids[i])
+			continue
+		}
+		out = append(out, info)
+	}
+	if len(dead) > 0 {
+		_ = rdb.SRem(ctx, idsKey, dead...).Err() // best-effort
+	}
+	return out, nil
+}

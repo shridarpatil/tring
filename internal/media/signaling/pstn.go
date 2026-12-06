@@ -46,14 +46,33 @@ func (s *Server) AttachOriginator(o Originator, t TrunkResolver) {
 	s.log.Info("originator attached")
 }
 
+// refuse turns an inbound call away. retry asks FreeSWITCH to park it again
+// for another gateway (the inbound queue) instead of hanging up on the caller.
+func (s *Server) refuse(id room.CallID, retry bool) {
+	if r, ok := s.pstnGW.(interface{ RejectRetry(room.CallID) error }); ok && retry {
+		_ = r.RejectRetry(id)
+		return
+	}
+	_ = s.pstnGW.Reject(id)
+}
+
 // handleInboundPhone runs one phone call: resolve → answer → port → IVR → end.
 func (s *Server) handleInboundPhone(ic room.InboundCall) {
 	if !s.startPortCall() {
 		s.log.Warn("pstn: draining, rejecting call", "did", ic.To)
-		_ = s.pstnGW.Reject(ic.CallID)
+		// A pulled call can go to another gateway: retryable.
+		s.refuse(ic.CallID, ic.Pulled != "")
 		return
 	}
 	defer s.endPortCall()
+	rang := time.Now()
+	// Only the call this gateway pulled: taking it here is what removes it
+	// from the queue, so a call that hung up or was given back is refused.
+	if !s.admitPulled(ic) {
+		s.log.Warn("pstn: refusing a call this gateway doesn't hold", "pulled", ic.Pulled, "did", ic.To)
+		s.refuse(ic.CallID, true)
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	tenant, flowID, err := s.pstnDID.ResolveDID(ctx, ic.To)
 	if err == nil && flowID != "" {
@@ -71,7 +90,22 @@ func (s *Server) handleInboundPhone(ic room.InboundCall) {
 
 	leg, err := s.pstnGW.Answer(ic.CallID)
 	if err != nil {
-		s.log.Error("pstn: answer failed", "call", ic.CallID, "err", err)
+		// Almost always the caller hanging up as the call arrived. This
+		// gateway took the call, so it is no longer on the queue's missed
+		// list: the record is written here, or the call would leave no trace.
+		s.log.Warn("pstn: answer failed, recording a missed call", "call", ic.CallID, "err", err)
+		legID := ic.Pulled
+		if legID == "" {
+			legID = string(ic.CallID)
+		}
+		mctx, mcancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer mcancel()
+		if err := s.recordMissed(mctx, room.MissedCall{
+			Tenant: tenant, LegID: legID, From: ic.From, To: ic.To, Source: "phone",
+			StartedAt: rang, EndedAt: time.Now(),
+		}, flowID); err != nil {
+			s.log.Error("pstn: missed call not recorded", "call", ic.CallID, "err", err)
+		}
 		return
 	}
 	roomID := room.RoomID(tenant.String() + "/pstn-" + string(ic.CallID))

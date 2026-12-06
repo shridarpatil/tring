@@ -179,6 +179,35 @@ func (a *API) CreateFlow(name string, definition any) string {
 	return r.ID
 }
 
+// CreateWebhook registers a webhook endpoint and returns its id.
+func (a *API) CreateWebhook(name, url string) string {
+	var r idResp
+	a.do("POST", "/v1/webhooks", map[string]string{"name": name, "url": url}, &r)
+	return r.ID
+}
+
+// CallRow is the part of a call record the tests read.
+type CallRow struct {
+	ID          string  `json:"id"`
+	Status      string  `json:"status"`
+	ToNumber    string  `json:"to_number"`
+	HangupCause *string `json:"hangup_cause"`
+}
+
+// Calls lists the call records matching a number.
+func (a *API) Calls(number string) []CallRow {
+	var r struct{ Items []CallRow }
+	a.do("GET", "/v1/calls?q="+number, nil, &r)
+	return r.Items
+}
+
+// WithEndWebhook returns flow with webhookID as its "Call events" webhook.
+func WithEndWebhook(flow any, webhookID string) any {
+	m := flow.(map[string]any)
+	m["end_webhook_id"] = webhookID
+	return m
+}
+
 // TransferFlow is a flow whose entry transfers the caller, with config the
 // transfer node's config ({"agent_sip": …} or {"team": …}).
 func TransferFlow(config map[string]string) any {

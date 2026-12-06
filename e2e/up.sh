@@ -7,6 +7,12 @@
 #   e2e/up.sh                       build and start
 #   E2E_SKIP_BUILD=1 e2e/up.sh      start images already built (CI builds them
 #                                   with the GHA cache first)
+#   E2E_SPLIT=1 e2e/up.sh           run the api and the gateway as two
+#                                   containers (tring, tring-gateway), so the
+#                                   inbound queue tests can stop the gateway
+#                                   alone. The park limit is 20 s here, and
+#                                   webhooks may go to loopback (the tests'
+#                                   own receiver).
 #
 # Ports default to the stock ones. On a box where they're taken:
 #   TRING_E2E_API_PORT (8085), TRING_E2E_REDIS_PORT (6379).
@@ -42,21 +48,50 @@ EOF
 fi
 get() { sed -n "s/^$1=//p" .env | tail -n 1; }
 
-compose="docker compose"
+PARK_SECONDS=20
+services="postgres redis freeswitch tring"
+: >.e2e.compose.yml
+echo "services:" >>.e2e.compose.yml
 if [ "$REDIS_PORT" != 6379 ]; then
-	cat >.e2e.compose.yml <<EOF
-services:
+	cat >>.e2e.compose.yml <<EOF
   redis:
     ports: !override
       - "127.0.0.1:$REDIS_PORT:6379"
 EOF
-	compose="docker compose -f docker-compose.yml -f .e2e.compose.yml"
 fi
+if [ -n "${E2E_SPLIT:-}" ]; then
+	services="$services tring-gateway"
+	cat >>.e2e.compose.yml <<EOF
+  freeswitch:
+    environment:
+      TRING_PARK_SECONDS: "$PARK_SECONDS"
+  tring:
+    command: ["--api"]
+    environment:
+      TRING_OUTBOUND_ALLOW_CIDRS: 127.0.0.0/8
+  tring-gateway:
+    extends:
+      file: docker-compose.yml
+      service: tring
+    container_name: tring-gateway
+    command: ["--gateway"]
+    stop_grace_period: 40s
+    environment:
+      TRING_OUTBOUND_ALLOW_CIDRS: 127.0.0.0/8
+      TRING_GATEWAY_DRAIN_SECONDS: "5"
+EOF
+else
+	# The gateway runs inside tring: a container left from a split run would
+	# fight it for the ports.
+	docker rm -f tring-gateway >/dev/null 2>&1 || true
+	[ "$REDIS_PORT" != 6379 ] || echo "  {}" >>.e2e.compose.yml
+fi
+compose="docker compose -f docker-compose.yml -f .e2e.compose.yml"
 
 if [ -z "${E2E_SKIP_BUILD:-}" ]; then
 	$compose build tring freeswitch
 fi
-$compose up -d postgres redis freeswitch tring
+$compose up -d $services
 
 # wait <what> <seconds> <command...>: poll until the command succeeds.
 wait_for() {
@@ -89,6 +124,12 @@ export TRING_E2E_ADMIN_PASSWORD=$(get TRING_ADMIN_PASSWORD)
 export TRING_E2E_TRUNK_IP=$trunk_ip
 export TRING_E2E_FS_EXTERNAL=$trunk_ip:$ext_port
 EOF
+if [ -n "${E2E_SPLIT:-}" ]; then
+	cat >>.e2e.env <<EOF
+export TRING_E2E_GATEWAY_CONTAINER=tring-gateway
+export TRING_E2E_PARK_SECONDS=$PARK_SECONDS
+EOF
+fi
 if [ -n "${GITHUB_ENV:-}" ]; then
 	sed 's/^export //' .e2e.env >>"$GITHUB_ENV"
 fi

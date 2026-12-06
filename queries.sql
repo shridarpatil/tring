@@ -433,6 +433,19 @@ INSERT INTO calls (tenant_id, direction, status, from_number, to_number, leg_id,
 VALUES ($1, 'inbound'::call_direction, 'ringing'::call_status, $2, $3, $4, NULLIF($5, ''), $6::call_source, NULLIF($7, ''))
 RETURNING id;
 
+-- name: create-call-missed
+-- An inbound call whose caller hung up before any gateway took it (the
+-- inbound queue's missed list). Written closed in one statement, with the
+-- times it actually rang: $6 parked, $7 hung up, $8 the seconds between.
+-- leg_id ($4) is the FreeSWITCH UUID, and the row is written only once for
+-- it, so recording the same missed call again returns no row.
+INSERT INTO calls (tenant_id, direction, status, from_number, to_number, leg_id, source,
+                   started_at, ended_at, duration_seconds, hangup_cause)
+SELECT $1, 'inbound'::call_direction, 'ended'::call_status, $2, $3, $4, $5::call_source,
+       $6, $7, $8, 'missed'
+WHERE NOT EXISTS (SELECT 1 FROM calls WHERE tenant_id = $1 AND leg_id = $4)
+RETURNING id;
+
 -- name: get-supervise-target
 -- Resolve a call's pion room + status for a supervisor join. Scoped to the
 -- tenant. room_id is NULL for non-media-plane calls (nothing to supervise).
