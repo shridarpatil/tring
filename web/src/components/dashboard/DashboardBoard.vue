@@ -73,8 +73,16 @@ const shownCalls = computed(() => filterLiveCalls(sortLiveCalls(props.calls), ca
 
 // ── live-call row presentation ────────────────────────────────────────
 function callerLabel(c: Call): string {
+  // The embedder's client_ref is the caller's identity when there is one.
+  if (c.client_ref) return c.client_ref;
   if (c.source === "web") return "Web visitor";
   return c.from_number || "Unknown";
+}
+// Who the call is ringing right now (agent names; live events only). The team
+// name alone is skipped: the Team column already shows it.
+function ringingLabel(c: Call): string {
+  if (c.phase !== "ringing" || !c.ring_target || c.ring_target === c.queue_team) return "";
+  return c.ring_target;
 }
 
 // ── supervisor (Listen/Whisper/Barge) ─────────────────────────────────
@@ -224,7 +232,10 @@ usePoll(() => (now.value = Date.now()), 1000);
                   <span v-else class="text-lighter">—</span>
                 </td>
                 <td>
-                  <template v-if="c.agent_name">{{ c.agent_name }}</template>
+                  <template v-if="ringingLabel(c)">
+                    {{ ringingLabel(c) }}
+                  </template>
+                  <template v-else-if="c.agent_name">{{ c.agent_name }}</template>
                   <span v-else class="text-lighter">—</span>
                 </td>
                 <td>

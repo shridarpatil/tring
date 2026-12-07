@@ -205,12 +205,15 @@ export function filterLiveCalls(cs: Call[], f: CallFilter, keepId?: string): Cal
   );
 }
 
-// Live-call status badge. A queued caller reads "waiting" (even while the queue
-// rings an agent). Otherwise: an active ring first, so a transfer re-ring on an
+// Live-call status badge. A queued caller reads "waiting" until the queue
+// rings an agent. Otherwise: an active ring first, so a transfer re-ring on an
 // answered call reads "ringing" until the new agent picks up; then talking
 // (answered); then in IVR (caller in the menu, nobody being rung yet).
 export function liveCallBadge(c: Call): { text: string; variant: string } {
-  if (isWaitingCall(c)) return { text: "waiting", variant: "danger" };
+  // A queued caller whose agent is being rung right now reads "ringing"; the
+  // team name alone as the target means no agent has been tried yet.
+  const ringingAgent = c.phase === "ringing" && !!c.ring_target && c.ring_target !== c.queue_team;
+  if (isWaitingCall(c) && !ringingAgent) return { text: "waiting", variant: "danger" };
   if (c.phase === "ringing") return { text: "ringing", variant: "accent" };
   if (c.status === "answered") return { text: "talking", variant: "live" };
   if (c.phase === "ivr") return { text: "in IVR", variant: "secondary" };

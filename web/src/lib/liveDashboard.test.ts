@@ -206,6 +206,10 @@ test("callSlaBadge", () => {
 
 test("liveCallBadge", () => {
   assert.deepEqual(liveCallBadge(call({ queued_at: ago(5), phase: "ringing" })), { text: "waiting", variant: "danger" });
+  // Queued and an agent is being rung: "ringing". The team name alone as the
+  // target means no agent has been tried yet.
+  assert.deepEqual(liveCallBadge(call({ queued_at: ago(5), phase: "ringing", queue_team: "Sales", ring_target: "Asha" })), { text: "ringing", variant: "accent" });
+  assert.deepEqual(liveCallBadge(call({ queued_at: ago(5), phase: "ringing", queue_team: "Sales", ring_target: "Sales" })), { text: "waiting", variant: "danger" });
   assert.deepEqual(liveCallBadge(call({ status: "answered", phase: "ringing" })), { text: "ringing", variant: "accent" });
   assert.deepEqual(liveCallBadge(call({ status: "answered" })), { text: "talking", variant: "live" });
   assert.deepEqual(liveCallBadge(call({ phase: "ivr" })), { text: "in IVR", variant: "secondary" });

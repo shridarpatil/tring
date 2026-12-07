@@ -211,7 +211,7 @@ func (l *Log) Started(ctx context.Context, tenant uuid.UUID, roomID, from, to, s
 		l.log.Error("cdr: create call failed", "room", roomID, "err", err)
 		return nil
 	}
-	return l.started(ctx, tenant, callID, roomID, from, to, source, "inbound", legID, callerPID)
+	return l.started(ctx, tenant, callID, roomID, from, to, source, "inbound", clientRef, legID, callerPID)
 }
 
 // StartedOutbound is Started's sibling for calls the AGENT originates (an
@@ -251,12 +251,12 @@ func (l *Log) StartedOutbound(ctx context.Context, tenant uuid.UUID, roomID, fro
 		l.log.Error("cdr: create outbound call failed", "room", roomID, "err", err)
 		return nil
 	}
-	return l.started(ctx, tenant, callID, roomID, from, to, "phone", "outbound", legID, callerPID)
+	return l.started(ctx, tenant, callID, roomID, from, to, "phone", "outbound", "", legID, callerPID)
 }
 
 // started centralizes the recorder/registry/event bookkeeping shared by
 // Started and StartedOutbound once the calls-table row already exists.
-func (l *Log) started(ctx context.Context, tenant uuid.UUID, callID uuid.UUID, roomID, from, to, source, direction, legID string, callerPID room.ParticipantID) room.TrackSink {
+func (l *Log) started(ctx context.Context, tenant uuid.UUID, callID uuid.UUID, roomID, from, to, source, direction, clientRef, legID string, callerPID room.ParticipantID) room.TrackSink {
 	ac := &activeCall{id: callID, legID: legID, tenant: tenant, startedAt: time.Now(), callerPID: callerPID}
 	pol, err := l.recordingPolicy(ctx, tenant)
 	if err != nil {
@@ -282,7 +282,13 @@ func (l *Log) started(ctx context.Context, tenant uuid.UUID, callID uuid.UUID, r
 		"from": from, "to": to, "source": source, "direction": direction,
 	})
 	if l.events != nil {
-		l.events.Publish(ctx, tenant.String(), events.TypeCallRinging, ringingEvent(callID, roomID, from, to, source, direction, ac.startedAt))
+		ev := ringingEvent(callID, roomID, from, to, source, direction, ac.startedAt)
+		if clientRef != "" {
+			// The embedder's caller identity, as the snapshot carries it: the
+			// dashboard shows it in place of "Web visitor".
+			ev["client_ref"] = clientRef
+		}
+		l.events.Publish(ctx, tenant.String(), events.TypeCallRinging, ev)
 	}
 	if ac.rec == nil {
 		return nil
