@@ -195,8 +195,10 @@ Hours are evaluated in the server's timezone (`TZ`, see [Configuration](/tring/g
 
 `type: "goto_flow"`. Config: `flow_id`, the target flow.
 
-:::note[Not implemented yet]
-On a live call, Go to flow ends the flow; it does not jump. The Test panel stops at this node with "would jump to flow …". Build the target steps into the same flow for now.
+On a live call the caller carries on at the start of the target flow, keeping any values gathered so far. The target flow must be active; if it is inactive or deleted the call ends at this step with an error. Two flows that send callers to each other stop after 64 steps.
+
+:::note
+The Test panel does not follow the jump: it stops at this node with "would jump to flow …". Test the target flow on its own. Campaigns do not accept flows with a Go to flow node.
 :::
 
 ### Hangup

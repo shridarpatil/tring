@@ -351,3 +351,62 @@ func TestWalkStopsWhenTheCallerHangsUp(t *testing.T) {
 		}
 	}
 }
+
+// jumpDriver is a scriptDriver whose goto_flow node hands Walk another flow.
+type jumpDriver struct {
+	scriptDriver
+	target *ivr.Flow
+}
+
+func (d *jumpDriver) GotoFlow(_ context.Context, _ *ivr.Node) (ivr.NodeResult, error) {
+	return ivr.NodeResult{Outcome: "default", Flow: d.target}, nil
+}
+
+// A goto_flow node continues the call at the linked flow's entry node: the
+// walk must not end there (a caller sent to another flow was being hung up).
+func TestWalkGotoFlowContinuesInTheLinkedFlow(t *testing.T) {
+	target := &ivr.Flow{
+		EntryNode: "s2",
+		Nodes: []ivr.Node{
+			{ID: "s2", Type: ivr.NodeStart},
+			{ID: "x2", Type: ivr.NodeTransfer},
+			{ID: "h2", Type: ivr.NodeHangup},
+		},
+		Edges: []ivr.Edge{
+			{From: "s2", To: "x2", Condition: "default"},
+			{From: "x2", To: "h2", Condition: "no_answer"},
+		},
+	}
+	first := &ivr.Flow{
+		EntryNode: "s",
+		Nodes:     []ivr.Node{{ID: "s", Type: ivr.NodeStart}, {ID: "j", Type: ivr.NodeGotoFlow}},
+		Edges:     []ivr.Edge{{From: "s", To: "j", Condition: "default"}},
+	}
+	d := &jumpDriver{scriptDriver: scriptDriver{outcomes: map[string]string{"x2": "no_answer"}}, target: target}
+	path, err := ivr.Walk(context.Background(), first, first.EntryNode, d)
+	if err != nil {
+		t.Fatalf("walk: %v", err)
+	}
+	want := []string{"s", "j", "s2", "x2", "h2"}
+	if len(path) != len(want) {
+		t.Fatalf("path = %+v, want nodes %v", path, want)
+	}
+	for i, id := range want {
+		if path[i].NodeID != id {
+			t.Fatalf("step %d = %s, want %s (path %+v)", i, path[i].NodeID, id, path)
+		}
+	}
+}
+
+// Two flows that jump to each other must stop at the depth limit, not spin.
+func TestWalkGotoFlowLoopHitsMaxDepth(t *testing.T) {
+	loop := &ivr.Flow{EntryNode: "j", Nodes: []ivr.Node{{ID: "j", Type: ivr.NodeGotoFlow}}}
+	d := &jumpDriver{target: loop}
+	path, err := ivr.Walk(context.Background(), loop, loop.EntryNode, d)
+	if err == nil {
+		t.Fatal("looping goto_flow walk returned no error")
+	}
+	if len(path) != ivr.MaxDepth {
+		t.Fatalf("steps = %d, want %d", len(path), ivr.MaxDepth)
+	}
+}

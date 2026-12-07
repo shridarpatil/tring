@@ -67,7 +67,7 @@ All routes on this page take a tenant API key or a console session. See [Authent
 1. Start at `entry_node`.
 2. Run the node. It produces an **outcome**.
 3. Follow the edge from that node whose `condition` equals the outcome.
-4. Stop when a node is terminal (`hangup`, `goto_flow`), when no edge matches the outcome, or after 64 nodes (so a loop can't run forever).
+4. Stop when a node is terminal (`hangup`), when no edge matches the outcome, or after 64 nodes (so a loop can't run forever). A `goto_flow` node carries on at the linked flow's `entry_node`; the 64-node limit counts across flows.
 
 :::caution
 An outcome with no matching edge ends the flow: there is no fallback to the node's `default` edge. The simulators behave the same way and flag it in the trace, so wire every outcome you care about explicitly.
@@ -213,7 +213,7 @@ Outcomes: `in_hours` or `out_of_hours`.
 |---|---|---|
 | `flow_id` | string | The flow to jump to. |
 
-Not implemented yet: on a live call this node ends the flow. The simulator records "would jump to flow …" and stops.
+On a live call the caller continues at the linked flow's entry node, keeping the flow variables gathered so far. The linked flow must be active and belong to the same tenant; if it can't be loaded the step is recorded as `error` and the call ends. The call-events webhook stays the one set on the flow the call entered. The simulator does not follow the jump: it records "would jump to flow …" and stops. Not supported in campaign flows.
 
 #### `hangup`
 
