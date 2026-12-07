@@ -210,14 +210,19 @@ func teeSinks(pub *publication, pid room.ParticipantID, pkt *rtp.Packet) {
 	}
 }
 
-func teeVideoSinks(pub *publication, pid room.ParticipantID, stream, codec string, pkt *rtp.Packet) {
+// teeVideoSinks copies a video packet to the publication's video sinks and
+// reports whether any of them needs a keyframe from the publisher.
+func teeVideoSinks(pub *publication, pid room.ParticipantID, stream, codec string, pkt *rtp.Packet) (needKeyframe bool) {
 	if sp := pub.sinks.Load(); sp != nil {
 		for _, sink := range *sp {
 			if video, ok := sink.(room.VideoSink); ok {
-				_ = video.WriteVideoRTP(pid, stream, codec, pkt)
+				if need, _ := video.WriteVideoRTP(pid, stream, codec, pkt); need {
+					needKeyframe = true
+				}
 			}
 		}
 	}
+	return needKeyframe
 }
 
 func endVideoSinks(pub *publication, pid room.ParticipantID, stream string) {

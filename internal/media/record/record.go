@@ -74,6 +74,7 @@ type Recorder struct {
 	closedAt   time.Time
 	videos     map[string]*videoCapture
 	endedVideo map[string]bool
+	videoAsked map[string]time.Time // last keyframe request per video stream
 	audioBytes map[room.ParticipantID]int64
 	videoBytes int64
 	videoFull  bool // a video cap was hit: no further video is recorded
@@ -101,6 +102,7 @@ func New(dir, callID string) *Recorder {
 		offsets:    map[room.ParticipantID]time.Duration{},
 		videos:     map[string]*videoCapture{},
 		endedVideo: map[string]bool{},
+		videoAsked: map[string]time.Time{},
 		audioBytes: map[room.ParticipantID]int64{},
 
 		capAudioBytes:    maxAudioBytes,
