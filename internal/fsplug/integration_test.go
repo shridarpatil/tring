@@ -183,12 +183,25 @@ func TestCarrierCallRelaysG711(t *testing.T) {
 	// G.711 runs on an 8 kHz RTP clock: 20 ms frames step the timestamp by 160,
 	// which is what browsers in the room play the packets at. FreeSWITCH may
 	// restart its timestamps on the second packet (marker bit set), so the
-	// steady step is measured from there.
+	// steady step is measured from there. FreeSWITCH stamps from its own 20 ms
+	// timer, and the carrier here paces with time.Sleep: a frame that arrives a
+	// tick late leaves a gap of whole frames (320, 480). That is a late frame,
+	// not a wrong clock, so a step may be any whole number of frames as long as
+	// the usual one is 160 (a 48 kHz clock would step 960 every time).
+	steps, single := 0, 0
 	for i := 2; i < len(stamps); i++ {
-		if d := stamps[i] - stamps[i-1]; d != 160 {
-			t.Errorf("plug's RTP timestamp stepped by %d (packets %d→%d, stamps %v), want 160", d, i-1, i, stamps)
+		d := stamps[i] - stamps[i-1]
+		if d == 0 || d%160 != 0 {
+			t.Errorf("plug's RTP timestamp stepped by %d (packets %d→%d, stamps %v), want a multiple of 160", d, i-1, i, stamps)
 			break
 		}
+		steps++
+		if d == 160 {
+			single++
+		}
+	}
+	if single*2 <= steps {
+		t.Errorf("plug's RTP timestamp stepped by 160 in %d of %d steps (stamps %v), want most of them", single, steps, stamps)
 	}
 	if n := <-carrierGot; n < 10 {
 		t.Errorf("carrier got %d G.711 packets from the plug's audio, want ≥10", n)
