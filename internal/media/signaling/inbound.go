@@ -71,6 +71,15 @@ func (s *Server) RunInbound(ctx context.Context) {
 		if !ok {
 			continue
 		}
+		// The pull blocks for up to pullWait, so a drain can begin while it
+		// waits. A call that lands then goes straight back to the front of the
+		// queue for another gateway, rather than being bridged here and refused.
+		if s.draining.Load() {
+			if _, err := in.Queue.Requeue(ctx, in.Gateway, c.ID); err != nil {
+				s.log.Warn("inbound queue: requeue while draining failed; the sweeper will", "call", c.ID, "err", err)
+			}
+			continue
+		}
 		s.awaitPulled(c.ID)
 		if err := in.Queue.RequestBridge(ctx, inq.Bridge{Call: c.ID, Gateway: in.Gateway, Target: in.Target}); err != nil {
 			s.log.Warn("inbound queue: bridge request failed; requeueing", "call", c.ID, "err", err)

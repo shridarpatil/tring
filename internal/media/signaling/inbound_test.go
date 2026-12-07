@@ -190,17 +190,22 @@ func TestDirectCallStillAdmitted(t *testing.T) {
 	}
 }
 
-// A draining gateway pulls nothing; a pulled call arriving while it drains is
+// A draining gateway takes no calls, even when the drain begins while it is
+// already waiting on the queue; a pulled call arriving while it drains is
 // refused as retryable.
 func TestDrainingGatewayDoesNotPull(t *testing.T) {
 	q := pullQueue(t)
 	ctx := context.Background()
 	s, plug := pullServer(t, q, time.Minute)
+	time.Sleep(200 * time.Millisecond) // the pull loop is now blocked in its first pull
 	s.draining.Store(true)
-	time.Sleep(300 * time.Millisecond) // let a pull already blocking return
 	q.Enqueue(ctx, parkedCall("fs-uuid-1"))
 	if b, ok, _ := q.NextBridge(ctx, 3*time.Second); ok {
 		t.Fatalf("draining gateway pulled %+v", b)
+	}
+	// The call the blocked pull took went back to the queue for another gateway.
+	if c, ok, err := q.Pull(ctx, "gw2", 3*time.Second); err != nil || !ok || c.ID != "fs-uuid-1" {
+		t.Fatalf("call not back in the queue: %+v %v %v", c, ok, err)
 	}
 	plug.inbound(room.InboundCall{CallID: "sip-1", To: "+918000000001", Pulled: "fs-uuid-1"})
 	if got := nextRefusal(t, plug); got != "retry:sip-1" {
