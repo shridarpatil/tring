@@ -425,7 +425,7 @@ func (s *Server) playTransferFailMessage(rid room.RoomID, tenantID uuid.UUID) {
 		return
 	}
 	codec := s.sfu.RoomCodec(rid)
-	frames, err := loadAudio(&s.g711, s.cfg.AudioDir, tenantID, file, codec)
+	frames, err := loadAudio(&s.g711, s.cfg.Sounds, s.cfg.AudioDir, tenantID, file, codec)
 	if err != nil {
 		s.log.Warn("transfer: load no-answer message failed", "room", rid, "file", file, "err", err)
 		return

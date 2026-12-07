@@ -246,3 +246,18 @@ func (s *Store) Fetch(ctx context.Context, cacheDir string, tenant uuid.UUID, ke
 	}
 	return dst, nil
 }
+
+// Cache is Fetch against one folder: a gateway's audio directory. It is what
+// the call plane reads sounds through.
+type Cache struct {
+	store *Store
+	dir   string
+}
+
+// NewCache builds a Cache over s that keeps its files in dir.
+func NewCache(s *Store, dir string) *Cache { return &Cache{store: s, dir: dir} }
+
+// Fetch returns a local path holding tenant's sound key (see Store.Fetch).
+func (c *Cache) Fetch(ctx context.Context, tenant uuid.UUID, key string) (string, error) {
+	return c.store.Fetch(ctx, c.dir, tenant, key)
+}

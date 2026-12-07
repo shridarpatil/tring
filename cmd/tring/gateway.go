@@ -24,6 +24,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/shridarpatil/tring/internal/audiostore"
 	"github.com/shridarpatil/tring/internal/callcdr"
 	"github.com/shridarpatil/tring/internal/campaign"
 	"github.com/shridarpatil/tring/internal/db"
@@ -36,6 +37,7 @@ import (
 	"github.com/shridarpatil/tring/internal/media/signaling"
 	"github.com/shridarpatil/tring/internal/outboundtrunks"
 	"github.com/shridarpatil/tring/internal/presence"
+	"github.com/shridarpatil/tring/internal/queries"
 	"github.com/shridarpatil/tring/internal/safehttp"
 	"github.com/shridarpatil/tring/internal/webhook"
 )
@@ -123,6 +125,7 @@ func startGateway(d *deps) (*gatewayRole, error) {
 	var numberMask signaling.NumberMaskResolver
 	var agentDirectory signaling.AgentDirectory
 	var trunkRes *outboundtrunks.Resolver
+	var sounds signaling.SoundStore
 	if database, dberr := db.Connect(context.Background(), k.String("dsn")); dberr != nil {
 		logger.Warn("gateway DB unavailable, IVR on web calls disabled", "err", dberr)
 	} else {
@@ -135,6 +138,9 @@ func startGateway(d *deps) (*gatewayRole, error) {
 		availability = store
 		numberMask = store
 		trunkRes = outboundtrunks.New(database)
+		// A sound missing from this gateway's audio folder is read from the
+		// database into it, so the folder need not be shared with the api.
+		sounds = audiostore.NewCache(audiostore.New(database, queries.MustLoad()), k.String("audio_dir"))
 		// One *callcdr.Log satisfies both CallLog and SupervisorLog; assign it into
 		// each interface-typed var from its concrete type so a nil DB leaves BOTH
 		// unset (a typed-nil stored in an interface would compare != nil and break
@@ -192,6 +198,7 @@ func startGateway(d *deps) (*gatewayRole, error) {
 		TransferMessage:  transferMessage, // tenant no-answer prompt for blind transfer
 		TransferTimeouts: transferTimeouts,
 		AudioDir:         k.String("audio_dir"),
+		Sounds:           sounds,
 		Tokens:           redisCache,               // single-use burn for visitor /rtc tokens (anti-replay)
 		Presence:         presence.New(redisCache), // publish agent online/offline for the dashboard
 		Calls:            calls,

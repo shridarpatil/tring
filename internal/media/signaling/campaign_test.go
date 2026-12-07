@@ -66,6 +66,19 @@ func campaignAudioFixture(t *testing.T, seconds string) string {
 	}
 	return path
 }
+
+// campaignRef is how the api stores the fixture: a path under its own audio
+// folder, which does not exist here.
+func campaignRef(audio string) string {
+	return apiAudioDir + "/tts/" + filepath.Base(audio)
+}
+
+// useCampaignSounds serves the fixture's folder as the gateway's sound store.
+func useCampaignSounds(s *Server, audio string) {
+	s.cfg.AudioDir = apiAudioDir
+	s.cfg.Sounds = &dirSounds{root: filepath.Dir(filepath.Dir(audio))}
+}
+
 func campaignFixture(t *testing.T, leg connectLeg, audio string) (*Server, *campaignMemory, *connectOriginator) {
 	t.Helper()
 	o := newConnectOriginator(leg)
@@ -74,9 +87,9 @@ func campaignFixture(t *testing.T, leg connectLeg, audio string) (*Server, *camp
 	trunks := s.cfg.Trunks.(fakeTrunkResolver)
 	trunks.owned = map[string]bool{"+912240000000": true}
 	s.cfg.Trunks = trunks
-	m := &campaignMemory{done: make(chan string, 1), a: campaign.Attempt{ID: uuid.New(), CampaignID: uuid.New(), Phone: "+919876543210", Payload: campaign.Payload{Config: campaign.Config{CallerID: "+912240000000", RingSeconds: 5, MaxSeconds: 10}, Prepared: campaign.Prepared{AudioFile: audio}}}}
+	m := &campaignMemory{done: make(chan string, 1), a: campaign.Attempt{ID: uuid.New(), CampaignID: uuid.New(), Phone: "+919876543210", Payload: campaign.Payload{Config: campaign.Config{CallerID: "+912240000000", RingSeconds: 5, MaxSeconds: 10}, Prepared: campaign.Prepared{AudioFile: campaignRef(audio)}}}}
 	s.cfg.Campaigns = m
-	s.cfg.AudioDir = filepath.Dir(filepath.Dir(audio))
+	useCampaignSounds(s, audio)
 	return s, m, o
 }
 func TestCampaignPlaysOnlyAfterAnswerAndCloses(t *testing.T) {
@@ -180,7 +193,7 @@ func TestCampaignIVRMenuDTMF(t *testing.T) {
 	digits := make(chan string, 1)
 	leg.leg.DTMF = digits
 	s, m, _ := campaignFixture(t, leg, audio)
-	m.a.Payload.Prepared = campaign.Prepared{Flow: &ivr.Flow{EntryNode: "menu", Nodes: []ivr.Node{{ID: "menu", Type: ivr.NodeMenu, Config: map[string]any{"audio_file": audio, "timeout_seconds": 5, "max_retries": 0, "options": map[string]any{"1": "Yes"}}}, {ID: "bye", Type: ivr.NodeHangup}}, Edges: []ivr.Edge{{From: "menu", To: "bye", Condition: "digit:1"}}}}
+	m.a.Payload.Prepared = campaign.Prepared{Flow: &ivr.Flow{EntryNode: "menu", Nodes: []ivr.Node{{ID: "menu", Type: ivr.NodeMenu, Config: map[string]any{"audio_file": campaignRef(audio), "timeout_seconds": 5, "max_retries": 0, "options": map[string]any{"1": "Yes"}}}, {ID: "bye", Type: ivr.NodeHangup}}, Edges: []ivr.Edge{{From: "menu", To: "bye", Condition: "digit:1"}}}}
 	var once sync.Once
 	leg.leg.Write = func(*rtp.Packet) error { once.Do(func() { digits <- "1" }); return nil }
 	s.startPortCall()
@@ -209,14 +222,14 @@ func TestCampaignIVRFeedbackDoesNotBecomeAgentRecording(t *testing.T) {
 		return nil
 	}
 	h, m := agentCampaignHarness(t, []string{"alice"}, leg)
-	h.srv.cfg.AudioDir = filepath.Dir(filepath.Dir(audio))
+	useCampaignSounds(h.srv, audio)
 	m.a.Payload.Config.Type = "ivr"
 	m.a.Payload.Prepared = campaign.Prepared{Flow: &ivr.Flow{
 		EntryNode: "greeting",
 		Nodes: []ivr.Node{
-			{ID: "greeting", Type: ivr.NodeGreeting, Config: map[string]any{"audio_file": audio}},
+			{ID: "greeting", Type: ivr.NodeGreeting, Config: map[string]any{"audio_file": campaignRef(audio)}},
 			{ID: "transfer", Type: ivr.NodeTransfer, Config: map[string]any{"team": "sales"}},
-			{ID: "feedback", Type: ivr.NodeGather, Config: map[string]any{"audio_file": audio, "max_digits": 1, "timeout_seconds": 2}},
+			{ID: "feedback", Type: ivr.NodeGather, Config: map[string]any{"audio_file": campaignRef(audio), "max_digits": 1, "timeout_seconds": 2}},
 			{ID: "bye", Type: ivr.NodeHangup},
 		},
 		Edges: []ivr.Edge{
