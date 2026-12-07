@@ -52,6 +52,7 @@ func (s *Server) startIVR(roomID room.RoomID, flowID, callerRef string, vars map
 		return // an IVR is already running for this room
 	}
 
+	tenant, _, _ := strings.Cut(string(roomID), "/") // rooms are tenant-namespaced
 	pid := room.ParticipantID("ivr-" + uuid.NewString())
 	codec := s.sfu.RoomCodec(roomID)
 	player := prompt.NewPlayer(pid, codec, 0)
@@ -79,9 +80,13 @@ func (s *Server) startIVR(roomID room.RoomID, flowID, callerRef string, vars map
 		OnNodeEvent: func(ev ivrdrive.NodeEvent) {
 			s.sendNodeWebhook(roomID, flowID, ev)
 		},
+		// goto_flow: the linked flow is loaded under the call's own tenant, so
+		// a node can't reach another tenant's flow.
+		LoadFlow: func(ctx context.Context, id string) (*ivr.Flow, error) {
+			return s.loadFlow(ctx, tenant, id)
+		},
 	})
 
-	tenant, _, _ := strings.Cut(string(roomID), "/") // rooms are tenant-namespaced
 	flow, err := s.loadFlow(context.Background(), tenant, flowID)
 	if err != nil {
 		s.log.Warn("ivr: flow load failed, ending the call", "room", roomID, "flow", flowID, "err", err)

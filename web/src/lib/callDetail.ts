@@ -270,6 +270,7 @@ function fullStepText(st: IvrStep): string {
     case "gather": return st.dtmf_input ? `Gather — entered ${st.dtmf_input}` : "Gather";
     case "transfer": return `Transfer → ${st.detail || "agent"} — ${st.outcome === "completed" ? "answered" : "no answer"}`;
     case "hangup": return "Hung up";
+    case "goto_flow": return st.outcome === "error" ? "Go to flow — failed" : "Went to another flow";
     default: return st.outcome ? `${st.node_type} — ${st.outcome}` : st.node_type;
   }
 }

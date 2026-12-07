@@ -33,6 +33,9 @@ type NodeResult struct {
 	Detail  string // file, agent label, URL, …
 	DTMF    string // digit consumed at a menu/gather, if any
 	End     bool   // record Outcome, but stop here: the call is over (a caller who hung up mid-transfer)
+	// Flow, when set, moves the walk to that flow's entry node (goto_flow):
+	// no edge of the current flow is followed.
+	Flow *Flow
 }
 
 // CallDriver is the per-node effect contract: the shared Walk owns graph
@@ -106,8 +109,17 @@ func Walk(ctx context.Context, flow *Flow, entry string, d CallDriver) ([]Step, 
 		if err != nil {
 			return path, fmt.Errorf("node %s (%s): %w", node.ID, node.Type, err)
 		}
-		if res.Outcome == "" || res.End || hungUp {
-			return path, nil // terminal node, or the call ended during it
+		if res.End || hungUp {
+			return path, nil // the call ended during this node
+		}
+		if res.Flow != nil {
+			// goto_flow: carry on at the linked flow's entry. depth keeps
+			// counting, so flows that jump to each other still stop.
+			flow, nodeID = res.Flow, res.Flow.EntryNode
+			continue
+		}
+		if res.Outcome == "" {
+			return path, nil // terminal node
 		}
 		next := FindNextNode(flow, nodeID, res.Outcome)
 		if next == "" {

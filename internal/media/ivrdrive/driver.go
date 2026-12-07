@@ -12,6 +12,7 @@ package ivrdrive
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -109,6 +110,7 @@ type Driver struct {
 	http      *http.Client      // http_callback client
 	vars      map[string]string // flow vars gathered along the way
 	onNode    func(NodeEvent)   // sends a node's webhook (nil = off)
+	loadFlow  func(ctx context.Context, flowID string) (*ivr.Flow, error)
 	log       *slog.Logger
 
 	played []string // prompt files played, in order (trace/test visibility)
@@ -133,6 +135,9 @@ type Config struct {
 	// "webhook_id") when it finishes — a transfer when it's answered or not
 	// answered. It must not block the walk.
 	OnNodeEvent func(NodeEvent)
+	// LoadFlow resolves a goto_flow node's linked flow, scoped to the call's
+	// tenant by the caller. nil → a goto_flow node ends the flow.
+	LoadFlow func(ctx context.Context, flowID string) (*ivr.Flow, error)
 }
 
 // New builds a pion IVR driver. The DTMF inbox is buffered so a digit that
@@ -160,6 +165,7 @@ func New(cfg Config) *Driver {
 		http:      cfg.HTTP,
 		vars:      vars,
 		onNode:    cfg.OnNodeEvent,
+		loadFlow:  cfg.LoadFlow,
 		log:       cfg.Logger.With("component", "ivrdrive"),
 	}
 }
@@ -492,9 +498,29 @@ func (d *Driver) Transfer(ctx context.Context, n *ivr.Node) (ivr.NodeResult, err
 	return ivr.NodeResult{Outcome: outcome, Action: "transfer", Detail: detail}, nil
 }
 
-// GotoFlow is not yet implemented (matches the executor's TODO stub): end.
-func (d *Driver) GotoFlow(_ context.Context, _ *ivr.Node) (ivr.NodeResult, error) {
-	return ivr.NodeResult{}, nil
+// GotoFlow loads the linked flow and hands it to Walk, which carries the call
+// on at that flow's entry node. A flow that can't be loaded (deleted, inactive,
+// another tenant's) is a flow error: the step records "error" rather than the
+// call ending with no trace of why.
+func (d *Driver) GotoFlow(ctx context.Context, n *ivr.Node) (ivr.NodeResult, error) {
+	id := ivr.StringFromConfig(n.Config, "flow_id")
+	res := ivr.NodeResult{Action: "goto_flow", Detail: id}
+	if id == "" {
+		return res, errors.New("goto_flow: no flow selected")
+	}
+	if d.loadFlow == nil {
+		d.log.Warn("ivrdrive goto_flow: no flow loader configured, ending the flow", "flow", id)
+		return res, nil
+	}
+	flow, err := d.loadFlow(ctx, id)
+	if err != nil {
+		return res, fmt.Errorf("goto_flow %s: %w", id, err)
+	}
+	if flow == nil {
+		return res, fmt.Errorf("goto_flow %s: flow is empty", id)
+	}
+	res.Outcome, res.Flow = "default", flow
+	return res, nil
 }
 
 // Hangup plays an optional goodbye and ends the call (terminal).

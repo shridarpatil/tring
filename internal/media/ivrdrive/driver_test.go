@@ -2,6 +2,7 @@ package ivrdrive_test
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -1128,5 +1129,56 @@ func TestMenuInvalidThenSilenceLeavesViaTimeout(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("flow walk hung")
 		}
+	}
+}
+
+// goto_flow loads the linked flow and the call carries on there — it used to
+// end the call at the goto node.
+func TestGotoFlowContinuesInTheLinkedFlow(t *testing.T) {
+	target := &ivr.Flow{
+		EntryNode: "g2",
+		Nodes:     []ivr.Node{{ID: "g2", Type: ivr.NodeGreeting, Config: map[string]any{"audio_file": "second.ogg"}}},
+	}
+	first := &ivr.Flow{
+		EntryNode: "j",
+		Nodes:     []ivr.Node{{ID: "j", Type: ivr.NodeGotoFlow, Config: map[string]any{"flow_id": "flow-2"}}},
+	}
+	fake := &fakePrompts{played: make(chan string, 4)}
+	var asked string
+	d := ivrdrive.New(ivrdrive.Config{Prompts: fake, LoadFlow: func(_ context.Context, id string) (*ivr.Flow, error) {
+		asked = id
+		return target, nil
+	}})
+	path, err := ivr.Walk(context.Background(), first, first.EntryNode, d)
+	if err != nil {
+		t.Fatalf("walk: %v", err)
+	}
+	if asked != "flow-2" {
+		t.Fatalf("loaded flow %q, want flow-2", asked)
+	}
+	if got := ids(path); !eq(got, []string{"j", "g2"}) {
+		t.Fatalf("path = %v, want [j g2]", got)
+	}
+	if got := d.Played(); !eq(got, []string{"second.ogg"}) {
+		t.Fatalf("played = %v, want the linked flow's greeting", got)
+	}
+}
+
+// A linked flow that can't be loaded (deleted, inactive, another tenant's) is
+// a flow error on the goto step, not a silent end.
+func TestGotoFlowLoadFailureIsAnError(t *testing.T) {
+	first := &ivr.Flow{
+		EntryNode: "j",
+		Nodes:     []ivr.Node{{ID: "j", Type: ivr.NodeGotoFlow, Config: map[string]any{"flow_id": "gone"}}},
+	}
+	d := ivrdrive.New(ivrdrive.Config{Prompts: &fakePrompts{played: make(chan string, 4)}, LoadFlow: func(context.Context, string) (*ivr.Flow, error) {
+		return nil, errors.New("no rows")
+	}})
+	path, err := ivr.Walk(context.Background(), first, first.EntryNode, d)
+	if err == nil {
+		t.Fatal("walk returned no error for an unloadable flow")
+	}
+	if len(path) != 1 || path[0].Outcome != "error" {
+		t.Fatalf("path = %+v, want one error step", path)
 	}
 }
