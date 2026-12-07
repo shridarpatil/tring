@@ -38,8 +38,11 @@ type TrackSink interface {
 // VideoSink optionally receives video separately from an audio TrackSink.
 // stream identifies one publication lifetime; EndVideo excludes late packets
 // after camera-off and preserves the gap before the next publication.
+// needKeyframe asks the forwarder to request a keyframe from the publisher: the
+// sink cannot use the stream until one arrives (it joined mid-stream, or lost a
+// packet). The sink rate-limits this itself.
 type VideoSink interface {
-	WriteVideoRTP(p ParticipantID, stream, codec string, pkt *rtp.Packet) error
+	WriteVideoRTP(p ParticipantID, stream, codec string, pkt *rtp.Packet) (needKeyframe bool, err error)
 	EndVideo(p ParticipantID, stream string)
 }
 

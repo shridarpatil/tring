@@ -83,7 +83,8 @@ func videoPacket(ts uint32, keyframe bool) *rtp.Packet {
 	if keyframe {
 		frame = 0
 	}
-	return &rtp.Packet{Header: rtp.Header{Version: 2, Timestamp: ts, Marker: true}, Payload: []byte{0x10, frame, 0, 0, 0}}
+	// One packet per frame, 3000 ticks apart: the sequence number follows.
+	return &rtp.Packet{Header: rtp.Header{Version: 2, SequenceNumber: uint16(ts / 3000), Timestamp: ts, Marker: true}, Payload: []byte{0x10, frame, 0, 0, 0}}
 }
 
 func TestVideoCaptureAnswerGateAndRestart(t *testing.T) {
@@ -92,7 +93,7 @@ func TestVideoCaptureAnswerGateAndRestart(t *testing.T) {
 	write := func(stream string, ts uint32, key bool) {
 		t.Helper()
 		pkt := videoPacket(ts, key)
-		if err := rec.WriteVideoRTP("a", stream, "video/VP8", pkt); err != nil {
+		if _, err := rec.WriteVideoRTP("a", stream, "video/VP8", pkt); err != nil {
 			t.Fatal(err)
 		}
 		if pkt.Timestamp != ts {
@@ -208,13 +209,13 @@ func TestCapturedVideoDecodesFromFragmentedRTP(t *testing.T) {
 		for i, payload := range payloads {
 			seq++
 			pkt := &rtp.Packet{Header: rtp.Header{Version: 2, SequenceNumber: seq, Timestamp: uint32(n * 4000), Marker: i == len(payloads)-1}, Payload: payload}
-			if err := rec.WriteVideoRTP("agent", "camera", "video/VP8", pkt); err != nil {
+			if _, err := rec.WriteVideoRTP("agent", "camera", "video/VP8", pkt); err != nil {
 				t.Fatal(err)
 			}
 		}
 	}
 	// Malformed subsequent packets cannot crash an active capture.
-	if err := rec.WriteVideoRTP("agent", "camera", "video/VP8", &rtp.Packet{Payload: []byte{0x10}}); err == nil {
+	if _, err := rec.WriteVideoRTP("agent", "camera", "video/VP8", &rtp.Packet{Payload: []byte{0x10}}); err == nil {
 		t.Fatal("accepted empty frame")
 	}
 	if err := rec.Close(); err != nil {

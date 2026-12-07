@@ -440,7 +440,13 @@ func (s *SFU) onPublish(p *Peer, remote *webrtc.TrackRemote) {
 		// The broken binding goes away when its sender is removed.
 		_ = track.WriteRTP(pkt)
 		if kind == webrtc.RTPCodecTypeVideo {
-			teeVideoSinks(pub, p.pid, videoStream, remote.Codec().MimeType, pkt)
+			// A recording that lost a packet (or started mid-stream) can't use
+			// the stream again until a keyframe; ask this publisher for one.
+			if teeVideoSinks(pub, p.pid, videoStream, remote.Codec().MimeType, pkt) {
+				if kf := s.keyframeFor(track); kf != nil {
+					kf()
+				}
+			}
 		} else {
 			teeSinks(pub, p.pid, pkt)
 		}

@@ -12,7 +12,8 @@ func capsVP8(ts uint32, key bool) *rtp.Packet {
 	if key {
 		frame = 0
 	}
-	return &rtp.Packet{Header: rtp.Header{Version: 2, Timestamp: ts, Marker: true}, Payload: []byte{0x10, frame, 0, 0, 0}}
+	// One packet per frame, 3000 ticks apart: the sequence number follows.
+	return &rtp.Packet{Header: rtp.Header{Version: 2, SequenceNumber: uint16(ts / 3000), Timestamp: ts, Marker: true}, Payload: []byte{0x10, frame, 0, 0, 0}}
 }
 
 // TestVideoSegmentCap: toggling video on and off can't add segments without
@@ -23,7 +24,7 @@ func TestVideoSegmentCap(t *testing.T) {
 	r.Arm()
 	for i := 0; i < 10; i++ {
 		stream := fmt.Sprintf("s%d", i)
-		if err := r.WriteVideoRTP("v", stream, "video/VP8", capsVP8(0, true)); err != nil {
+		if _, err := r.WriteVideoRTP("v", stream, "video/VP8", capsVP8(0, true)); err != nil {
 			t.Fatal(err)
 		}
 		r.EndVideo("v", stream)
@@ -40,11 +41,11 @@ func TestVideoByteCap(t *testing.T) {
 	r.capVideoBytes = 12 // two 5-byte packets fit, the third doesn't
 	r.Arm()
 	for ts := uint32(0); ts < 5; ts++ {
-		if err := r.WriteVideoRTP("v", "cam", "video/VP8", capsVP8(ts*3000, ts == 0)); err != nil {
+		if _, err := r.WriteVideoRTP("v", "cam", "video/VP8", capsVP8(ts*3000, ts == 0)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := r.WriteVideoRTP("v", "screen", "video/VP8", capsVP8(0, true)); err != nil {
+	if _, err := r.WriteVideoRTP("v", "screen", "video/VP8", capsVP8(0, true)); err != nil {
 		t.Fatal(err)
 	}
 	tracks := r.VideoTracks()
