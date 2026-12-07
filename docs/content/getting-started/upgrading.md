@@ -13,6 +13,14 @@ docker compose up -d
 
 The `tring` container drains on restart: it stops taking new calls and lets live ones finish, for up to `TRING_GATEWAY_DRAIN_SECONDS` (300 by default). Upgrade outside call hours when you can.
 
+## One-time: sounds move into Postgres
+
+From this release every sound (uploads, synthesized prompts, campaign audio) is also stored in Postgres, and the gateway reads a sound that is missing from its sounds folder from there. Nothing to configure.
+
+- On its first start the new api copies the sounds already in `TRING_AUDIO_DIR` into the database, once. Look for `audio: existing sounds copied to the database` with a `copied` count in the api log; a failure is logged as an error and retried on the next start.
+- Database backups now include the sound library, so the database grows by its size.
+- After that log line, the sounds folder is only a local copy: a file removed from it comes back from the database the next time it is played or previewed. Files larger than 64 MB and leftover temporary files are not copied.
+
 ## One-time: the inbound queue
 
 From this release inbound phone and WhatsApp calls are no longer sent straight to the gateway: FreeSWITCH holds each call ringing and the gateway pulls it (see [the inbound queue](/tring/getting-started/configuration/#the-inbound-queue)). Both images change, and they must be upgraded together:

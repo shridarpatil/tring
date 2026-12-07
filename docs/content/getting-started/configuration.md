@@ -202,7 +202,7 @@ Recordings are personal data. Prefer an IAM role over static keys, scope it to `
 
 | Variable | Default | What it does |
 |---|---|---|
-| `TRING_AUDIO_DIR` | `/var/lib/tring/sounds` | Where the api writes uploaded audio and synthesized prompts, and where the gateway reads them for playback. Shared mount. TTS output goes to `<audio_dir>/tts`. |
+| `TRING_AUDIO_DIR` | `/var/lib/tring/sounds` | The sounds folder: uploaded audio, synthesized prompts (`<audio_dir>/tts`) and prepared campaign audio. The api writes each file here and also stores it in Postgres. The gateway plays from its own copy of this folder and reads a file that is missing from Postgres on first play, so the folder can be shared with the api or start empty on a gateway host of its own. It must be writable, and the value must be the same for the api and the gateway. |
 | `TRING_TTS_PIPER_BIN` | `/opt/piper/piper` | Piper binary. |
 | `TRING_TTS_PIPER_MODEL` | `/usr/local/share/piper/voice.onnx` | Piper voice model. Its `.onnx.json` must sit next to it. |
 | `TRING_TTS_VOICE` | empty | Speaker id for multi-speaker models (empty = speaker 0). |
