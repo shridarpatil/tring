@@ -48,7 +48,7 @@ func (s *Server) playHold(roomID room.RoomID, moh string) func() {
 		return func() {}
 	}
 	codec := s.sfu.RoomCodec(roomID)
-	frames, err := loadAudio(&s.g711, s.cfg.AudioDir, roomTenant(roomID), file, codec)
+	frames, err := loadAudio(&s.g711, s.cfg.Sounds, s.cfg.AudioDir, roomTenant(roomID), file, codec)
 	if err != nil {
 		s.log.Warn("hold: load hold music failed", "room", roomID, "file", file, "err", err)
 		return func() {}

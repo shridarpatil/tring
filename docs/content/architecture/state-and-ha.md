@@ -78,6 +78,11 @@ Redis/Postgres so the system view is correct across restarts and nodes.**
 Postgres (`calls`/CDR, tenants, agents, flows, numbers), finished recordings
 (local volume → S3). These survive everything. No change.
 
+Sounds (IVR prompts, hold music, campaign audio) are in this class too: their
+bytes are in Postgres (`audio_files`). Each role's `audio_dir` is a local copy
+that refills from the table, so a gateway does not share a folder with the api
+and a lost folder loses nothing.
+
 ## 4. Failure modes today
 
 | Event | Result today | Acceptable? |

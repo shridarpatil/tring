@@ -565,6 +565,7 @@ func (s *Server) campaignAudio(ctx context.Context, tenant uuid.UUID, source str
 	if err != nil {
 		return "", errors.New("audio must belong to this tenant")
 	}
+	s.restoreSound(ctx, tenant, source)
 	if _, err = os.Stat(source); err != nil {
 		return "", errors.New("audio file is missing")
 	}
@@ -582,6 +583,11 @@ func (s *Server) campaignAudio(ctx context.Context, tenant uuid.UUID, source str
 	if err = checkCampaignAudio(dest, maxSeconds); err != nil {
 		_ = os.Remove(dest)
 		return "", err
+	}
+	if err = s.storeSound(ctx, dest); err != nil {
+		_ = os.Remove(dest)
+		s.log.Error("campaign: prepared audio not stored", "err", err)
+		return "", errors.New("prepared audio could not be saved; try again")
 	}
 	return dest, nil
 }

@@ -137,11 +137,12 @@ var defaults = map[string]any{
 	// run Redis elsewhere behind network isolation instead.
 	"redis_password": "",
 	// audio_dir is the tenant audio library (IVR prompt uploads + synthesized
-	// TTS + hold music). The API writes bytes here; the gateway reads + plays
-	// them on the pion media plane. A shared mount in the standard docker deploy
-	// (one host dir into both the api and gateway containers at the same path).
-	// FreeSWITCH no longer plays these — the gateway does — so the path is no
-	// longer FS-specific.
+	// TTS + hold music + campaign audio). The api writes files here and stores
+	// each one in the database too. The gateway plays from its own audio_dir:
+	// a sound that is not there yet is read from the database into it on first
+	// play, so the folder may be shared with the api or start empty on a
+	// gateway box of its own. Stored sound paths begin with this value, so it
+	// must be the same on both roles.
 	"audio_dir":                    "/var/lib/tring/sounds",
 	"campaign_max_concurrent":      50,
 	"campaign_tenant_concurrent":   10,

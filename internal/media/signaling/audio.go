@@ -2,6 +2,7 @@ package signaling
 
 import (
 	"context"
+	"errors"
 	"os"
 	"sync"
 	"time"
@@ -33,7 +34,7 @@ type g711Cache struct {
 	m  map[g711Key][][]byte
 }
 
-// g711Key changes when the file does, so a replaced upload is decoded again.
+// g711Key changes when the cached file does, so a rewritten one is decoded again.
 type g711Key struct {
 	path  string
 	codec room.Codec
@@ -41,14 +42,43 @@ type g711Key struct {
 	size  int64
 }
 
-// loadAudio loads one of tenant's audio files under dir as frames in codec c:
-// Opus packets straight from the Ogg file, or G.711 frames decoded once through
-// the cache. file is a stored reference (flow audio_file, hold music, …), which
-// tenants write, so it must resolve to the tenant's own sounds or the shared
-// TTS cache (audiopath.Resolve). Shared by IVR prompts, hold music, campaigns
-// and the transfer messages.
-func loadAudio(cache *g711Cache, dir string, tenant uuid.UUID, file string, c room.Codec) ([][]byte, error) {
-	path, err := audiopath.Resolve(dir, tenant, file)
+// SoundStore hands the gateway a local copy of a sound. Every sound is read
+// through it: it returns the file from the gateway's audio folder, fetching it
+// from the database first when it is not there (internal/audiostore), so the
+// gateway plays the same whether or not it shares that folder with the api.
+type SoundStore interface {
+	// Fetch returns a local path holding the sound stored under key (its path
+	// relative to the audio dir) that tenant may play.
+	Fetch(ctx context.Context, tenant uuid.UUID, key string) (string, error)
+}
+
+// soundFetchTimeout bounds one first-play read of a sound from the store. A
+// caller is waiting in silence for it.
+const soundFetchTimeout = 10 * time.Second
+
+// errNoSounds is returned for every sound when the gateway has no store (no
+// database): there is nowhere to read one from.
+var errNoSounds = errors.New("signaling: no sound store configured")
+
+// loadAudio loads one of tenant's sounds as frames in codec c: Opus packets
+// straight from the Ogg file, or G.711 frames decoded once through the cache.
+// file is a stored reference (flow audio_file, hold music, …): an absolute path
+// under the audio dir, or one relative to it; dir is the prefix stripped from
+// it to get the sound's key. Tenants write these references, so
+// one must name the tenant's own sounds or the shared TTS cache
+// (audiopath.Key) before the store is asked. Shared by IVR prompts, hold
+// music, campaigns and the transfer messages.
+func loadAudio(cache *g711Cache, sounds SoundStore, dir string, tenant uuid.UUID, file string, c room.Codec) ([][]byte, error) {
+	key, err := audiopath.Key(dir, tenant, file)
+	if err != nil {
+		return nil, err
+	}
+	if sounds == nil {
+		return nil, errNoSounds
+	}
+	fctx, fcancel := context.WithTimeout(context.Background(), soundFetchTimeout)
+	path, err := sounds.Fetch(fctx, tenant, key)
+	fcancel()
 	if err != nil {
 		return nil, err
 	}
@@ -64,9 +94,9 @@ func loadAudio(cache *g711Cache, dir string, tenant uuid.UUID, file string, c ro
 	if err != nil {
 		return nil, err
 	}
-	key := g711Key{path: path, codec: c, mod: st.ModTime(), size: st.Size()}
+	ck := g711Key{path: path, codec: c, mod: st.ModTime(), size: st.Size()}
 	cache.mu.Lock()
-	frames, ok := cache.m[key]
+	frames, ok := cache.m[ck]
 	cache.mu.Unlock()
 	if ok {
 		return frames, nil
@@ -80,7 +110,7 @@ func loadAudio(cache *g711Cache, dir string, tenant uuid.UUID, file string, c ro
 	if cache.m == nil || len(cache.m) >= g711CacheMax {
 		cache.m = make(map[g711Key][][]byte)
 	}
-	cache.m[key] = frames
+	cache.m[ck] = frames
 	cache.mu.Unlock()
 	return frames, nil
 }

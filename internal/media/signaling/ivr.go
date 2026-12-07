@@ -58,6 +58,7 @@ func (s *Server) startIVR(roomID room.RoomID, flowID, callerRef string, vars map
 	tagParticipant(pid, "ivr")
 	driver := ivrdrive.New(ivrdrive.Config{
 		Prompts: &filePrompts{
+			sounds:    s.cfg.Sounds,
 			dir:       s.cfg.AudioDir,
 			tenant:    roomTenant(roomID),
 			player:    player,
@@ -168,10 +169,12 @@ func (s *Server) stopIVR(roomID room.RoomID) {
 	s.brain.Stop(roomID)
 }
 
-// filePrompts plays prompt files (from AudioDir) through the IVR's player, in
-// the room's codec, caching decoded frames so a repeated prompt isn't re-read.
+// filePrompts plays prompt files (from the sound store) through the IVR's
+// player, in the room's codec, caching decoded frames so a repeated prompt
+// isn't re-read.
 type filePrompts struct {
-	dir    string
+	sounds SoundStore
+	dir    string    // the audio dir: the prefix of stored references
 	tenant uuid.UUID // whose sounds the flow may play
 	player *prompt.Player
 	codec  room.Codec // the player's (the room's)
@@ -222,7 +225,7 @@ func (p *filePrompts) load(file string) ([][]byte, error) {
 
 	// audio_file is an absolute file_path from the sound library or a path
 	// relative to AudioDir; loadAudio confines either to the tenant's sounds.
-	frames, err := loadAudio(p.g711, p.dir, p.tenant, file, p.codec)
+	frames, err := loadAudio(p.g711, p.sounds, p.dir, p.tenant, file, p.codec)
 	if err != nil {
 		return nil, err
 	}

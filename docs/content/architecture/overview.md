@@ -304,6 +304,17 @@ into a typed `Queries` struct (`internal/queries`) — no inline SQL in handlers
 writes/reads them and the API serves recordings; they are no longer under
 `/usr/share/freeswitch` (FS doesn't touch them).
 
+**Sounds live in Postgres** (`audio_files`, `internal/audiostore`). The api
+writes each upload, synthesized prompt and prepared campaign file under
+`audio_dir` and stores its bytes in the table. `audio_dir` is only a local
+copy on either role: the gateway reads every sound through one store that
+returns the file from its folder and fetches it from the table when it is not
+there; the api restores a missing file the same way before previewing or
+re-encoding it. A gateway therefore needs no folder shared with the api. Files
+are never rewritten in place, so a copy never goes stale. A sound deleted in
+the console is removed from the table and the api's folder; a gateway with its
+own folder may keep playing its copy until that file is removed.
+
 ## 12. Deployment topology — public vs private
 
 ```

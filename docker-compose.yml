@@ -177,7 +177,8 @@ services:
       # can write to /etc/freeswitch/... by default.
       - ./freeswitch/conf/sip_profiles/external/dynamic:/etc/freeswitch/sip_profiles/external/dynamic:rw
       # Tenant sound library — the api role writes uploaded audio + synthesized
-      # TTS here; the gateway role plays it on the media plane (audio_dir).
+      # TTS here and stores each file in Postgres; the gateway role plays it
+      # on the media plane (audio_dir), reading a missing file from Postgres.
       - ./freeswitch/sounds:/var/lib/tring/sounds:rw
       # Call recordings — the gateway role records media-plane calls (web +
       # phone plug) into this spool and the api role serves them (and uploads

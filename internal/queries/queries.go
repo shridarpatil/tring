@@ -123,6 +123,16 @@ type Queries struct {
 	GetAudio    string `query:"get-audio"`
 	DeleteAudio string `query:"delete-audio"`
 
+	// ---- audio files: the bytes behind every sound (internal/audiostore) ----
+	PutAudioFile    string `query:"put-audio-file"`
+	AudioFileExists string `query:"audio-file-exists"`
+	GetAudioFile    string `query:"get-audio-file"`
+	DeleteAudioFile string `query:"delete-audio-file"`
+
+	// ---- jobs the api runs once per install ----
+	OneTimeTaskDone     string `query:"one-time-task-done"`
+	MarkOneTimeTaskDone string `query:"mark-one-time-task-done"`
+
 	// ---- api: dashboard live stats ----
 	CountActiveAgentCalls string `query:"count-active-agent-calls"`
 	StatsToday            string `query:"stats-today"`

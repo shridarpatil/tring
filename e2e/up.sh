@@ -10,7 +10,9 @@
 #   E2E_SPLIT=1 e2e/up.sh           run the api and the gateway as two
 #                                   containers (tring, tring-gateway), so the
 #                                   inbound queue tests can stop the gateway
-#                                   alone. The park limit is 20 s here, and
+#                                   alone. The gateway gets no sounds folder
+#                                   from the api: it plays from the database.
+#                                   The park limit is 20 s here, and
 #                                   webhooks may go to loopback (the tests'
 #                                   own receiver).
 #
@@ -61,6 +63,10 @@ EOF
 fi
 if [ -n "${E2E_SPLIT:-}" ]; then
 	services="$services tring-gateway"
+	gw_uid=$(get TRING_API_UID)
+	gw_uid=${gw_uid:-1000}
+	gw_gid=$(get TRING_API_GID)
+	gw_gid=${gw_gid:-1000}
 	cat >>.e2e.compose.yml <<EOF
   freeswitch:
     environment:
@@ -79,6 +85,12 @@ if [ -n "${E2E_SPLIT:-}" ]; then
     environment:
       TRING_OUTBOUND_ALLOW_CIDRS: 127.0.0.0/8
       TRING_GATEWAY_DRAIN_SECONDS: "5"
+    # No sounds folder shared with the api, as on a gateway box of its own:
+    # an empty one, which the gateway fills from the database as it plays.
+    volumes: !override
+      - ./recordings:/var/lib/tring/recordings
+    tmpfs:
+      - /var/lib/tring/sounds:uid=$gw_uid,gid=$gw_gid,mode=0750
 EOF
 else
 	# The gateway runs inside tring: a container left from a split run would

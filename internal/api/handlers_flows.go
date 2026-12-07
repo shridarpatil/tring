@@ -175,6 +175,9 @@ func (s *Server) synthFlowText(ctx context.Context, text string) (string, error)
 	if err != nil {
 		return "", err
 	}
+	if err := s.storeSound(cctx, diskPath); err != nil {
+		return "", err
+	}
 	return s.audioDir + "/" + audiopath.TTSDir + "/" + filepath.Base(diskPath), nil
 }
 

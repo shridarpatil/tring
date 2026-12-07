@@ -16,6 +16,7 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/google/uuid"
 
+	"github.com/shridarpatil/tring/internal/audiostore"
 	"github.com/shridarpatil/tring/internal/blobstore"
 	"github.com/shridarpatil/tring/internal/brain"
 	"github.com/shridarpatil/tring/internal/cache"
@@ -147,6 +148,10 @@ type Server struct {
 	// tts pre-renders IVR node prompt text to an audio file on flow save. nil →
 	// text nodes stay silent (no Piper). See handlers_flows.go.
 	tts *tts.Engine
+	// sounds keeps the bytes of every sound the api writes under audioDir in
+	// the database, where gateways read them from (they don't share the
+	// folder). nil only on a Server built without a database (tests).
+	sounds *audiostore.Store
 
 	// audioDir: shared-mount path where uploaded sounds + TTS are written and
 	// the gateway plays them from on the media plane. See handlers_audio.go.
@@ -224,9 +229,15 @@ func NewServer(cfg Config) *Server {
 	}
 	logger = logger.With("component", "api")
 	fs := freeswitch.New(cfg.ESLAddr, cfg.ESLPassword)
+	q := queries.MustLoad()
+	var sounds *audiostore.Store
+	if cfg.DB != nil {
+		sounds = audiostore.New(cfg.DB, q)
+	}
 	return &Server{
 		db:                cfg.DB,
-		q:                 queries.MustLoad(),
+		q:                 q,
+		sounds:            sounds,
 		jwtSecret:         []byte(cfg.JWTSecret),
 		fs:                fs,
 		gwSync:            freeswitch.NewGatewaySync(fs.RescanExternalProfile, nil, logger),

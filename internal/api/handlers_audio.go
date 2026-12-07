@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/shridarpatil/tring/internal/audiopath"
+	"github.com/shridarpatil/tring/internal/audiostore"
 )
 
 // ---- Audio library ------------------------------------------------------
@@ -103,6 +104,64 @@ type Audio struct {
 func (s *Server) diskPathFor(filePath string) string {
 	rel := strings.TrimPrefix(filePath, s.audioDir)
 	return filepath.Join(s.audioDir, rel)
+}
+
+// storeSound saves a sound the api has just written under audioDir to the
+// database, which is where gateways read sounds from. A sound that isn't
+// stored can't be played, so callers treat an error as a failed save.
+func (s *Server) storeSound(ctx context.Context, absPath string) error {
+	if s.sounds == nil {
+		return nil
+	}
+	return s.sounds.Put(ctx, s.audioDir, absPath)
+}
+
+// restoreSound puts a sound back under audioDir from the database when its
+// file is not there, so the folder is only a local copy: the api can preview
+// and re-encode a sound on a box that never held the file, or after the folder
+// was emptied. Best-effort; the caller's own open reports a sound that is
+// really gone.
+func (s *Server) restoreSound(ctx context.Context, tenant uuid.UUID, absPath string) {
+	if s.sounds == nil {
+		return
+	}
+	if _, err := os.Stat(absPath); err == nil {
+		return
+	}
+	key, err := audiopath.Key(s.audioDir, tenant, absPath)
+	if err != nil {
+		return
+	}
+	if _, err := s.sounds.Fetch(ctx, s.audioDir, tenant, key); err != nil && !errors.Is(err, audiostore.ErrNotFound) {
+		s.log.Warn("audio: sound not restored from the database", "file", key, "err", err)
+	}
+}
+
+// dropSound removes a sound's stored copy. Best-effort: a row left behind is
+// never referenced again.
+func (s *Server) dropSound(ctx context.Context, absPath string) {
+	if s.sounds == nil {
+		return
+	}
+	if err := s.sounds.Delete(ctx, s.audioDir, absPath); err != nil {
+		s.log.Warn("audio: stored copy not removed", "file", absPath, "err", err)
+	}
+}
+
+// BackfillSounds copies the sounds that were in audioDir before the database
+// held them, once per install (audiostore.Backfill). The api calls it at
+// start, in the background.
+func (s *Server) BackfillSounds(ctx context.Context) {
+	if s.sounds == nil || s.audioDir == "" {
+		return
+	}
+	added, ran, err := s.sounds.Backfill(ctx, s.audioDir)
+	switch {
+	case err != nil && ctx.Err() == nil:
+		s.log.Error("audio: copying existing sounds to the database failed; gateways can't play the ones not copied. It is retried on the next start", "copied", added, "err", err)
+	case ran && err == nil:
+		s.log.Info("audio: existing sounds copied to the database", "copied", added)
+	}
 }
 
 func (s *Server) handleUploadAudio(w http.ResponseWriter, r *http.Request) {
@@ -203,16 +262,26 @@ func (s *Server) handleUploadAudio(w http.ResponseWriter, r *http.Request) {
 	}
 	filePath := s.audioDir + "/" + t.ID.String() + "/" + fileID.String() + storedExt
 
+	// Stored before the library row exists: a sound listed in the console is
+	// one gateways can play.
+	if err := s.storeSound(r.Context(), diskPath); err != nil {
+		_ = os.Remove(diskPath)
+		s.writeServerError(w, r, http.StatusInternalServerError, "save failed", err)
+		return
+	}
+
 	var a Audio
 	err = s.db.Pool.QueryRow(r.Context(), s.q.CreateAudio,
 		t.ID, name, filePath, format, written).Scan(
 		&a.ID, &a.TenantID, &a.Name, &a.FilePath, &a.Format, &a.SizeBytes, &a.CreatedAt)
 	if isUniqueViolation(err) {
+		s.dropSound(r.Context(), diskPath)
 		_ = os.Remove(diskPath)
 		writeError(w, http.StatusConflict, "a sound with this name already exists")
 		return
 	}
 	if err != nil {
+		s.dropSound(r.Context(), diskPath)
 		_ = os.Remove(diskPath)
 		writeError(w, http.StatusInternalServerError, "save failed")
 		return
@@ -247,7 +316,9 @@ func (s *Server) handleGetAudioFile(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	http.ServeFile(w, r, s.diskPathFor(a.FilePath))
+	disk := s.diskPathFor(a.FilePath)
+	s.restoreSound(r.Context(), a.TenantID, disk)
+	http.ServeFile(w, r, disk)
 }
 
 // handlePreviewAudio streams a sound by its stored file_path (the value held in a
@@ -262,6 +333,7 @@ func (s *Server) handlePreviewAudio(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "not a previewable sound path")
 		return
 	}
+	s.restoreSound(r.Context(), t.ID, disk)
 	if fi, err := os.Stat(disk); err != nil || fi.IsDir() {
 		writeError(w, http.StatusNotFound, "sound not found")
 		return
@@ -278,6 +350,7 @@ func (s *Server) handleDeleteAudio(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "delete failed")
 		return
 	}
+	s.dropSound(r.Context(), s.diskPathFor(a.FilePath))
 	_ = os.Remove(s.diskPathFor(a.FilePath)) // best-effort; the row is the source of truth
 	w.WriteHeader(http.StatusNoContent)
 }

@@ -75,8 +75,13 @@ type Config struct {
 	// TransferMessage resolves the tenant's blind-transfer no-answer prompt. nil →
 	// a failed transfer hangs up the caller silently.
 	TransferMessage TransferMessageResolver
-	// AudioDir is where IVR prompt files (Ogg/Opus) are read from.
+	// AudioDir is the audio folder as stored sound references name it: the
+	// prefix stripped from a reference to get the sound's key. Files are read
+	// through Sounds, never opened here directly.
 	AudioDir string
+	// Sounds is where every prompt, hold music and campaign audio file is read
+	// from. nil → no sound plays.
+	Sounds SoundStore
 	// Tokens burns visitor gateway-call-token jtis single-use (anti-replay),
 	// mirroring the gateway. Required to accept visitor tokens — a visitor token
 	// with no store is rejected (fail-closed). nil → only agent tokens work.
