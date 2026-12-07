@@ -344,6 +344,13 @@ SELECT data FROM audio_files WHERE path = $1 AND (tenant_id = $2 OR tenant_id IS
 -- name: delete-audio-file
 DELETE FROM audio_files WHERE path = $1 AND tenant_id IS NOT DISTINCT FROM $2::uuid;
 
+-- name: one-time-task-done
+-- System-wide, like schema_migrations: one_time_tasks belongs to no tenant.
+SELECT EXISTS (SELECT 1 FROM one_time_tasks WHERE name = $1);
+
+-- name: mark-one-time-task-done
+INSERT INTO one_time_tasks (name) VALUES ($1) ON CONFLICT (name) DO NOTHING;
+
 -- name: count-active-agent-calls
 -- Live calls currently connected to an agent (answered + an agent stamped, not
 -- yet ended) — powers the dashboard "on call" stat. Same 4 h started_at window

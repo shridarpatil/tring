@@ -13,3 +13,12 @@ CREATE TABLE audio_files (
     size_bytes BIGINT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- Jobs the api runs once per install, recorded so they don't run again. The
+-- first is 'audio-files-backfill': copying the sounds that were in audio_dir
+-- before audio_files existed. Delete a row to make its job run again on the
+-- next start. A system table like schema_migrations: it belongs to no tenant.
+CREATE TABLE one_time_tasks (
+    name    TEXT PRIMARY KEY,
+    done_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);

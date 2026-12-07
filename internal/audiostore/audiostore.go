@@ -113,8 +113,8 @@ func (s *Store) Delete(ctx context.Context, dir, absPath string) error {
 // Sync stores every sound under dir that isn't stored yet and returns how many
 // it added: the files of an install that predates the table, and any whose Put
 // failed. It looks only where sounds live (tenant folders and the TTS cache)
-// and passes over half-written and oversized files, so it can run on every
-// start.
+// and passes over half-written and oversized files, and it is safe to run
+// again after one that was cut short (Backfill).
 func (s *Store) Sync(ctx context.Context, dir string) (int, error) {
 	tops, err := os.ReadDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -172,6 +172,32 @@ func (s *Store) Sync(ctx context.Context, dir string) (int, error) {
 		}
 	}
 	return added, nil
+}
+
+// backfillTask names the one-time copy of the sounds that were in the audio
+// directory before the table existed (one_time_tasks).
+const backfillTask = "audio-files-backfill"
+
+// Backfill runs Sync once per install: the first time it completes it is
+// recorded, and later calls do nothing (ran false). A run that fails or is
+// cut short isn't recorded, so the next start tries again; what it already
+// stored is skipped. Every sound written after the upgrade is stored as it is
+// written (Put), which is why once is enough.
+func (s *Store) Backfill(ctx context.Context, dir string) (added int, ran bool, err error) {
+	var done bool
+	if err := s.db.Pool.QueryRow(ctx, s.q.OneTimeTaskDone, backfillTask).Scan(&done); err != nil {
+		return 0, false, fmt.Errorf("audiostore: %w", err)
+	}
+	if done {
+		return 0, false, nil
+	}
+	if added, err = s.Sync(ctx, dir); err != nil {
+		return added, true, err
+	}
+	if _, err := s.db.Pool.Exec(ctx, s.q.MarkOneTimeTaskDone, backfillTask); err != nil {
+		return added, true, fmt.Errorf("audiostore: %w", err)
+	}
+	return added, true, nil
 }
 
 // unfinished reports a file the api is still producing or uses as scratch:

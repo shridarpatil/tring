@@ -583,6 +583,11 @@ func (s *Server) campaignAudio(ctx context.Context, tenant uuid.UUID, source str
 		_ = os.Remove(dest)
 		return "", err
 	}
+	if err = s.storeSound(ctx, dest); err != nil {
+		_ = os.Remove(dest)
+		s.log.Error("campaign: prepared audio not stored", "err", err)
+		return "", errors.New("prepared audio could not be saved; try again")
+	}
 	return dest, nil
 }
 func checkCampaignAudio(path string, maxSeconds int) error {

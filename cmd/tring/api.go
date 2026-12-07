@@ -40,6 +40,7 @@ type apiRole struct {
 	campaignDone chan struct{}
 	gwSyncDone   chan struct{}
 	queueDone    chan struct{} // inbound queue work; nil without Redis
+	soundsDone   chan struct{} // one-time copy of existing sounds to the database
 }
 
 // openDB migrates, connects and runs first-boot bootstrap: what both the api
@@ -166,6 +167,11 @@ func startAPI(d *deps, o options) (*apiRole, error) {
 	go func() { defer close(a.campaignDone); apiSrv.StartCampaignWorker(ctx) }()
 	a.gwSyncDone = make(chan struct{})
 	go func() { defer close(a.gwSyncDone); apiSrv.StartGatewaySync(ctx) }()
+	// Gateways play sounds from the database, not from audio_dir. Sounds from
+	// before that are copied over once; in the background, so a large library
+	// doesn't hold up the listener.
+	a.soundsDone = make(chan struct{})
+	go func() { defer close(a.soundsDone); apiSrv.BackfillSounds(ctx) }()
 
 	// The inbound queue's FreeSWITCH side: queue parked calls, mark the ones
 	// whose caller hangs up as missed, bridge pulled calls to their gateway.
@@ -257,6 +263,9 @@ func (a *apiRole) close() {
 	}
 	if a.queueDone != nil {
 		<-a.queueDone
+	}
+	if a.soundsDone != nil {
+		<-a.soundsDone
 	}
 	a.hub.Close()
 	a.db.Close()
