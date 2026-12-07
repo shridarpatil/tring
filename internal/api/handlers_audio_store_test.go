@@ -272,3 +272,63 @@ func TestBackfillSoundsRetriesAfterFailure(t *testing.T) {
 		t.Fatal("the retried backfill did not copy the sound and record itself")
 	}
 }
+
+// With the audio folder emptied (or on a box that never held the files), the
+// api still previews a sound and prepares campaign audio from it: the file
+// comes back from the database.
+func TestEmptiedAudioFolderIsRestoredFromDatabase(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg required")
+	}
+	f := dbtest.Setup(t)
+	s := NewServer(Config{DB: f.DB, JWTSecret: "test-secret", GatewayPublicURL: "http://gw.test", AudioDir: t.TempDir()})
+	rec := uploadSound(t, s, f, "greeting")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("upload: %d %s", rec.Code, rec.Body)
+	}
+	var a Audio
+	if err := json.Unmarshal(rec.Body.Bytes(), &a); err != nil {
+		t.Fatal(err)
+	}
+	want, err := os.ReadFile(s.diskPathFor(a.FilePath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	empty := func() {
+		t.Helper()
+		if err := os.RemoveAll(filepath.Join(s.audioDir, f.TenantID.String())); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	empty()
+	rec = httptest.NewRecorder()
+	s.Router().ServeHTTP(rec, authedRequest(t, s, f, http.MethodGet, "/v1/audio/"+a.ID.String()+"/file", ""))
+	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), want) {
+		t.Fatalf("library download after emptying: %d, %d bytes, want %d", rec.Code, rec.Body.Len(), len(want))
+	}
+
+	empty()
+	rec = httptest.NewRecorder()
+	s.Router().ServeHTTP(rec, authedRequest(t, s, f, http.MethodGet, "/v1/audio/preview?path="+a.FilePath, ""))
+	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), want) {
+		t.Fatalf("preview after emptying: %d, %d bytes, want %d", rec.Code, rec.Body.Len(), len(want))
+	}
+
+	empty()
+	if _, err := s.campaignAudio(context.Background(), f.TenantID, a.FilePath, 30); err != nil {
+		t.Fatalf("campaign audio after emptying: %v", err)
+	}
+
+	// A sound that was deleted stays gone.
+	rec = httptest.NewRecorder()
+	s.Router().ServeHTTP(rec, authedRequest(t, s, f, http.MethodDelete, "/v1/audio/"+a.ID.String(), ""))
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("delete: %d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	s.Router().ServeHTTP(rec, authedRequest(t, s, f, http.MethodGet, "/v1/audio/preview?path="+a.FilePath, ""))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("preview of a deleted sound: %d, want 404", rec.Code)
+	}
+}

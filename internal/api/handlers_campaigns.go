@@ -565,6 +565,7 @@ func (s *Server) campaignAudio(ctx context.Context, tenant uuid.UUID, source str
 	if err != nil {
 		return "", errors.New("audio must belong to this tenant")
 	}
+	s.restoreSound(ctx, tenant, source)
 	if _, err = os.Stat(source); err != nil {
 		return "", errors.New("audio file is missing")
 	}

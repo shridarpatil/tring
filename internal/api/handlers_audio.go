@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/shridarpatil/tring/internal/audiopath"
+	"github.com/shridarpatil/tring/internal/audiostore"
 )
 
 // ---- Audio library ------------------------------------------------------
@@ -113,6 +114,27 @@ func (s *Server) storeSound(ctx context.Context, absPath string) error {
 		return nil
 	}
 	return s.sounds.Put(ctx, s.audioDir, absPath)
+}
+
+// restoreSound puts a sound back under audioDir from the database when its
+// file is not there, so the folder is only a local copy: the api can preview
+// and re-encode a sound on a box that never held the file, or after the folder
+// was emptied. Best-effort; the caller's own open reports a sound that is
+// really gone.
+func (s *Server) restoreSound(ctx context.Context, tenant uuid.UUID, absPath string) {
+	if s.sounds == nil {
+		return
+	}
+	if _, err := os.Stat(absPath); err == nil {
+		return
+	}
+	key, err := audiopath.Key(s.audioDir, tenant, absPath)
+	if err != nil {
+		return
+	}
+	if _, err := s.sounds.Fetch(ctx, s.audioDir, tenant, key); err != nil && !errors.Is(err, audiostore.ErrNotFound) {
+		s.log.Warn("audio: sound not restored from the database", "file", key, "err", err)
+	}
 }
 
 // dropSound removes a sound's stored copy. Best-effort: a row left behind is
@@ -294,7 +316,9 @@ func (s *Server) handleGetAudioFile(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	http.ServeFile(w, r, s.diskPathFor(a.FilePath))
+	disk := s.diskPathFor(a.FilePath)
+	s.restoreSound(r.Context(), a.TenantID, disk)
+	http.ServeFile(w, r, disk)
 }
 
 // handlePreviewAudio streams a sound by its stored file_path (the value held in a
@@ -309,6 +333,7 @@ func (s *Server) handlePreviewAudio(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "not a previewable sound path")
 		return
 	}
+	s.restoreSound(r.Context(), t.ID, disk)
 	if fi, err := os.Stat(disk); err != nil || fi.IsDir() {
 		writeError(w, http.StatusNotFound, "sound not found")
 		return
