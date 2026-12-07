@@ -63,6 +63,42 @@ func Resolve(dir string, tenant uuid.UUID, ref string) (string, error) {
 	return path, nil
 }
 
+// Key maps ref to its path relative to dir ("<tenant>/<uuid>.ogg",
+// "tts/<hash>.ogg"), the name a sound is stored under (internal/audiostore).
+// It applies the same rule as Resolve, ErrForbidden outside the tenant's
+// folder and the TTS cache, and touches no file.
+func Key(dir string, tenant uuid.UUID, ref string) (string, error) {
+	if dir == "" || tenant == uuid.Nil || ref == "" || IsStream(ref) {
+		return "", ErrForbidden
+	}
+	rel := filepath.Clean("/" + strings.TrimPrefix(ref, dir))
+	if !allowed(rel, tenant) {
+		return "", ErrForbidden
+	}
+	return strings.TrimPrefix(filepath.ToSlash(rel), "/"), nil
+}
+
+// Owner returns the tenant whose folder key sits in, or uuid.Nil for a file in
+// the shared TTS cache. Anything else, including a key that isn't a clean
+// relative path to a file, is ErrForbidden.
+func Owner(key string) (uuid.UUID, error) {
+	if key == "" || !filepath.IsLocal(filepath.FromSlash(key)) || filepath.ToSlash(filepath.Clean(filepath.FromSlash(key))) != key {
+		return uuid.Nil, ErrForbidden
+	}
+	top, rest, _ := strings.Cut(key, "/")
+	if rest == "" {
+		return uuid.Nil, ErrForbidden
+	}
+	if top == TTSDir {
+		return uuid.Nil, nil
+	}
+	tenant, err := uuid.Parse(top)
+	if err != nil || tenant == uuid.Nil || tenant.String() != top {
+		return uuid.Nil, ErrForbidden
+	}
+	return tenant, nil
+}
+
 // allowed reports whether rel (a cleaned, "/"-rooted path inside the audio
 // directory) sits in the tenant's folder or the TTS cache. A bare folder with
 // nothing under it is not a file.

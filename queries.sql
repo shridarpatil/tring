@@ -321,6 +321,29 @@ FROM audio_assets WHERE id = $1 AND tenant_id = $2;
 -- name: delete-audio
 DELETE FROM audio_assets WHERE id = $1 AND tenant_id = $2;
 
+-- ===========================================================================
+-- audio files (the bytes behind every sound; internal/audiostore)
+-- ===========================================================================
+
+-- name: put-audio-file
+-- Stores a file once: files are never rewritten in place, so an existing row
+-- is left alone. $2 is NULL for shared tts/ files; a tenant that no longer
+-- exists stores nothing.
+INSERT INTO audio_files (path, tenant_id, data, size_bytes)
+SELECT $1, $2::uuid, $3, $4
+WHERE $2::uuid IS NULL OR EXISTS (SELECT 1 FROM tenants WHERE id = $2::uuid)
+ON CONFLICT (path) DO NOTHING;
+
+-- name: audio-file-exists
+SELECT EXISTS (SELECT 1 FROM audio_files WHERE path = $1 AND tenant_id IS NOT DISTINCT FROM $2::uuid);
+
+-- name: get-audio-file
+-- A tenant reads its own files and the shared tts/ ones (tenant_id NULL).
+SELECT data FROM audio_files WHERE path = $1 AND (tenant_id = $2 OR tenant_id IS NULL);
+
+-- name: delete-audio-file
+DELETE FROM audio_files WHERE path = $1 AND tenant_id IS NOT DISTINCT FROM $2::uuid;
+
 -- name: count-active-agent-calls
 -- Live calls currently connected to an agent (answered + an agent stamped, not
 -- yet ended) — powers the dashboard "on call" stat. Same 4 h started_at window
