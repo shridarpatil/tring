@@ -142,6 +142,17 @@ async function addMember() {
   }
 }
 
+// A manager sees this team's calls and members from their own page. Any number
+// of members can be managers.
+async function setManager(m: TeamMember, v: boolean) {
+  try {
+    await api.put<void>(`/v1/my-teams/${encodeURIComponent(String(route.params.name))}/members/${m.agent_id}/manager`, { is_manager: v });
+    members.value = members.value.map((x) => (x.agent_id === m.agent_id ? { ...x, is_manager: v } : x));
+  } catch (e) {
+    toast.error(errMessage(e, "could not change manager"));
+  }
+}
+
 async function removeMember(m: TeamMember) {
   try {
     await api.del<void>(`${teamPath.value}/agents/${m.agent_id}`);
@@ -293,6 +304,12 @@ watch(() => route.params.name, load, { immediate: true });
                   </Badge>
                 </td>
                 <td>
+                  <label class="hstack gap-2" title="Managers see this team's calls and can add or remove members">
+                    <input type="checkbox" :checked="m.is_manager" @change="setManager(m, ($event.target as HTMLInputElement).checked)" />
+                    Manager
+                  </label>
+                </td>
+                <td>
                   <div class="hstack row-actions">
                     <template v-if="ordered">
                       <IconButton title="Move up" size="sm" :disabled="i === 0 || moving" @click="move(i, -1)">
@@ -312,7 +329,7 @@ watch(() => route.params.name, load, { immediate: true });
                 </td>
               </tr>
               <tr v-if="!members.length">
-                <td colspan="5" class="align-center text-lighter">No members yet. Add an agent below.</td>
+                <td colspan="6" class="align-center text-lighter">No members yet. Add an agent below.</td>
               </tr>
             </tbody>
           </table>
