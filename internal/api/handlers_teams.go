@@ -82,6 +82,7 @@ type TeamMember struct {
 	DisplayName string    `json:"display_name,omitempty"`
 	Available   bool      `json:"available_for_calls"`
 	Position    int       `json:"position"`
+	IsManager   bool      `json:"is_manager"` // manages this team (its calls and members)
 }
 
 type createTeamRequest struct {
@@ -433,7 +434,7 @@ func (s *Server) listTeamMembers(r *http.Request, tenantID uuid.UUID, name strin
 	members := []TeamMember{}
 	for rows.Next() {
 		var m TeamMember
-		if err := rows.Scan(&m.AgentID, &m.SipUsername, &m.DisplayName, &m.Available, &m.Position); err != nil {
+		if err := rows.Scan(&m.AgentID, &m.SipUsername, &m.DisplayName, &m.Available, &m.Position, &m.IsManager); err != nil {
 			return nil, err
 		}
 		members = append(members, m)

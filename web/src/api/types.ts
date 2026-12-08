@@ -100,6 +100,7 @@ export interface TeamMember {
   display_name?: string;
   available_for_calls: boolean;
   position: number;
+  is_manager: boolean;
 }
 
 // Live count of callers waiting in each team's queue (GET /v1/queues).

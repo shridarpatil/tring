@@ -89,7 +89,7 @@ DELETE FROM teams WHERE tenant_id = $1 AND name = $2;
 
 -- name: list-team-agents
 -- Members of a team with their membership position, for the console editor.
-SELECT a.id, a.sip_username, COALESCE(a.display_name, ''), a.available_for_calls, ta.position
+SELECT a.id, a.sip_username, COALESCE(a.display_name, ''), a.available_for_calls, ta.position, ta.is_manager
 FROM team_agents ta JOIN users a ON a.id = ta.agent_id
 WHERE ta.tenant_id = $1 AND ta.team_name = $2
 ORDER BY ta.position, a.sip_username;
