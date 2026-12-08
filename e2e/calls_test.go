@@ -169,3 +169,41 @@ func TestConnectAgentHearsCustomer(t *testing.T) {
 	// 2026-11-02); a check that fails here would only re-find it.
 	checkHearsCustomer(t, "agent's phone", waitArrivals(t, agentPhone.Got, customer.AnsweredAt(), 2*time.Second), 8000, 0)
 }
+
+// GotoFlow is a flow whose entry jumps straight to another flow.
+func GotoFlow(flowID string) any {
+	return map[string]any{
+		"version":    2,
+		"entry_node": "start",
+		"nodes": []map[string]any{
+			{"id": "start", "type": "start", "config": map[string]any{}},
+			{"id": "jump", "type": "goto_flow", "config": map[string]any{"flow_id": flowID}},
+		},
+		"edges": []map[string]string{{"from": "start", "to": "jump", "condition": "default"}},
+	}
+}
+
+// A call whose flow reaches a Go to flow node carries on in the linked flow:
+// here that flow rings agent one, who then talks to the customer. The call
+// used to be hung up at the node.
+func TestInboundGotoFlowReachesLinkedFlow(t *testing.T) {
+	live(t, func(t *testing.T) error {
+		f := seed(t)
+		did := "918" + runID + "7"
+		linked := f.api.CreateFlow(uniq("linked"), TransferFlow(map[string]string{"agent_sip": f.a1Sip}))
+		f.api.CreateNumber(did, "inbound", "", f.api.CreateFlow(uniq("goto"), GotoFlow(linked)))
+		a1 := NewAgent(t, f.api, f.a1, f.a1Sip, FreqAgent1)
+		customer := TheCarrier(t).Dial(env("TRING_E2E_FS_EXTERNAL", ""), did, FreqCustomer)
+		defer customer.Hangup()
+		room, _, _ := a1.WaitIncoming(15 * time.Second)
+		if err := a1.Join(room); err != nil {
+			return err
+		}
+		from := a1.JoinedAt().Add(500 * time.Millisecond)
+		checkHearsCustomer(t, "agent", waitArrivals(t, a1.Got(), from, 2*time.Second), a1.Rate(), a1.Step())
+		if fq, ok := Hears(Between(customer.Got.Since(from), from, from.Add(2*time.Second)), 8000, Freqs); !ok || fq != FreqAgent1 {
+			t.Errorf("customer hears %v (clear tone: %v), want agent one's %v Hz", fq, ok, FreqAgent1)
+		}
+		return nil
+	})
+}
