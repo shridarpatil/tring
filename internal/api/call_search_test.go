@@ -20,7 +20,8 @@ func TestCallSearch(t *testing.T) {
 		{"15693408-4339", "15693408-4339", "156934084339"},
 		{"3F2B9A1C", "3f2b9a1c", ""}, // call id prefix, case-insensitive
 		{"3f2b9a1c-0000-4000", "3f2b9a1c-0000-4000", ""},
-		{"ab%_cd", "abcd", ""}, // no LIKE wildcards from the user
+		{"ab%_cd", "", ""}, // no LIKE wildcards from the user
+		{"asha", "", ""},   // a name is not an id, whatever hex letters it has
 	}
 	for _, c := range cases {
 		id, digits := callSearch(c.in)
@@ -42,6 +43,16 @@ func TestListCallsSearch(t *testing.T) {
 		VALUES ($1, 'outbound', 'ringing', '919811111111', '+919822222222', 'leg-b') RETURNING id`, f.TenantID).Scan(&otherCall); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
+	var webCall string
+	if err := f.DB.Pool.QueryRow(ctx, `INSERT INTO calls (tenant_id, direction, status, from_number, to_number, leg_id, client_ref, source)
+		VALUES ($1, 'inbound', 'ended', 'CRM-Lead_42', 'Support', 'leg-c', 'CRM-Lead_42', 'web') RETURNING id`, f.TenantID).Scan(&webCall); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	var guestCall string
+	if err := f.DB.Pool.QueryRow(ctx, `INSERT INTO calls (tenant_id, direction, status, from_number, to_number, leg_id, source)
+		VALUES ($1, 'inbound', 'ended', 'Web visitor (name: Asha)', 'Support', 'leg-e', 'web') RETURNING id`, f.TenantID).Scan(&guestCall); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
 	s := newTestServer(f)
 	list := func(query string) (ids []string, total int, code int) {
 		rec := httptest.NewRecorder()
@@ -61,7 +72,12 @@ func TestListCallsSearch(t *testing.T) {
 		name, query string
 		want        []string
 	}{
-		{"all", "", []string{otherCall, phoneCall}},
+		{"all", "", []string{guestCall, webCall, otherCall, phoneCall}},
+		{"visitor name", "&q=asha", []string{guestCall}},
+		{"client ref", "&q=CRM-Lead_42", []string{webCall}},
+		{"client ref part, any case", "&q=lead_4", []string{webCall}},
+		{"client ref wildcard is literal", "&q=CRM%25", nil},
+		{"text matching nothing is empty, not everything", "&q=xyz", nil},
 		{"bare 10-digit number", "&q=9800000001", []string{phoneCall}},
 		{"formatted with +91", "&q=%2B91%2098000-00001", []string{phoneCall}},
 		{"national 0 prefix", "&q=09811111111", []string{otherCall}},
