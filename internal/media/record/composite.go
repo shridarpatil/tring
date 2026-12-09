@@ -60,7 +60,10 @@ func ComposeVideo(ctx context.Context, out string, audio []Track, video []VideoT
 		if err := os.WriteFile(path, data, 0600); err != nil {
 			return err
 		}
-		args = append(args, "-loop", "1", "-framerate", videoFPS, "-i", path)
+		// Read once, not with -loop 1: looping decodes the PNG again for every
+		// output frame, about a fifth of the whole compose's CPU. tpad below
+		// repeats the one decoded picture instead.
+		args = append(args, "-framerate", videoFPS, "-i", path)
 	}
 	var videos []VideoTrack
 	var audios []Track
@@ -72,7 +75,10 @@ func ComposeVideo(ctx context.Context, out string, audio []Track, video []VideoT
 			// frames buffered in it (~0.5s of video vanishes before the switch).
 			// scale and pad re-fit every frame (eval=frame), so everything after
 			// them sees a fixed panel size and the rebuild is never needed.
-			args = append(args, "-reinit_filter", "0", "-i", v.Path)
+			// One decoder thread per camera: the default is one per host CPU,
+			// so the compose would spread over a bigger box instead of staying
+			// a predictable size.
+			args = append(args, "-threads", "1", "-reinit_filter", "0", "-i", v.Path)
 		}
 	}
 	for _, a := range audio {
@@ -82,7 +88,11 @@ func ComposeVideo(ctx context.Context, out string, audio []Track, video []VideoT
 		}
 	}
 	var fc strings.Builder
-	fmt.Fprintf(&fc, "[0:v]trim=duration=%s,setpts=PTS-STARTPTS[left0];[1:v]trim=duration=%s,setpts=PTS-STARTPTS[right0];", total, total)
+	// Each placeholder is one picture held for the whole call. Converting it
+	// to the output pixel format first means that happens once, not per frame.
+	for i, label := range []string{"left0", "right0"} {
+		fmt.Fprintf(&fc, "[%d:v]format=yuv420p,tpad=stop_mode=clone:stop_duration=%s,trim=duration=%s,setpts=PTS-STARTPTS[%s];", i, total, total, label)
+	}
 	left, right := "left0", "right0"
 	for i, v := range videos {
 		if v.Duration <= 0 {
@@ -117,7 +127,9 @@ func ComposeVideo(ctx context.Context, out string, audio []Track, video []VideoT
 	fmt.Fprintf(&fc, "%samix=inputs=%d:duration=first:normalize=0[a]", labels, len(audios)+1)
 	args = append(args, "-filter_complex", fc.String(), "-map", "[v]", "-map", "[a]")
 	args = append(args, encoder...)
-	args = append(args, "-threads", "2", "-c:a", "aac", "-ar", strconv.Itoa(rate), "-b:a", "128k", "-movflags", "+faststart", "-t", total, out)
+	// One encoder thread: a second one made the compose ~35% faster but cost
+	// ~25% more CPU in total, and nothing waits on a finished recording.
+	args = append(args, "-threads", "1", "-c:a", "aac", "-ar", strconv.Itoa(rate), "-b:a", "128k", "-movflags", "+faststart", "-t", total, out)
 	if b, err := runLowPriority(ffmpegCmd(ctx, args...)); err != nil {
 		return fmt.Errorf("ffmpeg compose video: %w: %s", err, b)
 	}
