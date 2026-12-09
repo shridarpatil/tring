@@ -37,6 +37,12 @@ type statsOverview struct {
 // statsOverview computes the dashboard "today so far" aggregates. The endpoint
 // and the SSE recompute share it.
 func (s *Server) statsOverview(ctx context.Context, tenantID uuid.UUID) (statsOverview, error) {
+	return s.statsOverviewFor(ctx, tenantID, nil)
+}
+
+// statsOverviewFor is statsOverview limited to the calls and queue stints of
+// teams (a team manager's dashboard); nil teams means the whole tenant.
+func (s *Server) statsOverviewFor(ctx context.Context, tenantID uuid.UUID, teams []string) (statsOverview, error) {
 	var (
 		total     int
 		answered  int
@@ -45,7 +51,7 @@ func (s *Server) statsOverview(ctx context.Context, tenantID uuid.UUID) (statsOv
 		avgWait   float64
 		avgTalk   float64
 	)
-	if err := s.db.Pool.QueryRow(ctx, s.q.StatsToday, tenantID).Scan(&total, &answered, &abandoned, &failed, &avgWait, &avgTalk); err != nil {
+	if err := s.db.Pool.QueryRow(ctx, s.q.StatsToday, tenantID, teams).Scan(&total, &answered, &abandoned, &failed, &avgWait, &avgTalk); err != nil {
 		return statsOverview{}, err
 	}
 	out := statsOverview{
@@ -60,11 +66,11 @@ func (s *Server) statsOverview(ctx context.Context, tenantID uuid.UUID) (statsOv
 		out.AnsweredPct = int(math.Round(float64(answered) / float64(total) * 100))
 	}
 	var avgQueue float64
-	if err := s.db.Pool.QueryRow(ctx, s.q.StatsQueueToday, tenantID).Scan(&out.SLABreachesToday, &avgQueue); err != nil {
+	if err := s.db.Pool.QueryRow(ctx, s.q.StatsQueueToday, tenantID, teams).Scan(&out.SLABreachesToday, &avgQueue); err != nil {
 		return statsOverview{}, err
 	}
 	out.AvgQueueWaitSeconds = int(math.Round(avgQueue))
-	rows, err := s.db.Pool.Query(ctx, s.q.StatsHourly, tenantID)
+	rows, err := s.db.Pool.Query(ctx, s.q.StatsHourly, tenantID, teams)
 	if err != nil {
 		return statsOverview{}, err
 	}

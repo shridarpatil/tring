@@ -41,7 +41,7 @@ func TestStatsTodayAvgTalk(t *testing.T) {
 
 	var total, answered, abandoned, failed int
 	var avgWait, avgTalk float64
-	if err := f.DB.Pool.QueryRow(ctx, s.q.StatsToday, f.TenantID).Scan(&total, &answered, &abandoned, &failed, &avgWait, &avgTalk); err != nil {
+	if err := f.DB.Pool.QueryRow(ctx, s.q.StatsToday, f.TenantID, []string(nil)).Scan(&total, &answered, &abandoned, &failed, &avgWait, &avgTalk); err != nil {
 		t.Fatalf("stats: %v", err)
 	}
 	if want := 39.0; math.Abs(avgTalk-want) > 0.01 { // (48 + 30) / 2

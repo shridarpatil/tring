@@ -54,7 +54,8 @@ func (s *Server) handleMeDashboard(w http.ResponseWriter, r *http.Request) {
 // manager sees the teams they manage; a plain agent the teams they belong to.
 // Live calls are the caller's own plus, for a manager, their managed teams'
 // calls: a plain agent never receives another caller's number. Trend stats are
-// the caller's own calls; queue figures cover the included teams.
+// the managed teams' calls for a manager (who may take none themselves) and
+// the caller's own for a plain agent; queue figures cover the included teams.
 func (s *Server) scopedDashboardSnapshot(ctx context.Context, t *Tenant, p *Principal, withStats bool) (meDashboard, error) {
 	teams := p.Teams
 	if len(p.ManagedTeams) > 0 {
@@ -87,7 +88,12 @@ func (s *Server) scopedDashboardSnapshot(ctx context.Context, t *Tenant, p *Prin
 		}
 	}
 	if withStats {
-		st, err := s.personalStats(ctx, t.ID, p.UserID, teams)
+		var st statsOverview
+		if len(p.ManagedTeams) > 0 {
+			st, err = s.statsOverviewFor(ctx, t.ID, teams)
+		} else {
+			st, err = s.personalStats(ctx, t.ID, p.UserID, teams)
+		}
 		if err != nil {
 			return snap, err
 		}
@@ -170,7 +176,7 @@ func (s *Server) personalStats(ctx context.Context, tenantID, userID uuid.UUID, 
 	if total > 0 {
 		out.AnsweredPct = int(math.Round(float64(took) / float64(total) * 100))
 	}
-	if err := s.db.Pool.QueryRow(ctx, s.q.StatsQueueTodayTeams, tenantID, teams).
+	if err := s.db.Pool.QueryRow(ctx, s.q.StatsQueueToday, tenantID, teams).
 		Scan(&out.SLABreachesToday, &avgQueue); err != nil {
 		return statsOverview{}, err
 	}

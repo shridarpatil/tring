@@ -362,7 +362,9 @@ WHERE tenant_id = $1 AND status = 'answered' AND agent_id IS NOT NULL
 
 -- name: stats-today
 -- Running "today so far" totals for the cockpit: calls started today, answered,
--- abandoned, failed, plus average wait (time-to-answer) and talk time. Day
+-- abandoned, failed, plus average wait (time-to-answer) and talk time. $2 limits
+-- it to the calls of those teams (a team manager's dashboard; same rule as
+-- call-in-teams: last rung via one, or queued in one); NULL = the whole tenant. Day
 -- boundary is server-local midnight (date_trunc on now()). avgs are NULL with no
 -- qualifying calls — the handler coalesces to 0.
 --   abandoned = the call was transferred to a team/agent (an ivr_path "transfer"
@@ -394,8 +396,11 @@ SELECT
   COALESCE(avg(EXTRACT(EPOCH FROM (ended_at - COALESCE(answered_at, started_at))))
              FILTER (WHERE ended_at IS NOT NULL
                        AND (answered_at IS NOT NULL OR (direction = 'outbound' AND status <> 'failed'))), 0)::float8
-FROM calls
-WHERE tenant_id = $1 AND started_at >= date_trunc('day', now());
+FROM calls c
+WHERE c.tenant_id = $1 AND c.started_at >= date_trunc('day', now())
+  AND ($2::text[] IS NULL OR (c.team = ANY($2::text[])
+       OR EXISTS (SELECT 1 FROM queue_stints s
+                  WHERE s.tenant_id = $1 AND s.call_id = c.id AND s.team = ANY($2::text[]))));
 
 -- name: stats-hourly
 -- Calls per hour for the last 12h for the trend chart, ALWAYS 12 rows (gaps
@@ -405,6 +410,7 @@ WHERE tenant_id = $1 AND started_at >= date_trunc('day', now());
 -- nothing to mismatch. (The previous handler truncated buckets in UTC and matched
 -- by unix epoch, which zeroed the whole chart on any fractional-offset session zone
 -- like IST +5:30, where local hour starts fall at :30 past the UTC hour.)
+-- $2 limits calls and breaches to those teams, as in stats-today; NULL = all.
 SELECT g.hour, COALESCE(c.n, 0), COALESCE(b.n, 0)
 FROM generate_series(
        date_trunc('hour', now()) - interval '11 hours',
@@ -412,15 +418,19 @@ FROM generate_series(
        interval '1 hour'
      ) AS g(hour)
 LEFT JOIN (
-  SELECT date_trunc('hour', started_at) AS hour, count(*) AS n
-  FROM calls
-  WHERE tenant_id = $1 AND started_at >= date_trunc('hour', now()) - interval '11 hours'
+  SELECT date_trunc('hour', c.started_at) AS hour, count(*) AS n
+  FROM calls c
+  WHERE c.tenant_id = $1 AND c.started_at >= date_trunc('hour', now()) - interval '11 hours'
+    AND ($2::text[] IS NULL OR (c.team = ANY($2::text[])
+       OR EXISTS (SELECT 1 FROM queue_stints s
+                  WHERE s.tenant_id = $1 AND s.call_id = c.id AND s.team = ANY($2::text[]))))
   GROUP BY 1
 ) c ON c.hour = g.hour
 LEFT JOIN (
   SELECT date_trunc('hour', enqueued_at) AS hour, count(*) AS n
   FROM queue_stints
   WHERE tenant_id = $1 AND enqueued_at >= date_trunc('hour', now()) - interval '11 hours'
+    AND ($2::text[] IS NULL OR team = ANY($2::text[]))
     AND sla_seconds > 0
     AND EXTRACT(EPOCH FROM (COALESCE(ended_at, now()) - enqueued_at)) > sla_seconds
   GROUP BY 1
@@ -431,14 +441,16 @@ ORDER BY g.hour;
 -- Today's SLA breaches and average queue wait from queue_stints (a stint is
 -- one caller's time in one team queue). Breach = sla_seconds > 0 and the stint
 -- (open ones measured to now) outlasted it, whatever the outcome. Avg wait is
--- over answered stints only; 0 when none.
+-- over answered stints only; 0 when none. $2 limits it to those teams' stints;
+-- NULL = the whole tenant.
 SELECT
   count(*) FILTER (WHERE sla_seconds > 0
                      AND EXTRACT(EPOCH FROM (COALESCE(ended_at, now()) - enqueued_at)) > sla_seconds),
   COALESCE(avg(EXTRACT(EPOCH FROM (COALESCE(ended_at, now()) - enqueued_at)))
              FILTER (WHERE outcome = 'answered'), 0)::float8
 FROM queue_stints
-WHERE tenant_id = $1 AND enqueued_at >= date_trunc('day', now());
+WHERE tenant_id = $1 AND enqueued_at >= date_trunc('day', now())
+  AND ($2::text[] IS NULL OR team = ANY($2::text[]));
 
 -- ===========================================================================
 -- calls
@@ -1191,16 +1203,6 @@ FROM (
   WHERE c.tenant_id = $1 AND c.started_at >= date_trunc('day', now())
     AND (c.agent_id = $2 OR c.id IN (SELECT call_id FROM ev))
 ) m;
-
--- name: stats-queue-today-teams
--- stats-queue-today limited to the teams in $2.
-SELECT
-  count(*) FILTER (WHERE sla_seconds > 0
-                     AND EXTRACT(EPOCH FROM (COALESCE(ended_at, now()) - enqueued_at)) > sla_seconds),
-  COALESCE(avg(EXTRACT(EPOCH FROM (COALESCE(ended_at, now()) - enqueued_at)))
-             FILTER (WHERE outcome = 'answered'), 0)::float8
-FROM queue_stints
-WHERE tenant_id = $1 AND team = ANY($2::text[]) AND enqueued_at >= date_trunc('day', now());
 
 -- name: stats-me-hourly
 -- stats-hourly for one user ($2): their calls (as in stats-me-today) per hour
