@@ -87,7 +87,7 @@ func TestWrapUpQueries(t *testing.T) {
 	}
 
 	list := func(disp, tag string) int {
-		rows, err := pool.Query(ctx, q.ListCalls, f.TenantID, 10, 0, "", "", "", disp, tag)
+		rows, err := pool.Query(ctx, q.ListCalls, f.TenantID, 10, 0, "", "", "", disp, tag, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -149,7 +149,7 @@ func TestCallCarriesAgentSIP(t *testing.T) {
 	}
 
 	// The list selects share Scan's column order: one of them must agree too.
-	rows, err := pool.Query(ctx, q.ListCalls, f.TenantID, 10, 0, "", "", "", "", "")
+	rows, err := pool.Query(ctx, q.ListCalls, f.TenantID, 10, 0, "", "", "", "", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
