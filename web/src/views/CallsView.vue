@@ -10,8 +10,9 @@ import { Button, Select, CallsTable, Modal, TextField, Pagination, CallDetailMod
 import { toCallDetail, toFullLog } from "../lib/callDetail";
 
 const statusFilter = ref("");
-// Search box: a call id (or its first characters) or a phone number in any
-// format. Debounced so typing doesn't fire a request per keystroke.
+// Search box: a call id (or its first characters), a phone number in any
+// format, or a web call's client ref or visitor name. Debounced so typing doesn't fire a
+// request per keystroke.
 const search = ref("");
 const searchQuery = ref("");
 let searchTimer: ReturnType<typeof setTimeout> | undefined;
@@ -171,9 +172,9 @@ async function connect() {
       <TextField
         v-model="search"
         type="search"
-        placeholder="Search call ID or phone number"
-        aria-label="Search calls by call ID or phone number"
-        style="min-width: 18rem"
+        placeholder="Search call ID, phone number or client ref"
+        aria-label="Search calls by call ID, phone number or client ref"
+        style="min-width: 22rem"
       />
       <span class="text-light">Status</span>
       <Select v-model="statusFilter" :options="statusOptions" />

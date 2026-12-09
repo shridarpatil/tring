@@ -203,7 +203,7 @@ List calls, newest first.
 | Param | Description |
 |---|---|
 | `status` | Only calls with this status: `ringing`, `answered`, `ended` or `failed`. |
-| `q` | Search. Digits (with any `+`, spaces, dashes or brackets) match the **caller or called number** in any format: `9800000001`, `+91 98000-00001` and `09800000001` all find a call stored as `+919800000001`. Anything else is a **call ID** (or FreeSWITCH leg ID), matched from the start, so a shortened ID works. |
+| `q` | Search. Digits (with any `+`, spaces, dashes or brackets) match the **caller or called number** in any format: `9800000001`, `+91 98000-00001` and `09800000001` all find a call stored as `+919800000001`. Anything else is a **call ID** (or FreeSWITCH leg ID), matched from the start, so a shortened ID works. Any text also matches a web call's caller (its **`client_ref`**, or the visitor's name when it has none) anywhere inside it, ignoring case. |
 | `active` | `true` returns only in-progress calls (`ringing` or `answered`, not ended), **oldest first**, up to 100, unpaginated. `page`, `limit` and `status` are ignored. |
 | `disposition_id` | Only calls with this disposition. A malformed ID matches nothing. |
 | `tag_id` | Only calls carrying this tag. A malformed ID matches nothing. |

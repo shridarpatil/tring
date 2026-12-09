@@ -575,8 +575,11 @@ WHERE c.id = $1 AND c.tenant_id = $2;
 -- One query for every filter combination (no string building): '' disables a
 -- filter. $4 status (compared as text, so an unknown value matches nothing
 -- instead of failing the enum cast); $5 call-id prefix (calls.id or leg_id);
--- $6 phone digits, matched inside from/to with formatting stripped. A search
--- sets $5, $6 or both (an all-digit id prefix); a call matching either is found.
+-- $6 phone digits, matched inside from/to with formatting stripped; $9 the
+-- lowercased search text, matched anywhere inside from_number (on a web call
+-- that is the client_ref, or the visitor's name when there is none; strpos,
+-- so no LIKE wildcards from the user). A
+-- search sets $9 plus $5, $6 or both; a call matching any of them is found.
 -- $7 disposition id and $8 tag id ('' = off; the handler passes only valid
 -- uuids) narrow to wrapped-up calls, compared as uuid so the indexes apply.
 SELECT c.id, c.tenant_id, c.direction::text, c.status::text, c.from_number, c.to_number,
@@ -589,10 +592,11 @@ FROM calls c LEFT JOIN users a ON a.id = c.agent_id
 LEFT JOIN dispositions d ON d.id = c.disposition_id AND d.tenant_id = c.tenant_id
 WHERE c.tenant_id = $1
   AND ($4 = '' OR c.status::text = $4)
-  AND (($5 = '' AND $6 = '')
+  AND (($5 = '' AND $6 = '' AND $9 = '')
        OR ($5 <> '' AND (c.id::text LIKE $5 || '%' OR c.leg_id LIKE $5 || '%'))
        OR ($6 <> '' AND (regexp_replace(c.from_number, '[^0-9]', '', 'g') LIKE '%' || $6 || '%'
-                      OR regexp_replace(c.to_number,   '[^0-9]', '', 'g') LIKE '%' || $6 || '%')))
+                      OR regexp_replace(c.to_number,   '[^0-9]', '', 'g') LIKE '%' || $6 || '%'))
+       OR ($9 <> '' AND strpos(lower(c.from_number), $9) > 0))
   AND ($7 = '' OR c.disposition_id = NULLIF($7, '')::uuid)
   AND ($8 = '' OR EXISTS (SELECT 1 FROM call_tag_links l
                           WHERE l.tenant_id = c.tenant_id AND l.call_id = c.id AND l.tag_id = NULLIF($8, '')::uuid))
@@ -631,14 +635,15 @@ ORDER BY c.started_at ASC LIMIT 100;
 
 -- name: count-calls
 -- Same filters as list-calls: $2 status, $3 call-id prefix, $4 phone digits,
--- $5 disposition id, $6 tag id.
+-- $5 disposition id, $6 tag id, $7 from_number text.
 SELECT count(*) FROM calls c
 WHERE c.tenant_id = $1
   AND ($2 = '' OR c.status::text = $2)
-  AND (($3 = '' AND $4 = '')
+  AND (($3 = '' AND $4 = '' AND $7 = '')
        OR ($3 <> '' AND (c.id::text LIKE $3 || '%' OR c.leg_id LIKE $3 || '%'))
        OR ($4 <> '' AND (regexp_replace(c.from_number, '[^0-9]', '', 'g') LIKE '%' || $4 || '%'
-                      OR regexp_replace(c.to_number,   '[^0-9]', '', 'g') LIKE '%' || $4 || '%')))
+                      OR regexp_replace(c.to_number,   '[^0-9]', '', 'g') LIKE '%' || $4 || '%'))
+       OR ($7 <> '' AND strpos(lower(c.from_number), $7) > 0))
   AND ($5 = '' OR c.disposition_id = NULLIF($5, '')::uuid)
   AND ($6 = '' OR EXISTS (SELECT 1 FROM call_tag_links l
                           WHERE l.tenant_id = c.tenant_id AND l.call_id = c.id AND l.tag_id = NULLIF($6, '')::uuid));

@@ -495,6 +495,10 @@ func (s *Server) handleListCalls(w http.ResponseWriter, r *http.Request) {
 
 	// One parameterised query pair for every filter combination ('' = off).
 	idPrefix, digits := callSearch(r.URL.Query().Get("q"))
+	// The same text also searches from_number as typed, ignoring case: a web
+	// call has no number there but its client_ref (a CRM id can look like
+	// anything) or the visitor's name.
+	ref := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
 	// disposition_id / tag_id narrow to wrapped-up calls; a malformed id matches
 	// nothing rather than failing. The queries compare uuids (so the indexes
 	// apply), so a malformed id never reaches them.
@@ -504,8 +508,8 @@ func (s *Server) handleListCalls(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, pageEnvelope{Items: []Call{}, Total: 0, Limit: limit, Offset: offset})
 		return
 	}
-	countQuery, countArgs := s.q.CountCalls, []interface{}{t.ID, status, idPrefix, digits, dispID, tagID}
-	listQuery, listArgs := s.q.ListCalls, []interface{}{t.ID, limit, offset, status, idPrefix, digits, dispID, tagID}
+	countQuery, countArgs := s.q.CountCalls, []interface{}{t.ID, status, idPrefix, digits, dispID, tagID, ref}
+	listQuery, listArgs := s.q.ListCalls, []interface{}{t.ID, limit, offset, status, idPrefix, digits, dispID, tagID, ref}
 
 	var total int
 	if err := s.db.Pool.QueryRow(r.Context(), countQuery, countArgs...).Scan(&total); err != nil {
@@ -554,8 +558,11 @@ func uuidFilter(v string) (string, bool) {
 // prefix. Input made only of phone characters (digits, space, + - ( ) .) is a
 // number: formatting is stripped and a national leading 0 dropped, so
 // "09741…", "+91 97410-…" and "9741…" all match a stored "+91…"/"91…".
-// Anything else is a call id (calls.id or the leg id), matched as a prefix
-// so a shortened id works. Digits and hyphens alone, at least as long as a
+// Other input made only of id characters (hex digits, hyphens) is a call id
+// (calls.id or the leg id), matched as a prefix so a shortened id works.
+// Anything else is neither (a name or client ref, which the handler matches
+// as text): picking the hex letters out of "asha" would find every call whose
+// id starts with "aa". Digits and hyphens alone, at least as long as a
 // UUID's first block, could be either (an id like "15693408-…"), so both are
 // returned and a call matching either is found.
 func callSearch(q string) (idPrefix, digits string) {
@@ -564,14 +571,12 @@ func callSearch(q string) (idPrefix, digits string) {
 		return "", ""
 	}
 	if strings.Trim(q, "0123456789 +-().") != "" {
-		// Keep only id characters: no LIKE wildcards (% _) from the user.
-		var id strings.Builder
-		for _, r := range strings.ToLower(q) {
-			if (r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || r == '-' {
-				id.WriteRune(r)
-			}
+		// Only id characters, so no LIKE wildcards (% _) from the user.
+		id := strings.ToLower(q)
+		if strings.Trim(id, "0123456789abcdef-") != "" {
+			return "", ""
 		}
-		return id.String(), ""
+		return id, ""
 	}
 	var b strings.Builder
 	for _, r := range q {
