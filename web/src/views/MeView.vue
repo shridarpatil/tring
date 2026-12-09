@@ -42,7 +42,8 @@ function teamLink(t: QueueDepth) {
       <EmptyState :icon="UsersRound" title="You are not on any team." hint="Ask an admin to add you to one." />
     </div>
 
-    <!-- Personal scope: the trend strip's unanswered count is the user's missed calls. -->
+    <!-- A plain agent's trend strip is their own calls, so its unanswered count is
+         "Missed"; a manager's covers their teams, as the tenant-wide one does. -->
     <DashboardBoard
       :calls="calls"
       :agents="agents"
@@ -52,7 +53,7 @@ function teamLink(t: QueueDepth) {
       :show-alerts="scope !== 'own'"
       :can-supervise="canSupervise"
       :team-link="teamLink"
-      :abandoned-label="scope === 'all' ? undefined : 'Missed'"
+      :abandoned-label="scope === 'own' ? 'Missed' : undefined"
     />
   </div>
 </template>

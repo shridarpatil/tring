@@ -154,6 +154,25 @@ func TestMeDashboardManagerScope(t *testing.T) {
 	}
 	own := insertTeamCall(t, f, dir, m, "")
 
+	// Earlier today: a team A call z answered, one nobody on A picked up, and
+	// a team B call that is not m's to count.
+	setTeam := func(call uuid.UUID, team string) {
+		t.Helper()
+		if _, err := f.DB.Pool.Exec(context.Background(),
+			`UPDATE calls SET team = $3 WHERE tenant_id = $1 AND id = $2`, f.TenantID, call, team); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setTeam(seedCall(t, f, z, true, todayAt), "A")
+	lost := seedCall(t, f, uuid.Nil, false, todayAt)
+	setTeam(lost, "A")
+	if _, err := f.DB.Pool.Exec(context.Background(),
+		`UPDATE calls SET ivr_path = '[{"node_type":"transfer"}]' WHERE tenant_id = $1 AND id = $2`,
+		f.TenantID, lost); err != nil {
+		t.Fatal(err)
+	}
+	setTeam(seedCall(t, f, z, true, todayAt), "B")
+
 	snap := getMeDashboard(t, s, tokenFor(t, s, f, m, "m@example.com", "agent"))
 
 	if got := snapCallIDs(snap); !sameIDs(got, []uuid.UUID{callA, queued, own}) {
@@ -164,6 +183,23 @@ func TestMeDashboardManagerScope(t *testing.T) {
 	}
 	if got := snapAgentIDs(snap); !sameIDs(got, []uuid.UUID{m, z}) {
 		t.Fatalf("agents = %v, want m and z", got)
+	}
+
+	// The trend strip covers the managed team's calls, not only the manager's
+	// own: A's two live ones above, the one z answered and the abandoned one.
+	st := snap.Stats
+	if st.CallsToday != 4 || st.AnsweredPct != 75 || st.AbandonedToday != 1 {
+		t.Fatalf("stats = %+v, want 4 calls, 75%% answered, 1 abandoned", st)
+	}
+	if st.AvgTalkSeconds != 60 {
+		t.Fatalf("avg talk = %d, want 60 (z's ended call)", st.AvgTalkSeconds)
+	}
+	hourly := 0
+	for _, h := range st.Hourly {
+		hourly += h.Count
+	}
+	if len(st.Hourly) != 12 || hourly < 2 {
+		t.Fatalf("hourly = %+v, want 12 buckets holding the team's live calls", st.Hourly)
 	}
 }
 
