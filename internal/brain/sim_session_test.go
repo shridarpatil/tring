@@ -1,6 +1,7 @@
 package brain
 
 import (
+	"context"
 	"encoding/json"
 	"strconv"
 	"strings"
@@ -38,7 +39,7 @@ const interactiveMenuFlow = `{
 
 func TestSessionStartPausesAtFirstMenu(t *testing.T) {
 	m := NewSimManager()
-	snap, err := m.Start(simOwner, []byte(interactiveMenuFlow), SimInput{})
+	snap, err := m.Start(context.Background(), simOwner, "", []byte(interactiveMenuFlow), SimInput{})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -56,8 +57,8 @@ func TestSessionStartPausesAtFirstMenu(t *testing.T) {
 
 func TestSessionInputAdvancesToTerminal(t *testing.T) {
 	m := NewSimManager()
-	snap, _ := m.Start(simOwner, []byte(interactiveMenuFlow), SimInput{})
-	snap, err := m.Input(simOwner, snap.SessionID, "1")
+	snap, _ := m.Start(context.Background(), simOwner, "", []byte(interactiveMenuFlow), SimInput{})
+	snap, err := m.Input(context.Background(), simOwner, snap.SessionID, "1")
 	if err != nil {
 		t.Fatalf("Input: %v", err)
 	}
@@ -71,7 +72,7 @@ func TestSessionInputAdvancesToTerminal(t *testing.T) {
 
 func TestSessionUnknownIDReturns404Style(t *testing.T) {
 	m := NewSimManager()
-	_, err := m.Input(simOwner, "00000000-0000-0000-0000-000000000000", "1")
+	_, err := m.Input(context.Background(), simOwner, "00000000-0000-0000-0000-000000000000", "1")
 	if err == nil {
 		t.Errorf("expected error for unknown session id; got nil")
 	}
@@ -95,16 +96,16 @@ const interactiveTwoMenus = `{
 
 func TestSessionPausesBetweenSuccessiveMenus(t *testing.T) {
 	m := NewSimManager()
-	snap, _ := m.Start(simOwner, []byte(interactiveTwoMenus), SimInput{})
+	snap, _ := m.Start(context.Background(), simOwner, "", []byte(interactiveTwoMenus), SimInput{})
 	if snap.AwaitingNode == nil || snap.AwaitingNode.NodeID != "m1" {
 		t.Fatalf("first pause should be m1, got %+v", snap.AwaitingNode)
 	}
-	snap, _ = m.Input(simOwner, snap.SessionID, "1")
+	snap, _ = m.Input(context.Background(), simOwner, snap.SessionID, "1")
 	if snap.AwaitingNode == nil || snap.AwaitingNode.NodeID != "m2" {
 		t.Fatalf("after m1 we should pause at m2, got status=%s awaiting=%+v",
 			snap.Status, snap.AwaitingNode)
 	}
-	snap, _ = m.Input(simOwner, snap.SessionID, "2")
+	snap, _ = m.Input(context.Background(), simOwner, snap.SessionID, "2")
 	if snap.Status != StatusEnded {
 		t.Errorf("after m2 should end; got %s", snap.Status)
 	}
@@ -115,16 +116,16 @@ var simOwner = uuid.MustParse("11111111-1111-1111-1111-111111111111")
 
 func TestSessionInputFromAnotherTenantIsNotFound(t *testing.T) {
 	m := NewSimManager()
-	snap, err := m.Start(simOwner, []byte(interactiveMenuFlow), SimInput{})
+	snap, err := m.Start(context.Background(), simOwner, "", []byte(interactiveMenuFlow), SimInput{})
 	if err != nil {
 		t.Fatalf("start: %v", err)
 	}
 	other := uuid.MustParse("22222222-2222-2222-2222-222222222222")
-	if _, err := m.Input(other, snap.SessionID, "1"); err == nil {
+	if _, err := m.Input(context.Background(), other, snap.SessionID, "1"); err == nil {
 		t.Fatal("another tenant drove the session; want session not found")
 	}
 	// The owner's session is untouched and still waiting for input.
-	got, err := m.Input(simOwner, snap.SessionID, "1")
+	got, err := m.Input(context.Background(), simOwner, snap.SessionID, "1")
 	if err != nil || len(got.Steps) <= len(snap.Steps) {
 		t.Fatalf("owner input after foreign attempt: err=%v steps %d→%d", err, len(snap.Steps), len(got.Steps))
 	}
@@ -150,7 +151,7 @@ const interactiveGatherLoop = `{
 // a fatal runtime error that takes down the whole process.
 func TestSessionConcurrentInputsDoNotRace(t *testing.T) {
 	m := NewSimManager()
-	snap, err := m.Start(simOwner, []byte(interactiveGatherLoop), SimInput{})
+	snap, err := m.Start(context.Background(), simOwner, "", []byte(interactiveGatherLoop), SimInput{})
 	if err != nil {
 		t.Fatalf("start: %v", err)
 	}
@@ -160,7 +161,7 @@ func TestSessionConcurrentInputsDoNotRace(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for j := range 20 {
-				got, err := m.Input(simOwner, snap.SessionID, strconv.Itoa(i*100+j+1))
+				got, err := m.Input(context.Background(), simOwner, snap.SessionID, strconv.Itoa(i*100+j+1))
 				if err != nil {
 					t.Error(err)
 					return
@@ -179,12 +180,12 @@ func TestSessionConcurrentInputsDoNotRace(t *testing.T) {
 // (staying paused on the menu) until max_retries is used up.
 func TestSessionMenuRepromptsOnInvalidDigit(t *testing.T) {
 	m := NewSimManager()
-	snap, _ := m.Start(simOwner, []byte(interactiveMenuFlow), SimInput{})
-	snap, _ = m.Input(simOwner, snap.SessionID, "9")
+	snap, _ := m.Start(context.Background(), simOwner, "", []byte(interactiveMenuFlow), SimInput{})
+	snap, _ = m.Input(context.Background(), simOwner, snap.SessionID, "9")
 	if snap.Status != StatusAwaitingDTMF || snap.AwaitingNode == nil || snap.AwaitingNode.NodeID != "m" {
 		t.Fatalf("after an invalid digit: status %s, awaiting %+v; want re-prompted at the menu", snap.Status, snap.AwaitingNode)
 	}
-	snap, _ = m.Input(simOwner, snap.SessionID, "1")
+	snap, _ = m.Input(context.Background(), simOwner, snap.SessionID, "1")
 	if snap.Status != StatusEnded || snap.EndedAt != "sales" {
 		t.Fatalf("valid digit after a retry: status %s ended_at %q, want ended at sales", snap.Status, snap.EndedAt)
 	}
@@ -193,9 +194,9 @@ func TestSessionMenuRepromptsOnInvalidDigit(t *testing.T) {
 // Invalid on every attempt (1 + max_retries) takes max_retries.
 func TestSessionMenuMaxRetries(t *testing.T) {
 	m := NewSimManager()
-	snap, _ := m.Start(simOwner, []byte(interactiveMenuFlow), SimInput{})
+	snap, _ := m.Start(context.Background(), simOwner, "", []byte(interactiveMenuFlow), SimInput{})
 	for i := 0; i < 4; i++ {
-		snap, _ = m.Input(simOwner, snap.SessionID, "9")
+		snap, _ = m.Input(context.Background(), simOwner, snap.SessionID, "9")
 	}
 	last := snap.Steps[len(snap.Steps)-1]
 	if last.NodeID != "m" || last.Outcome != "max_retries" {
@@ -209,8 +210,8 @@ func TestSessionMenuRepromptShowsInvalidMessage(t *testing.T) {
 	flow := strings.Replace(interactiveMenuFlow, `"greeting_text":"Press 1 for sales, 2 for support",`,
 		`"greeting_text":"Press 1 for sales, 2 for support","invalid_text":"Sorry, that's not an option.",`, 1)
 	m := NewSimManager()
-	snap, _ := m.Start(simOwner, []byte(flow), SimInput{})
-	snap, _ = m.Input(simOwner, snap.SessionID, "9")
+	snap, _ := m.Start(context.Background(), simOwner, "", []byte(flow), SimInput{})
+	snap, _ = m.Input(context.Background(), simOwner, snap.SessionID, "9")
 	if snap.AwaitingNode == nil || !strings.HasPrefix(snap.AwaitingNode.Prompt, "Sorry, that's not an option.") {
 		t.Fatalf("re-prompt = %+v, want the invalid-input message first", snap.AwaitingNode)
 	}

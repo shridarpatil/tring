@@ -129,6 +129,24 @@ type envelope struct {
 	Data       interface{} `json:"data"`
 }
 
+// IVRNodeData is ivr.node's data: the call record (the object GET /v1/calls/{id}
+// returns; nil marshals as null) and the step that finished. One builder so a
+// live call (gateway) and the flow simulator (api) send the same shape.
+func IVRNodeData(call any, flowID, nodeID, nodeType, label, outcome, dtmf string, vars map[string]string) map[string]any {
+	return map[string]any{
+		"call": call,
+		"node": map[string]any{
+			"flow_id": flowID,
+			"id":      nodeID,
+			"type":    nodeType,
+			"label":   label,
+			"outcome": outcome,
+			"dtmf":    dtmf,
+			"vars":    vars,
+		},
+	}
+}
+
 // hook is one webhook as the notifier needs it (also the cached form).
 // Headers stays sealed in the cache and is opened per send.
 type hook struct {

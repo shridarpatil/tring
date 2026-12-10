@@ -19,6 +19,8 @@ All management routes take a tenant API key with the `full` scope, or a console 
 | `call.wrapped_up` | A call's wrap-up is closed: the agent saved, or the timer ran out. Also on every [outcome edit](/tring/api-reference/dispositions-and-tags/#patch-v1callsidwrap-up). Never sent for calls that ran no flow. | The flow's **Call events** |
 | `campaign.attempt.finished` | A campaign attempt reaches its final outcome. See [Campaigns](/tring/api-reference/campaigns/#results) for the payload. | The campaign's `webhook_id` |
 
+A flow test with [`notify_webhooks`](/tring/api-reference/flows/#post-v1flowsidsimulate) on sends `ivr.node` too, with `"call": null` and `"simulated": true` in `data`; check that flag if a test must not count as a call.
+
 A disabled or deleted webhook is skipped silently. Call and node events are sent in the background, so they never delay the call. One flow sends all its call events to one webhook, so handle them in one endpoint and ignore event types you don't use.
 
 :::caution

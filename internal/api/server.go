@@ -254,7 +254,7 @@ func NewServer(cfg Config) *Server {
 		iceServers:        buildICEServers(cfg),
 		turnURL:           cfg.TURNURL,
 		turnSecret:        cfg.TURNSecret,
-		simManager:        brain.NewSimManager(),
+		simManager:        newSimManager(cfg),
 		hub:               cfg.Hub,
 		events:            cfg.Events,
 		trustedProxies:    cfg.TrustedProxies,
@@ -782,4 +782,17 @@ func corsMiddleware(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// newSimManager builds the flow simulator with what it may really reach when
+// an operator turns it on in the Test panel: an SSRF-guarded client for
+// http_callback requests (the per-node timeout comes from the simulator, as on
+// a call) and the webhook sender.
+func newSimManager(cfg Config) *brain.SimManager {
+	m := brain.NewSimManager()
+	var hooks brain.SimWebhooks
+	if cfg.Webhooks != nil {
+		hooks = cfg.Webhooks
+	}
+	return m.WithEffects(safehttp.NewClient(cfg.OutboundAllow, 0), hooks)
 }

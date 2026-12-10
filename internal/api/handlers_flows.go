@@ -503,7 +503,7 @@ func (s *Server) handleSimulateFlow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	result, err := brain.SimulateFlow(defJSON, input)
+	result, err := s.simManager.Simulate(r.Context(), t.ID, id.String(), defJSON, input)
 	if err != nil {
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
 		return
@@ -540,7 +540,7 @@ func (s *Server) handleSimulateStart(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "query failed")
 		return
 	}
-	snap, err := s.simManager.Start(t.ID, defJSON, input)
+	snap, err := s.simManager.Start(r.Context(), t.ID, id.String(), defJSON, input)
 	if err != nil {
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
 		return
@@ -561,7 +561,7 @@ func (s *Server) handleSimulateInput(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	snap, err := s.simManager.Input(t.ID, sid, body.DTMF)
+	snap, err := s.simManager.Input(r.Context(), t.ID, sid, body.DTMF)
 	if err != nil {
 		writeError(w, http.StatusNotFound, err.Error())
 		return

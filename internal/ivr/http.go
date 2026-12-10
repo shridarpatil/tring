@@ -17,6 +17,16 @@ const httpRespBodyCap = 1 << 20 // 1 MiB
 // no allowlist (the per-node timeout comes from the caller's ctx).
 var defaultHTTPClient = safehttp.NewClient(nil, 0)
 
+// HTTPResult is what an http_callback request came to. Status is the response
+// code (0 when no response arrived) and Err says why a request never got one;
+// both are for traces and logs, the walk only follows Outcome.
+type HTTPResult struct {
+	Outcome string            // "http:2xx" or "http:non2xx"
+	Stash   map[string]string // top-level fields of a 2xx JSON object body
+	Status  int
+	Err     string
+}
+
 // RunHTTPCallback performs an http_callback node's request — templating {{vars}}
 // into the URL + body — and returns the branch outcome plus, on a 2xx with a
 // JSON object body, the top-level fields stringified (for the caller to stash
@@ -26,12 +36,22 @@ var defaultHTTPClient = safehttp.NewClient(nil, 0)
 // tenant-controlled, so client must be a safehttp client (nil → one with no
 // private-range allowlist).
 func RunHTTPCallback(ctx context.Context, n *Node, vars map[string]string, client *http.Client) (outcome string, stash map[string]string, err error) {
+	res := DoHTTPCallback(ctx, n, vars, client)
+	return res.Outcome, res.Stash, nil
+}
+
+// DoHTTPCallback is RunHTTPCallback that also reports the response status or
+// the reason there was none, for the flow simulator's trace.
+func DoHTTPCallback(ctx context.Context, n *Node, vars map[string]string, client *http.Client) HTTPResult {
+	failed := func(status int, why string) HTTPResult {
+		return HTTPResult{Outcome: "http:non2xx", Status: status, Err: why}
+	}
 	if client == nil {
 		client = defaultHTTPClient
 	}
 	url := SubstituteVars(StringFromConfig(n.Config, "url"), vars)
 	if url == "" {
-		return "http:non2xx", nil, nil
+		return failed(0, "no URL")
 	}
 	method := strings.ToUpper(StringFromConfig(n.Config, "method"))
 	if method == "" {
@@ -45,7 +65,7 @@ func RunHTTPCallback(ctx context.Context, n *Node, vars map[string]string, clien
 	}
 	req, reqErr := http.NewRequestWithContext(ctx, method, url, body)
 	if reqErr != nil {
-		return "http:non2xx", nil, nil
+		return failed(0, reqErr.Error())
 	}
 	if bodyTmpl != "" {
 		req.Header.Set("Content-Type", "application/json")
@@ -56,20 +76,21 @@ func RunHTTPCallback(ctx context.Context, n *Node, vars map[string]string, clien
 
 	resp, doErr := client.Do(req)
 	if doErr != nil {
-		return "http:non2xx", nil, nil
+		return failed(0, doErr.Error())
 	}
 	defer resp.Body.Close()
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, httpRespBodyCap))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "http:non2xx", nil, nil
+		return failed(resp.StatusCode, "")
 	}
 
+	res := HTTPResult{Outcome: "http:2xx", Status: resp.StatusCode}
 	var obj map[string]any
 	if json.Unmarshal(respBody, &obj) == nil {
-		stash = make(map[string]string, len(obj))
+		res.Stash = make(map[string]string, len(obj))
 		for k, v := range obj {
-			stash[k] = StringifyJSON(v)
+			res.Stash[k] = StringifyJSON(v)
 		}
 	}
-	return "http:2xx", stash, nil
+	return res
 }

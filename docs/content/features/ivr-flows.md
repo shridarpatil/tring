@@ -249,7 +249,17 @@ See [Sounds and hold music](/tring/features/sounds-and-hold-music/#text-to-speec
 
 ## Test panel (simulator)
 
-The editor's **Test** panel walks the saved flow without placing a call. Nothing is played, dialed or requested.
+The editor's **Test** panel walks the saved flow without placing a call. No one is dialed. Three switches decide what the test really does:
+
+| Switch | Default | On | Off |
+|---|---|---|---|
+| **Make real API calls** | on | HTTP callback nodes send their request (same URL, headers, body and timeout as a call) and branch on the response. A 2xx JSON response sets variables as on a call, and the trace shows the status and the variables set. | No request is sent; every callback takes `http:2xx`. |
+| **Send notify webhooks** | off | Each node with a **Notify webhook** sends `ivr.node`, with `"call": null` and `"simulated": true`. | No webhook is sent. |
+| **Play audio** | on | Prompts play in your browser in order, and each step with audio gets a play button. | Silent. |
+
+:::caution
+With real API calls on, a test does whatever your endpoint does: a `POST` that creates a record creates one on every run. The flow's **Call events** webhook (`call.answered`, `call.ended`, …) is never sent by a test, because no call exists.
+:::
 
 1. Enter a caller number (optional; defaults to `+10000000000`) and start.
 2. The walk pauses at each Menu and Gather and shows the prompt. Type digits to continue.
@@ -257,11 +267,11 @@ The editor's **Test** panel walks the saved flow without placing a call. Nothing
 
 The simulator follows the flow exactly as a live call does: menus re-prompt on invalid digits (showing the invalid-input message), gathers stop at their terminator and digit limit, and an outcome with no edge ends the flow there (the trace flags it, so wire outcomes explicitly). What it can't do is simulated:
 
-- HTTP callbacks are not sent; they take `http:2xx` unless forced to `http:non2xx`.
+- With real API calls off, HTTP callbacks are not sent; they take `http:2xx` (over the API, `http_outcome` can force `http:non2xx`).
 - Transfers take `completed` unless forced to `no_answer` or `queue_timeout` (which falls back to `no_answer` unless the node wires a `queue_timeout` edge).
 - Timing nodes use the current time unless a time is supplied.
 
-The same simulator is available over the API as a one-shot run (`POST /v1/flows/{id}/simulate` with `caller`, `dtmf[]`, `vars`, `now`, `transfer_outcome`, `http_outcome`) and as an interactive session (`POST /v1/flows/{id}/simulate/start`, then `POST /v1/flows/simulate/sessions/{sid}/input` with `{"dtmf": "1"}`). Idle sessions expire after 10 minutes. See the [Flows API](/tring/api-reference/flows/).
+The same simulator is available over the API as a one-shot run (`POST /v1/flows/{id}/simulate` with `caller`, `dtmf[]`, `vars`, `now`, `transfer_outcome`, `http_outcome`, `real_http`, `notify_webhooks`) and as an interactive session (`POST /v1/flows/{id}/simulate/start`, then `POST /v1/flows/simulate/sessions/{sid}/input` with `{"dtmf": "1"}`). Idle sessions expire after 10 minutes. See the [Flows API](/tring/api-reference/flows/).
 
 ## Full example
 
