@@ -20,6 +20,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/shridarpatil/tring/internal/ivr"
 )
 
@@ -52,6 +54,15 @@ type SimInput struct {
 	// both paths — e.g. wiring the success branch to a priority Transfer and the
 	// failure branch to a normal one. Empty/"http:2xx" = success; "http:non2xx".
 	HTTPOutcome string `json:"http_outcome,omitempty"`
+
+	// RealHTTP makes http_callback nodes send their request for real (same
+	// templating, timeout and SSRF guard as a live call) and branch on the
+	// response; HTTPOutcome is then ignored. Off = no request is made.
+	RealHTTP bool `json:"real_http,omitempty"`
+
+	// NotifyWebhooks sends each node's "Notify webhook" (ivr.node) as a live
+	// call would, marked "simulated": true. Off = no webhook goes out.
+	NotifyWebhooks bool `json:"notify_webhooks,omitempty"`
 }
 
 // transferOutcome returns the outcome a simulated Transfer node should take:
@@ -90,7 +101,16 @@ type SimResult struct {
 // flows.definition) and walks it with the supplied input. Errors only
 // happen for un-parseable JSON or a missing entry_node; a runtime walk
 // problem populates SimResult.Error and still returns the partial trace.
+// It is the pure simulator: no request or webhook is ever sent, whatever the
+// input asks (SimManager.Simulate is the one with real effects).
 func SimulateFlow(defJSON []byte, in SimInput) (*SimResult, error) {
+	in.RealHTTP, in.NotifyWebhooks = false, false
+	return (*SimManager)(nil).Simulate(context.Background(), uuid.Nil, "", defJSON, in)
+}
+
+// Simulate is SimulateFlow for tenant's flow flowID, honouring the input's
+// RealHTTP and NotifyWebhooks with the manager's client and webhook sender.
+func (m *SimManager) Simulate(ctx context.Context, tenant uuid.UUID, flowID string, defJSON []byte, in SimInput) (*SimResult, error) {
 	var flow ivrFlowData
 	if err := json.Unmarshal(defJSON, &flow); err != nil {
 		return nil, fmt.Errorf("parse flow: %w", err)
@@ -98,10 +118,14 @@ func SimulateFlow(defJSON []byte, in SimInput) (*SimResult, error) {
 	if flow.EntryNode == "" {
 		return nil, fmt.Errorf("flow has no entry node")
 	}
-	return simulate(&flow, in), nil
+	fx := &simEffects{forced: httpOutcome(in)}
+	if m != nil {
+		fx = m.newEffects(tenant, flowID, in)
+	}
+	return simulate(ctx, &flow, in, fx), nil
 }
 
-func simulate(flow *ivrFlowData, in SimInput) *SimResult {
+func simulate(ctx context.Context, flow *ivrFlowData, in SimInput, fx *simEffects) *SimResult {
 	res := &SimResult{
 		Steps: []SimStep{},
 		Vars:  map[string]string{},
@@ -119,13 +143,14 @@ func simulate(flow *ivrFlowData, in SimInput) *SimResult {
 	// The same walker a live call uses (ivr.Walk): edge matching, the depth
 	// limit and the Transfer outcome rules can't drift from the runtime. Only
 	// the node effects are simulated (simDriver).
-	d := &simDriver{in: &in, vars: res.Vars}
+	seedCallVars(res.Vars, in.Caller)
+	d := &simDriver{in: &in, vars: res.Vars, fx: fx}
 	for _, k := range in.DTMF {
 		for _, r := range k {
 			d.keys = append(d.keys, string(r)) // one keypress per digit, as a phone sends them
 		}
 	}
-	path, err := ivr.Walk(context.Background(), flow, flow.EntryNode, d)
+	path, err := ivr.Walk(ctx, flow, flow.EntryNode, d)
 	if path != nil {
 		res.Steps = path
 	}
@@ -164,6 +189,21 @@ type simDriver struct {
 	in   *SimInput
 	keys []string // remaining keypresses, one digit each
 	vars map[string]string
+	fx   *simEffects
+}
+
+// seedCallVars gives a simulated call the variable every live call starts
+// with, so a {{caller}} in a callback URL or body resolves as it would.
+func seedCallVars(vars map[string]string, caller string) {
+	if _, ok := vars["caller"]; !ok {
+		vars["caller"] = caller
+	}
+}
+
+// StepDone (ivr.Walk's step hook) sends the finished node's webhook when the
+// operator turned webhooks on.
+func (d *simDriver) StepDone(_ context.Context, n *ivrNode, st ivr.Step) {
+	d.fx.nodeDone(n, st.Outcome, st.DTMFInput, d.vars)
 }
 
 var _ ivr.CallDriver = (*simDriver)(nil)
@@ -246,17 +286,16 @@ func (d *simDriver) Gather(_ context.Context, n *ivrNode) (ivr.NodeResult, error
 // Transfer can't ring anyone: it takes the operator's forced outcome
 // (completed by default). Walk applies the queue_timeout → no_answer rule.
 func (d *simDriver) Transfer(_ context.Context, n *ivrNode) (ivr.NodeResult, error) {
-	return ivr.NodeResult{Outcome: transferOutcome(*d.in), Action: "transfer", Detail: transferDetail(n.Config)}, nil
+	// A number looked up by an earlier callback ({{number}}) shows resolved.
+	return ivr.NodeResult{Outcome: transferOutcome(*d.in), Action: "transfer", Detail: ivr.SubstituteVars(transferDetail(n.Config), d.vars)}, nil
 }
 
-// HTTPCallback makes no request — it follows the operator's chosen branch so
-// both the success and failure routes can be tested.
-func (d *simDriver) HTTPCallback(_ context.Context, n *ivrNode) (ivr.NodeResult, error) {
-	method := stringFromConfig(n.Config, "method")
-	if method == "" {
-		method = "GET"
-	}
-	return ivr.NodeResult{Outcome: httpOutcome(*d.in), Action: "http_call", Detail: method + " " + stringFromConfig(n.Config, "url")}, nil
+// HTTPCallback sends the node's request when the operator asked for real
+// requests; otherwise it follows the chosen branch so both the success and
+// failure routes can be tested without a backend.
+func (d *simDriver) HTTPCallback(ctx context.Context, n *ivrNode) (ivr.NodeResult, error) {
+	outcome, detail := d.fx.httpCallback(ctx, n, d.vars)
+	return ivr.NodeResult{Outcome: outcome, Action: "http_call", Detail: detail}, nil
 }
 
 // Timing evaluates the schedule against the simulator clock.
@@ -285,7 +324,7 @@ func (d *simDriver) Hangup(context.Context, *ivrNode) (ivr.NodeResult, error) {
 // runTransfer's stepDetail in ivr_executor.go.
 func transferDetail(c map[string]interface{}) string {
 	if number := stringFromConfig(c, "number"); number != "" {
-		return "dial " + number // shown unresolved: the simulator makes no HTTP calls
+		return "dial " + number // the caller substitutes {{vars}} a real callback set
 	}
 	if sip := stringFromConfig(c, "agent_sip"); sip != "" {
 		return sip

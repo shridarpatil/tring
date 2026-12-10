@@ -478,16 +478,18 @@ Run a batch simulation.
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `caller` | string | no | Simulated caller. Default `+10000000000`. Not added to `vars`. |
+| `caller` | string | no | Simulated caller. Default `+10000000000`. Sets the `caller` variable unless `vars` already has one. |
 | `dtmf` | array of strings | no | Keypresses in order, one digit each (an entry like `"123"` counts as three). A `menu` takes one per attempt; a `gather` takes them until its terminator, `max_digits` (or `num_digits`), or the end of the list. When the list runs out, a menu or gather times out. |
 | `vars` | object | no | Starting variables (string values), so you can test a branch without walking the gather that sets them. |
 | `now` | timestamp | no | Clock for `timing` nodes, RFC 3339, for example `2026-10-17T20:30:00+05:30`. Default: the server's current time. |
 | `transfer_outcome` | string | no | Force every transfer's outcome: `no_answer` or `queue_timeout`. Anything else (or empty) is `completed`. |
-| `http_outcome` | string | no | `http:non2xx` forces every callback down its failure branch. Default `http:2xx`. |
+| `http_outcome` | string | no | `http:non2xx` forces every callback down its failure branch. Default `http:2xx`. Ignored when `real_http` is true. |
+| `real_http` | boolean | no | `true` sends each `http_callback` node's request for real (same templating, timeout and address rules as a call) and branches on the response. The step's `detail` then ends with the status (`→ 200`) or `→ failed: <reason>`, and lists the variables a 2xx JSON response set. Default `false`. |
+| `notify_webhooks` | boolean | no | `true` sends `ivr.node` to each finished node's `webhook_id`, with `"call": null` and `"simulated": true` in `data`. Default `false`. |
 
 The batch simulator walks the flow with the same walker a live call uses, so edges, menu retries, gather input and the depth limit behave as they would on a call. What it can't do is simulated:
 
-- Nothing plays, no one rings and no HTTP request is made. Transfers and callbacks take `transfer_outcome` and `http_outcome`.
+- Nothing plays and no one rings. Transfers take `transfer_outcome`. Unless `real_http` is true no HTTP request is made, and callbacks take `http_outcome`. Unless `notify_webhooks` is true no webhook is sent. The flow's call-events webhook is never sent.
 - A `queue_timeout` outcome is reported only if the transfer node wires a `queue_timeout` edge; otherwise it's `no_answer`, as on a live call.
 - `goto_flow` stops the trace with "would jump to flow …".
 
@@ -542,7 +544,7 @@ Start an interactive session. The walk runs until the first `menu` or `gather` (
 
 **Auth:** tenant API key or console session.
 
-**Request body.** Optional. Takes `caller`, `vars` and `now` as in the batch simulator. `dtmf`, `transfer_outcome` and `http_outcome` are ignored: in interactive mode every transfer is `completed` and every callback is `http:2xx`.
+**Request body.** Optional. Takes `caller`, `vars`, `now`, `http_outcome`, `real_http` and `notify_webhooks` as in the batch simulator. `dtmf` and `transfer_outcome` are ignored: in interactive mode every transfer is `completed`.
 
 ```bash
 curl -sS -X POST "$TRING_URL/v1/flows/5c1a7b22-2222-4e3f-8b00-000000000001/simulate/start" \

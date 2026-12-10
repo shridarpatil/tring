@@ -29,9 +29,11 @@ import {
   Clock,
   PhoneOff,
   PlayCircle,
+  Play,
 } from "lucide-vue-next";
 import { Button, IconButton, Toggle } from "../../components/ui";
 import { theme } from "../../lib/theme";
+import { useSoundQueue, playableSound } from "../../composables/useSoundQueue";
 
 // Canvas dot-grid tracks the theme (a dark hex would be harsh on a light pane).
 const bgPattern = computed(() => (theme.state.theme === "dark" ? "#2a323d" : "#d8dce1"));
@@ -76,6 +78,40 @@ const simCaller = ref("+10000000000");
 const simInput = ref("");
 const simError = ref("");
 const simSession = ref<SimSnapshot | null>(null);
+// What the simulation really does. API calls: http_callback nodes send their
+// request and branch on the response (off = no request, the success branch).
+// Webhooks: nodes send their "Notify webhook", marked simulated. Audio: the
+// prompts are played here in the browser, in order, as a caller would hear them.
+const simRealHTTP = ref(true);
+const simNotify = ref(false);
+const simPlayAudio = ref(true);
+const simSound = useSoundQueue();
+
+// The sound a node plays (its audio_file: uploaded, or rendered from its text
+// on save), or "" when it has none.
+function nodeSound(nodeId: string): string {
+  const f = nodes.value.find((n) => n.id === nodeId)?.data?.config?.audio_file;
+  return playableSound(f) ? f : "";
+}
+
+// Plays what the caller hears next: the prompts of the steps this response
+// added, then the prompt of the menu or gather the walk is waiting at. A menu
+// or gather step itself is skipped: its prompt already played while it waited.
+function playNewSounds(prevSteps: number, snap: SimSnapshot) {
+  if (!simPlayAudio.value) return;
+  const queue = snap.steps
+    .slice(prevSteps)
+    .filter((st) => st.node_type !== "menu" && st.node_type !== "gather")
+    .map((st) => nodeSound(st.node_id));
+  if (snap.status === "awaiting_dtmf" && snap.awaiting_node) queue.push(nodeSound(snap.awaiting_node.node_id));
+  const sounds = queue.filter(Boolean);
+  if (sounds.length) simSound.play(sounds);
+  else simSound.stop();
+}
+function closeSimPanel() {
+  simSound.stop();
+  showSimPanel.value = false;
+}
 
 interface SimStep {
   node_id: string;
@@ -106,6 +142,7 @@ async function startSimulation() {
   simError.value = "";
   simSession.value = null;
   simInput.value = "";
+  simSound.stop();
   // Persist the on-canvas edits first so the simulator runs the version
   // the operator can see. Failures during save don't block the run.
   try {
@@ -116,8 +153,9 @@ async function startSimulation() {
   try {
     simSession.value = await api.post<SimSnapshot>(
       `/v1/flows/${flowId.value}/simulate/start`,
-      { caller: simCaller.value || undefined },
+      { caller: simCaller.value || undefined, real_http: simRealHTTP.value, notify_webhooks: simNotify.value },
     );
+    playNewSounds(0, simSession.value);
   } catch (e) {
     simError.value = errMessage(e, "start failed");
   } finally {
@@ -132,12 +170,15 @@ async function sendSimInput() {
   simError.value = "";
   const sid = simSession.value.session_id;
   const dtmf = simInput.value;
+  const prevSteps = simSession.value.steps.length;
   simInput.value = "";
+  simSound.stop(); // a keypress cuts the prompt, as on a call
   try {
     simSession.value = await api.post<SimSnapshot>(
       `/v1/flows/simulate/sessions/${sid}/input`,
       { dtmf },
     );
+    playNewSounds(prevSteps, simSession.value);
   } catch (e) {
     simError.value = errMessage(e, "send failed");
   } finally {
@@ -520,7 +561,7 @@ onMounted(async () => {
       </label>
       <div class="fe-spacer" />
       <span v-if="savedMsg" class="fe-saved-msg">{{ savedMsg }}</span>
-      <Button variant="secondary" size="sm" @click="showSimPanel = !showSimPanel">
+      <Button variant="secondary" size="sm" @click="showSimPanel ? closeSimPanel() : (showSimPanel = true)">
         <PlayCircle :size="16" />
         Test
       </Button>
@@ -587,16 +628,17 @@ onMounted(async () => {
       </aside>
 
       <!-- Simulator panel — opens in place of the properties panel
-           when the operator clicks "Test". POSTs to /v1/flows/{id}/simulate
-           and renders the returned step trace. No FreeSWITCH involved;
-           audio "plays" and HTTP "calls" are recorded as intent only. -->
+           when the operator clicks "Test". Drives an interactive session
+           (/v1/flows/{id}/simulate/start) and renders the step trace. No call
+           is placed: prompts play here in the browser, and API calls and
+           notify webhooks are really sent only when their toggle is on. -->
       <aside v-else class="fe-panel fe-sim-panel">
         <div class="fe-sim-head">
           <div class="hstack gap-2">
             <PlayCircle :size="16" class="fe-sim-head-icon" />
             <span class="fe-sim-head-title">Simulator</span>
           </div>
-          <button type="button" class="ghost small" @click="showSimPanel = false">Close</button>
+          <button type="button" class="ghost small" @click="closeSimPanel">Close</button>
         </div>
         <div class="fe-sim-form">
           <label class="fe-sim-caller-label">
@@ -607,10 +649,22 @@ onMounted(async () => {
               class="mono"
             />
           </label>
+          <div class="vstack" style="gap: 0.375rem">
+            <Toggle v-model="simRealHTTP" label="Make real API calls" :disabled="simSession?.status === 'awaiting_dtmf'" />
+            <small class="text-lighter">
+              {{ simRealHTTP ? "HTTP callback nodes send their request and branch on the response." : "No request is sent; HTTP callbacks take the success branch." }}
+            </small>
+            <Toggle v-model="simNotify" label="Send notify webhooks" :disabled="simSession?.status === 'awaiting_dtmf'" />
+            <small v-if="simNotify" class="text-lighter">
+              Nodes with a Notify webhook send it, marked "simulated": true with no call record.
+            </small>
+            <Toggle v-model="simPlayAudio" label="Play audio" @update:model-value="(v) => !v && simSound.stop()" />
+          </div>
           <Button block :loading="simBusy" @click="startSimulation">
             {{ simSession ? "Restart simulation" : "Start simulation" }}
           </Button>
           <p v-if="simError" class="fe-sim-error">{{ simError }}</p>
+          <p v-if="simSound.error.value" class="fe-sim-error">{{ simSound.error.value }}</p>
         </div>
 
         <div class="fe-sim-body">
@@ -626,6 +680,16 @@ onMounted(async () => {
                   <span class="fe-sim-step-type">{{ step.node_type }}</span>
                   <span class="text-lighter">·</span>
                   <span class="text-light">{{ step.action }}</span>
+                  <button
+                    v-if="nodeSound(step.node_id)"
+                    type="button"
+                    class="ghost small"
+                    :aria-label="`Play the audio of step ${idx + 1}`"
+                    @click="simSound.play([nodeSound(step.node_id)])"
+                  >
+                    <Volume2 v-if="simSound.current.value === nodeSound(step.node_id)" :size="14" />
+                    <Play v-else :size="14" />
+                  </button>
                 </div>
                 <div v-if="step.detail" class="fe-sim-step-detail text-light">
                   {{ step.detail }}
@@ -649,6 +713,16 @@ onMounted(async () => {
               </div>
               <div v-if="simSession.awaiting_node.prompt" class="fe-sim-waiting-prompt">
                 {{ simSession.awaiting_node.prompt }}
+                <button
+                  v-if="nodeSound(simSession.awaiting_node.node_id)"
+                  type="button"
+                  class="ghost small"
+                  aria-label="Play this prompt"
+                  @click="simSound.play([nodeSound(simSession.awaiting_node.node_id)])"
+                >
+                  <Volume2 v-if="simSound.current.value === nodeSound(simSession.awaiting_node.node_id)" :size="14" />
+                  <Play v-else :size="14" />
+                </button>
               </div>
               <form class="hstack gap-2" @submit.prevent="sendSimInput">
                 <input

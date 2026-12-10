@@ -7,13 +7,17 @@
 package brain
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/shridarpatil/tring/internal/ivr"
 )
 
 // sessionTTL is how long an idle session lingers before GC. Long enough
@@ -59,6 +63,7 @@ type simSession struct {
 	id    uuid.UUID
 	owner uuid.UUID // tenant that started it; only it may drive the session
 	flow  *ivrFlowData
+	fx    *simEffects // real requests / webhooks the operator turned on
 
 	// mu guards everything below. Overlapping requests on one session (a
 	// double submit) would otherwise write vars while another request's
@@ -83,13 +88,29 @@ type simSession struct {
 // constructed in server.go and held on *Server.
 type SimManager struct {
 	sessions sync.Map // map[uuid.UUID]*simSession
+
+	// What a simulation may really reach when the operator asks (SimInput
+	// RealHTTP / NotifyWebhooks): the SSRF-guarded client for http_callback
+	// requests and the tenant webhook sender. Unset = ivr's default guarded
+	// client, and no webhooks.
+	http     *http.Client
+	webhooks SimWebhooks
 }
 
 func NewSimManager() *SimManager { return &SimManager{} }
 
-// Start creates a new session owned by tenant owner, walks until the first
-// pause / end, and returns the snapshot.
-func (m *SimManager) Start(owner uuid.UUID, flowJSON []byte, in SimInput) (*SimSnapshot, error) {
+// WithEffects sets the client real http_callback requests go through (it must
+// be a safehttp client: the URLs are tenant-supplied) and the webhook sender.
+func (m *SimManager) WithEffects(client *http.Client, webhooks SimWebhooks) *SimManager {
+	m.http = client
+	m.webhooks = webhooks
+	return m
+}
+
+// Start creates a new session of flow flowID owned by tenant owner, walks
+// until the first pause / end, and returns the snapshot. ctx bounds any real
+// http_callback request made on the way.
+func (m *SimManager) Start(ctx context.Context, owner uuid.UUID, flowID string, flowJSON []byte, in SimInput) (*SimSnapshot, error) {
 	flow, err := parseFlow(flowJSON)
 	if err != nil {
 		return nil, err
@@ -104,15 +125,17 @@ func (m *SimManager) Start(owner uuid.UUID, flowJSON []byte, in SimInput) (*SimS
 		id:          uuid.New(),
 		owner:       owner,
 		flow:        flow,
+		fx:          m.newEffects(owner, flowID, in),
 		currentNode: flow.EntryNode,
 		vars:        copyVars(in.Vars),
 		caller:      in.Caller,
 		now:         in.Now,
 		lastTouched: time.Now(),
 	}
+	seedCallVars(s.vars, in.Caller)
 	s.mu.Lock()
 	m.sessions.Store(s.id, s)
-	m.runUntilPause(s, "")
+	m.runUntilPause(ctx, s, "")
 	snap := snapshot(s)
 	s.mu.Unlock()
 	m.gcExpired()
@@ -123,7 +146,7 @@ func (m *SimManager) Start(owner uuid.UUID, flowJSON []byte, in SimInput) (*SimS
 // walking. Returns "session not found" if the session has been GC'd or
 // belongs to another tenant (indistinguishable, so a foreign session id
 // reveals nothing); the UI should restart in that case.
-func (m *SimManager) Input(owner uuid.UUID, sessionID string, dtmf string) (*SimSnapshot, error) {
+func (m *SimManager) Input(ctx context.Context, owner uuid.UUID, sessionID string, dtmf string) (*SimSnapshot, error) {
 	id, err := uuid.Parse(sessionID)
 	if err != nil {
 		return nil, fmt.Errorf("invalid session id")
@@ -139,14 +162,14 @@ func (m *SimManager) Input(owner uuid.UUID, sessionID string, dtmf string) (*Sim
 	if s.ended {
 		return snapshot(s), nil
 	}
-	m.runUntilPause(s, dtmf)
+	m.runUntilPause(ctx, s, dtmf)
 	return snapshot(s), nil
 }
 
 // runUntilPause walks the flow from s.currentNode, applying `input`
 // to the first paused-on node (if any), then keeps going until the
 // next pause point or the flow ends. Caller holds s.mu.
-func (m *SimManager) runUntilPause(s *simSession, input string) {
+func (m *SimManager) runUntilPause(ctx context.Context, s *simSession, input string) {
 	// Reset pause state before each run.
 	s.awaiting = nil
 
@@ -189,8 +212,19 @@ func (m *SimManager) runUntilPause(s *simSession, input string) {
 		s.tries = 0
 
 		step, outcome := stepForInteractive(node, input, s.vars, s.now)
+		switch node.Type {
+		case nodeHTTPCallback:
+			// A real request when the operator asked for one, else the
+			// chosen outcome (simEffects, shared with the batch simulator).
+			outcome, step.Detail = s.fx.httpCallback(ctx, node, s.vars)
+			step.Outcome = outcome
+		case nodeTransfer:
+			// A number looked up by an earlier callback shows resolved.
+			step.Detail = ivr.SubstituteVars(step.Detail, s.vars)
+		}
 		input = "" // input is consumed by exactly one node
 		s.steps = append(s.steps, step)
+		s.fx.nodeDone(node, step.Outcome, step.DTMFInput, s.vars)
 
 		if outcome == "" {
 			// Terminal.

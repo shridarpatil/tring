@@ -8,6 +8,7 @@ import (
 	"github.com/shridarpatil/tring/internal/callrow"
 	"github.com/shridarpatil/tring/internal/campaign"
 	"github.com/shridarpatil/tring/internal/media/ivrdrive"
+	"github.com/shridarpatil/tring/internal/webhook"
 )
 
 // Every webhook's data carries the call record as "call" (the object
@@ -41,18 +42,13 @@ func (s *Server) webhookCall(ctx context.Context, tenant, callID uuid.UUID) *cal
 // finished. On an answered transfer call.agent_sip names who picked up: the
 // agent's join stamps the call row before the ring resolves.
 func nodeWebhookData(call *callrow.Call, flowID string, ev ivrdrive.NodeEvent) map[string]any {
-	return map[string]any{
-		"call": call,
-		"node": map[string]any{
-			"flow_id": flowID,
-			"id":      ev.Node.ID,
-			"type":    ev.Node.Type,
-			"label":   ev.Node.Label,
-			"outcome": ev.Outcome,
-			"dtmf":    ev.DTMF,
-			"vars":    ev.Vars,
-		},
+	// A nil *callrow.Call must go out as "call": null, not a typed nil the
+	// builder can't tell from a record.
+	var rec any
+	if call != nil {
+		rec = call
 	}
+	return webhook.IVRNodeData(rec, flowID, ev.Node.ID, ev.Node.Type, ev.Node.Label, ev.Outcome, ev.DTMF, ev.Vars)
 }
 
 // campaignWebhookData is campaign.attempt.finished's data: the call record
