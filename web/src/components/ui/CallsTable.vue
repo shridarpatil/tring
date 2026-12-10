@@ -5,7 +5,7 @@
 import { ref, onUnmounted } from "vue";
 import { auth } from "../../stores/auth";
 import { toast } from "../../lib/toast";
-import { callStatusTone } from "../../lib/status";
+import { callOutcome, callStatusTone } from "../../lib/status";
 import type { Call } from "../../api/types";
 import Badge from "./Badge.vue";
 import Button from "./Button.vue";
@@ -92,8 +92,7 @@ const cols = () => 8 + (props.hideAgent ? 0 : 1) + (props.selectable ? 1 : 0);
           <td v-if="!hideAgent">{{ c.agent_name || "—" }}</td>
           <td class="text-light">{{ c.direction }}</td>
           <td>
-            <Badge v-if="c.missed" tone="danger">Missed</Badge>
-            <Badge v-else :tone="callStatusTone(c.status)">{{ c.status }}</Badge>
+            <Badge :tone="callStatusTone(callOutcome(c))">{{ callOutcome(c) }}</Badge>
           </td>
           <td class="text-light" style="white-space: nowrap">{{ fmt(c.started_at) }}</td>
           <td class="align-right mono">{{ c.duration_seconds != null ? c.duration_seconds + "s" : "—" }}</td>
