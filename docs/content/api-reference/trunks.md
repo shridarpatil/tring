@@ -394,5 +394,5 @@ curl -sS -X POST "$TRING_URL/v1/trunks/reload" \
 | `500` | `reload failed`. The file-write or FreeSWITCH error is in the API server log. |
 
 :::danger
-Only open your SIP port (`5060`) to your carriers' published IP ranges, never `0.0.0.0/0`, and set each trunk's `auth_acl_cidr` to the same ranges so FreeSWITCH itself refuses inbound calls from anywhere else. FreeSWITCH's ESL port (`8021`) listens on loopback only. An IP-authenticated trunk trusts the network path, so a wide-open SIP port invites toll fraud.
+Only open the trunk SIP port (`5080` by default, `TRING_EXTERNAL_SIP_PORT`) to your carriers' published IP ranges, never `0.0.0.0/0`, and set each trunk's `auth_acl_cidr` to the same ranges so FreeSWITCH itself refuses inbound calls from anywhere else. Port `5060` is FreeSWITCH's private profile for Tring's own gateway: carriers must not send there (it answers them with `407`), so keep it closed to the outside. FreeSWITCH's ESL port (`8021`) listens on loopback only. An IP-authenticated trunk trusts the network path, so a wide-open SIP port invites toll fraud.
 :::
