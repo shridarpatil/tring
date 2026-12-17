@@ -58,7 +58,8 @@ export const ServerMsgType = {
   // holding their slot for the grace window — `join` {room} to resume it.
   ResumeCall: "resume-call",
   // agent presence: another tab/device registered as this agent and now gets
-  // the rings. Don't reconnect (two tabs would steal it back and forth forever).
+  // the rings. Don't reconnect (two tabs would steal it back and forth forever),
+  // but keep the socket: if that other one closes, `ready` arrives here again.
   Superseded: "superseded",
   // agent presence: the answered call ended and the agent is in wrap-up (not
   // rung) until ends_at, or until the call's wrap-up is saved.

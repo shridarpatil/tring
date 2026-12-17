@@ -106,7 +106,8 @@ export type TringEvent =
   | { type: "unregistered"; reason?: string }
   | { type: "reconnecting"; attempt: number }
   // Another tab/device signed in as this agent and now gets the rings. This
-  // one stays connected to no one (no auto-reconnect) until takeOver().
+  // one stops ringing until takeOver(), or until that other tab closes: then
+  // it takes over by itself and `registered` fires again.
   | { type: "superseded" }
   | { type: "call:ringing"; call: Call }
   // The page reloaded mid-call and the SDK is rejoining that call on its own

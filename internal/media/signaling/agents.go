@@ -2,6 +2,7 @@ package signaling
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -217,45 +218,23 @@ func (s *Server) handleAgentPresence(c *conn, tenant, sip string) {
 	s.agents[tenant][sip] = c
 	// Away until sendAvailability has read the backend flag, so a ring in that
 	// gap can't reach an agent the backend set Away.
-	if s.away == nil {
-		s.away = map[string]bool{}
-	}
 	s.away[tenant+"|"+sip] = true
+	// The socket this one replaces stays open as a standby: if this one closes
+	// (the agent shut the newer tab), the standby takes the rings back instead
+	// of the agent silently going offline with a tab still open.
+	if prev != nil && prev != c {
+		s.standbys[tenant+"|"+sip] = append(s.standbys[tenant+"|"+sip], prev)
+	}
 	s.mu.Unlock()
 	// The newest socket (another tab/device) owns ringing. Tell the old one so
 	// it shows that and doesn't reconnect to steal it back — two sockets doing
-	// that would flap forever. It stays open: old SDKs ignore the message, and
-	// its defer won't deregister the new socket. Sent outside s.mu as a write
-	// can block on a slow peer.
+	// that would flap forever. Sent outside s.mu as a write can block on a slow
+	// peer.
 	if prev != nil && prev != c {
 		_ = prev.send(msg{Type: msgSuperseded})
 	}
-	_ = c.send(msg{Type: msgReady})
 	s.log.Info("agent online", "tenant", tenant, "sip", sip)
-	// Read after registering above, so a change that lands meanwhile is either
-	// in this read or pushed to the socket by PushAvailability.
-	s.sendAvailability(c, tenant, sip)
-	// A refreshed page has lost its call: name the room still holding the agent's
-	// slot so the SDK rejoins it within the grace window (handleWS reattaches it).
-	// phone/auto restore what the widget showed: a phone call hides screen
-	// share, and an outbound leg means the agent placed it (keeps the keypad).
-	if p := s.droppedAgentLeg(tenant, sip); p != nil {
-		roomID := p.Room().ID()
-		s.mu.Lock()
-		_, outbound := s.outboundLegs[roomID]
-		s.mu.Unlock()
-		_ = c.send(msg{
-			Type:  msgResumeCall,
-			Room:  strings.TrimPrefix(string(roomID), tenant+"/"),
-			Phone: s.sfu.HasPort(roomID),
-			Auto:  outbound,
-		})
-	}
-	// A refreshed page has lost its wrap-up form too: show it again with the
-	// original deadline (the timer kept running).
-	if m, ok := s.agentWrapUp(tenant, sip); ok {
-		_ = c.send(m)
-	}
+	s.greetAgent(c, tenant, sip)
 	// superseded is set on disconnect when a newer, still-live socket (another
 	// tab/device) replaced this one: that socket owns the agent's presence, so
 	// this one must not mark them offline. Deferred funcs run LIFO, so the
@@ -319,15 +298,37 @@ func (s *Server) handleAgentPresence(c *conn, tenant, sip string) {
 
 	defer func() {
 		s.mu.Lock()
+		k := tenant + "|" + sip
+		var next *conn
 		if s.agents[tenant][sip] == c {
-			delete(s.agents[tenant], sip)
-			delete(s.away, tenant+"|"+sip)
+			// The owner closed: its newest standby (the tab superseded last)
+			// takes over, so presence carries on under that socket.
+			if sb := s.standbys[k]; len(sb) > 0 {
+				next = sb[len(sb)-1]
+				s.standbys[k] = sb[:len(sb)-1]
+				s.agents[tenant][sip] = next
+				s.away[k] = true // until greetAgent reads the backend flag
+				superseded = true
+			} else {
+				delete(s.agents[tenant], sip)
+				delete(s.away, k)
+			}
 		} else {
-			// Only a live replacement owns presence. If it has already gone
-			// (the newer tab closed first), nobody does: mark offline here.
+			s.standbys[k] = slices.DeleteFunc(s.standbys[k], func(o *conn) bool { return o == c })
+			// Only a live replacement owns presence. If it has already gone,
+			// nobody does: mark offline here.
 			superseded = s.agents[tenant][sip] != nil
 		}
+		if len(s.standbys[k]) == 0 {
+			delete(s.standbys, k)
+		}
 		s.mu.Unlock()
+		if next != nil {
+			s.log.Info("agent standby took over", "tenant", tenant, "sip", sip)
+			// Off this goroutine: the availability lookup can take seconds and
+			// must not hold up closing this socket.
+			go s.greetAgent(next, tenant, sip)
+		}
 		_ = c.Close()
 		s.log.Info("agent offline", "tenant", tenant, "sip", sip)
 	}()
@@ -344,6 +345,37 @@ func (s *Server) handleAgentPresence(c *conn, tenant, sip string) {
 		if m.Type == msgDecline {
 			s.handleDecline(tenant, sip, m.Room)
 		}
+	}
+}
+
+// greetAgent tells a socket it now owns the agent's presence — on register, or
+// when a standby takes over from a closed owner — and replays what a page that
+// just became the active one needs: Away flag, a call to resume, a wrap-up.
+func (s *Server) greetAgent(c *conn, tenant, sip string) {
+	_ = c.send(msg{Type: msgReady})
+	// Read after the caller registered c, so a change that lands meanwhile is
+	// either in this read or pushed to the socket by PushAvailability.
+	s.sendAvailability(c, tenant, sip)
+	// A refreshed page has lost its call: name the room still holding the agent's
+	// slot so the SDK rejoins it within the grace window (handleWS reattaches it).
+	// phone/auto restore what the widget showed: a phone call hides screen
+	// share, and an outbound leg means the agent placed it (keeps the keypad).
+	if p := s.droppedAgentLeg(tenant, sip); p != nil {
+		roomID := p.Room().ID()
+		s.mu.Lock()
+		_, outbound := s.outboundLegs[roomID]
+		s.mu.Unlock()
+		_ = c.send(msg{
+			Type:  msgResumeCall,
+			Room:  strings.TrimPrefix(string(roomID), tenant+"/"),
+			Phone: s.sfu.HasPort(roomID),
+			Auto:  outbound,
+		})
+	}
+	// A refreshed page has lost its wrap-up form too: show it again with the
+	// original deadline (the timer kept running).
+	if m, ok := s.agentWrapUp(tenant, sip); ok {
+		_ = c.send(m)
 	}
 }
 
@@ -399,7 +431,14 @@ func (s *Server) lookupAvailability(tenant, sip string) (available, ok bool) {
 func (s *Server) kickAgent(tenant, sip string) {
 	s.mu.Lock()
 	c := s.agents[tenant][sip]
+	// Standbys go too, or one would take over under the stale identity. Dropped
+	// from the list first so the owner's close can't promote one meanwhile.
+	standbys := s.standbys[tenant+"|"+sip]
+	delete(s.standbys, tenant+"|"+sip)
 	s.mu.Unlock()
+	for _, sb := range standbys {
+		_ = sb.Close()
+	}
 	if c == nil {
 		return
 	}

@@ -400,6 +400,36 @@ func TestPresenceSupersededNotifiesOldSocket(t *testing.T) {
 	}
 }
 
+// TestPresenceStandbyTakesOverWhenOwnerCloses: closing the newer tab must not
+// leave the agent offline while an older tab is still open. The superseded
+// socket is told it owns presence again and gets the next ring.
+func TestPresenceStandbyTakesOverWhenOwnerCloses(t *testing.T) {
+	ts := newServerCfg(t, signaling.Config{Flows: transferFlows{}})
+	tenant := uuid.New()
+
+	first := dial(t, ts.URL, mintToken(t, tenant, "alice"))
+	first.send(map[string]any{"type": "register"})
+	first.readUntil("ready")
+
+	second := dial(t, ts.URL, mintToken(t, tenant, "alice"))
+	second.send(map[string]any{"type": "register"})
+	second.readUntil("ready")
+	first.readUntil("superseded")
+
+	// A standby's keepalive is a repeated register: it must not steal presence back.
+	first.send(map[string]any{"type": "register"})
+
+	_ = second.conn.Close()
+	first.readUntil("ready")
+
+	visitor := dial(t, ts.URL, mintVisitorToken(t, tenant, "f1"))
+	visitor.send(map[string]any{"type": "join", "room": "call", "flow_id": "f1", "name": "Caller"})
+	visitor.readUntil("joined")
+	if inc := first.readUntil("incoming"); inc["room"] != "call" {
+		t.Fatalf("incoming room = %v, want call", inc["room"])
+	}
+}
+
 // fakeTeams resolves a fixed team membership (no DB). strategy/ringSeconds/maxWait
 // are optional — zero values give a ring-all team with routing defaults.
 type fakeTeams struct {

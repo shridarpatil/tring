@@ -485,6 +485,7 @@ export class RtcAgent extends Emitter<RtcAgentEvent> {
   private incoming: { room: string; from?: string } | null = null;
   private activeCall: { room: string; call: RtcCall } | null = null; // includes the async answer handshake
   private closedByUser = false;
+  private standby = false; // superseded by another tab/device; socket kept open to take over when that one closes
   private keepaliveTimer: ReturnType<typeof setInterval> | undefined;
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   private backoffMs = 1000;
@@ -513,6 +514,7 @@ export class RtcAgent extends Emitter<RtcAgentEvent> {
     // Also how a superseded agent takes the rings back (which supersedes the
     // other tab). Retire any current socket so it can't linger registered.
     this.backoffMs = 1000;
+    this.standby = false;
     clearTimeout(this.reconnectTimer);
     this.reconnectTimer = undefined;
     if (this.ws) retire(this.ws);
@@ -535,6 +537,9 @@ export class RtcAgent extends Emitter<RtcAgentEvent> {
     ws.onmessage = (ev) => {
       const m = JSON.parse(ev.data) as RtcMessage;
       if (m.type === ServerMsgType.Ready) {
+        // Also how a standby learns it took over: the tab that superseded
+        // this one closed, and the gateway handed the rings back.
+        this.standby = false;
         this.backoffMs = 1000; // healthy → reset reconnect backoff
         this.emit({ type: "online" });
       } else if (m.type === ServerMsgType.Availability) {
@@ -564,14 +569,12 @@ export class RtcAgent extends Emitter<RtcAgentEvent> {
         this.emit({ type: "incoming-canceled", room });
       } else if (m.type === ServerMsgType.Superseded) {
         // Another tab/device registered as this agent and gets the rings now.
-        // Close WITHOUT the reconnect onclose: reconnecting would take the
-        // rings back and the other tab would do the same, flapping forever.
-        // goOnline() (Tring.takeOver) resumes. A live call is on its own socket
-        // and is unaffected.
+        // The socket stays open (keepalives included) as a standby: when that
+        // other tab closes, the gateway sends `ready` here and this tab rings
+        // again. goOnline() (Tring.takeOver) takes over sooner. A live call is
+        // on its own socket and is unaffected.
         this.incoming = null;
-        this.stopKeepalive();
-        retire(ws);
-        this.ws = null;
+        this.standby = true;
         this.emit({ type: "superseded" });
       } else if (m.type === ServerMsgType.WrapUp) {
         // The call ended into wrap-up; re-sent on reconnect with the same ends_at.
@@ -590,6 +593,13 @@ export class RtcAgent extends Emitter<RtcAgentEvent> {
       this.stopKeepalive();
       if (this.closedByUser) {
         this.emit({ type: "offline" });
+        return;
+      }
+      // A standby that drops must NOT reconnect: registering again would take
+      // the rings back and the other tab would do the same, flapping forever.
+      // It stays superseded until goOnline() (Tring.takeOver).
+      if (this.standby) {
+        if (this.ws === ws) this.ws = null;
         return;
       }
       // Unexpected drop (idle timeout, network blip, gateway redeploy, token
