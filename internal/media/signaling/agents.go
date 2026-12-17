@@ -218,11 +218,17 @@ func (s *Server) handleAgentPresence(c *conn, tenant, sip string) {
 	s.agents[tenant][sip] = c
 	// Away until sendAvailability has read the backend flag, so a ring in that
 	// gap can't reach an agent the backend set Away.
+	if s.away == nil {
+		s.away = map[string]bool{}
+	}
 	s.away[tenant+"|"+sip] = true
 	// The socket this one replaces stays open as a standby: if this one closes
 	// (the agent shut the newer tab), the standby takes the rings back instead
 	// of the agent silently going offline with a tab still open.
 	if prev != nil && prev != c {
+		if s.standbys == nil {
+			s.standbys = map[string][]*conn{}
+		}
 		s.standbys[tenant+"|"+sip] = append(s.standbys[tenant+"|"+sip], prev)
 	}
 	s.mu.Unlock()
@@ -314,7 +320,9 @@ func (s *Server) handleAgentPresence(c *conn, tenant, sip string) {
 				delete(s.away, k)
 			}
 		} else {
-			s.standbys[k] = slices.DeleteFunc(s.standbys[k], func(o *conn) bool { return o == c })
+			if sb := s.standbys[k]; len(sb) > 0 {
+				s.standbys[k] = slices.DeleteFunc(sb, func(o *conn) bool { return o == c })
+			}
 			// Only a live replacement owns presence. If it has already gone,
 			// nobody does: mark offline here.
 			superseded = s.agents[tenant][sip] != nil
