@@ -5,7 +5,7 @@
 
 help:
 	@echo "Common targets:"
-	@echo "  make up            - docker compose up -d  (FS + Postgres + Redis + tring)"
+	@echo "  make up            - docker compose up -d  (FS + Postgres + Redis + tring + tring-gateway)"
 	@echo "  make down          - docker compose down"
 	@echo "  make logs          - tail logs of all services"
 	@echo "  make images        - rebuild the images (forces fresh binary)"

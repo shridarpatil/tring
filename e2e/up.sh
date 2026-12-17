@@ -1,5 +1,6 @@
 #!/bin/sh
-# Bring up the real Tring stack for the e2e tests: tring (api + gateway roles)
+# Bring up the real Tring stack for the e2e tests: tring (api + gateway roles,
+# in one container unless E2E_SPLIT is set)
 # and FreeSWITCH built from this checkout, plus Postgres and Redis. Writes .env on first run
 # (kept on re-runs, so the bootstrap admin's password stays valid) and the
 # test's settings to .e2e.env (sourced locally; appended to $GITHUB_ENV in CI).
@@ -8,7 +9,8 @@
 #   E2E_SKIP_BUILD=1 e2e/up.sh      start images already built (CI builds them
 #                                   with the GHA cache first)
 #   E2E_SPLIT=1 e2e/up.sh           run the api and the gateway as two
-#                                   containers (tring, tring-gateway), so the
+#                                   containers (tring, tring-gateway), as
+#                                   docker-compose.yml ships them, so the
 #                                   inbound queue tests can stop the gateway
 #                                   alone. The gateway gets no sounds folder
 #                                   from the api: it plays from the database.
@@ -72,15 +74,9 @@ if [ -n "${E2E_SPLIT:-}" ]; then
     environment:
       TRING_PARK_SECONDS: "$PARK_SECONDS"
   tring:
-    command: ["--api"]
     environment:
       TRING_OUTBOUND_ALLOW_CIDRS: 127.0.0.0/8
   tring-gateway:
-    extends:
-      file: docker-compose.yml
-      service: tring
-    container_name: tring-gateway
-    command: ["--gateway"]
     stop_grace_period: 40s
     environment:
       TRING_OUTBOUND_ALLOW_CIDRS: 127.0.0.0/8
@@ -93,10 +89,15 @@ if [ -n "${E2E_SPLIT:-}" ]; then
       - /var/lib/tring/sounds:uid=$gw_uid,gid=$gw_gid,mode=0750
 EOF
 else
-	# The gateway runs inside tring: a container left from a split run would
-	# fight it for the ports.
+	# Both roles in the tring container (no role flag), as before the compose
+	# file split them: a gateway container left from a split run would fight
+	# it for the ports.
 	docker rm -f tring-gateway >/dev/null 2>&1 || true
-	[ "$REDIS_PORT" != 6379 ] || echo "  {}" >>.e2e.compose.yml
+	cat >>.e2e.compose.yml <<EOF
+  tring:
+    command: !reset []
+    stop_grace_period: 345s
+EOF
 fi
 compose="docker compose -f docker-compose.yml -f .e2e.compose.yml"
 
@@ -113,7 +114,7 @@ wait_for() {
 	until "$@" >/dev/null 2>&1; do
 		if [ "$(date +%s)" -ge "$end" ]; then
 			echo "e2e/up.sh: timed out after ${secs}s waiting for $what" >&2
-			$compose logs --tail=50 tring freeswitch >&2 || true
+			$compose logs --tail=50 tring tring-gateway freeswitch >&2 || true
 			exit 1
 		fi
 		sleep 1
