@@ -426,7 +426,7 @@ curl -sS -X POST "$TRING_URL/v1/webhooks" \
   -d '{"name": "CRM", "url": "https://crm.example.com/tring/webhook", "headers": {"Authorization": "Bearer crm-token"}}'
 ```
 
-**Response:** `201 Created`. This is the **only** response that includes `secret`. Store it in your secret manager now.
+**Response:** `201 Created`. Only this response and [regenerate-secret](#post-v1webhooksidregenerate-secret) include `secret`. Store it in your secret manager now.
 
 ```json
 {
@@ -453,7 +453,7 @@ curl -sS -X POST "$TRING_URL/v1/webhooks" \
 | `500` | `insert webhook failed` |
 
 :::caution
-Only register HTTPS endpoints you control. The gateway refuses to connect to loopback, private, link-local (including cloud metadata), CGNAT and other internal addresses, checked on the resolved IP of every attempt and redirect. Operators with an on-premises receiver can allow its range with `TRING_OUTBOUND_ALLOW_CIDRS`; egress filtering is still a good second layer. Treat the secret like a password: if it leaks, delete the webhook and create a new one, then repoint your flows. There's no way to rotate a secret in place.
+Only register HTTPS endpoints you control. The gateway refuses to connect to loopback, private, link-local (including cloud metadata), CGNAT and other internal addresses, checked on the resolved IP of every attempt and redirect. Operators with an on-premises receiver can allow its range with `TRING_OUTBOUND_ALLOW_CIDRS`; egress filtering is still a good second layer. Treat the secret like a password: if it leaks or was never saved, [regenerate it](#post-v1webhooksidregenerate-secret).
 :::
 
 ### GET /v1/webhooks
@@ -500,6 +500,25 @@ curl -sS -X PATCH "$TRING_URL/v1/webhooks/e4a1b2c3-9999-4d00-8b00-000000000001" 
 | `400` | `invalid id` / `invalid JSON body` / `name can't be empty` / a URL or header error as on create |
 | `404` | `webhook not found` |
 | `500` | `update webhook failed` |
+
+### POST /v1/webhooks/{id}/regenerate-secret
+
+Replace a webhook's signing secret with a newly generated one. Use it when the secret leaked or was not saved at creation. The old secret stops signing at once: your receiver rejects deliveries until it has the new one, so update it right after this call. No body is needed, and you can't choose the value.
+
+```bash
+curl -sS -X POST "$TRING_URL/v1/webhooks/e4a1b2c3-9999-4d00-8b00-000000000001/regenerate-secret" \
+  -H "Authorization: Bearer $TRING_API_KEY"
+```
+
+**Response:** `200 OK`, the webhook with its new `secret` (`whsec_` followed by 48 hex characters). Like create, this is the only response that includes it.
+
+**Errors**
+
+| Status | Message |
+|---|---|
+| `400` | `invalid id` |
+| `404` | `webhook not found` |
+| `500` | `regenerate secret failed` |
 
 ### DELETE /v1/webhooks/{id}
 

@@ -86,6 +86,24 @@ async function setActive(w: Webhook, active: boolean) {
   }
 }
 
+// The old secret stops working at once, so the receiver rejects deliveries
+// until it has the new one: confirm first.
+async function regenerateSecret(w: Webhook) {
+  const ok = await confirmDialog(
+    `Regenerate the signing secret for ${w.name}? The current secret stops working at once: your receiver will reject deliveries until you give it the new one.`,
+    { title: "Regenerate secret?", confirmLabel: "Regenerate" },
+  );
+  if (!ok) return;
+  newSecret.value = "";
+  try {
+    const out = await api.post<Webhook>(`/v1/webhooks/${w.id}/regenerate-secret`, {});
+    if (out.secret) newSecret.value = out.secret;
+    toast.success("Secret regenerated");
+  } catch (e) {
+    toast.error(errMessage(e, "regenerate failed"));
+  }
+}
+
 async function remove(w: Webhook) {
   if (!(await confirmDialog(`Delete webhook ${w.name}? IVR nodes that use it stop sending.`))) return;
   try {
@@ -131,6 +149,7 @@ async function remove(w: Webhook) {
         <template #row-actions="{ row }">
           <div class="hstack">
             <Button variant="secondary" size="sm" @click="openEdit(row)">Edit</Button>
+            <Button variant="secondary" size="sm" @click="regenerateSecret(row)">Regenerate secret</Button>
             <Button variant="danger" size="sm" @click="remove(row)">Delete</Button>
           </div>
         </template>

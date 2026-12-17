@@ -826,6 +826,11 @@ UPDATE webhooks SET
 WHERE id = $1 AND tenant_id = $2
 RETURNING id, tenant_id, name, url, headers, active, created_at, updated_at;
 
+-- name: regenerate-webhook-secret
+UPDATE webhooks SET secret = $3, updated_at = now()
+WHERE id = $1 AND tenant_id = $2
+RETURNING id, tenant_id, name, url, secret, headers, active, created_at, updated_at;
+
 -- name: delete-webhook
 DELETE FROM webhooks WHERE id = $1 AND tenant_id = $2;
 

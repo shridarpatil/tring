@@ -241,12 +241,13 @@ type Queries struct {
 	GetFlowDefinition      string `query:"get-flow-definition"`
 
 	// ---- api: webhooks ----
-	CreateWebhook         string `query:"create-webhook"`
-	ListWebhooks          string `query:"list-webhooks"`
-	UpdateWebhook         string `query:"update-webhook"`
-	DeleteWebhook         string `query:"delete-webhook"`
-	GetWebhookOwner       string `query:"get-webhook-owner"`
-	ListWebhookDeliveries string `query:"list-webhook-deliveries"`
+	CreateWebhook           string `query:"create-webhook"`
+	ListWebhooks            string `query:"list-webhooks"`
+	UpdateWebhook           string `query:"update-webhook"`
+	DeleteWebhook           string `query:"delete-webhook"`
+	RegenerateWebhookSecret string `query:"regenerate-webhook-secret"`
+	GetWebhookOwner         string `query:"get-webhook-owner"`
+	ListWebhookDeliveries   string `query:"list-webhook-deliveries"`
 
 	// ---- api: trunks ----
 	ListActiveTrunks     string `query:"list-active-trunks"`
