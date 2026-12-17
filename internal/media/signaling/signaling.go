@@ -914,6 +914,14 @@ func (s *Server) routeEvent(e room.Event) {
 	case room.EventParticipantState:
 		out = msg{Type: msgPeerState, Participant: string(e.Participant), State: e.State.String()}
 	case room.EventParticipantLeft:
+		// A phone / click-to-call customer is the room's port, not a peer the
+		// SDK counts, so here a peer leaving is one agent handing over to
+		// another (an answered transfer releasing the agent who made it). The
+		// SDK ends a call whose last peer left, so telling the agent who took
+		// the call would hang it up. The call ending reaches them as `ended`.
+		if s.sfu.HasPort(e.Room) {
+			return
+		}
 		out = msg{Type: msgPeerLeft, Participant: string(e.Participant)}
 	default:
 		return
