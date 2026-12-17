@@ -47,7 +47,7 @@ const (
 	msgRinging        = "ringing"         // s→agent: the outbound PSTN call is ringing (pre-answer progress)
 	msgAnswered       = "answered"        // s→caller: the other party accepted (web agent / click-to-call customer)
 	msgResumeCall     = "resume-call"     // s→agent presence: a call is holding your dropped slot (page refresh) — {room, phone, auto}; join it to resume
-	msgSuperseded     = "superseded"      // s→agent presence: another tab/device took over this agent's ringing; don't reconnect
+	msgSuperseded     = "superseded"      // s→agent presence: another tab/device took over this agent's ringing; don't reconnect — a socket kept open gets `ready` again if that one closes
 	msgWrapUp         = "wrap-up"         // s→agent presence: the answered call ended; wrap it up until ends_at — {call_id, ends_at, require_disposition}
 	msgWrapUpEnd      = "wrap-up-end"     // s→agent presence: wrap-up is over (saved, timed out, or a new call) — {call_id}
 )

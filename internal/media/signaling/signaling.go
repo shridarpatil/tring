@@ -260,6 +260,7 @@ type Server struct {
 	mu           sync.Mutex
 	conns        map[room.ParticipantID]*conn
 	agents       map[string]map[string]*conn      // online agents: tenant → sip → presence socket
+	standbys     map[string][]*conn               // "tenant|sip" → superseded presence sockets still open, oldest first; the newest takes over when the owner closes (agents.go)
 	rings        map[room.RoomID]chan struct{}    // pending transfer rings → closed when an agent joins
 	declines     map[room.RoomID]func(sip string) // registered per active ring → an agent rejecting advances the router now
 	campaignLegs map[room.RoomID]room.ParticipantID
@@ -316,6 +317,7 @@ func New(cfg Config) *Server {
 		brain:        brain.NewRunner(cfg.Logger),
 		conns:        make(map[room.ParticipantID]*conn),
 		agents:       make(map[string]map[string]*conn),
+		standbys:     make(map[string][]*conn),
 		rings:        make(map[room.RoomID]chan struct{}),
 		declines:     make(map[room.RoomID]func(sip string)),
 		pstnCalls:    make(map[room.RoomID]room.CallID),
