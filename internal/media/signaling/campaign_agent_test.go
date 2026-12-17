@@ -92,9 +92,8 @@ func TestAgentCampaignCallsClientOnlyAfterTeamAgentAccepts(t *testing.T) {
 		t.Fatalf("CDR answered before client: %v", events)
 	}
 	h.readUntil(agent, msgEnded)
-	if h.srv.agentOnCall(h.tenant.String(), "alice") {
-		t.Fatal("agent still busy")
-	}
+	// `ended` is sent before the leg is released, so the count drops a moment later.
+	waitFor(t, "agent free", func() bool { return !h.srv.agentOnCall(h.tenant.String(), "alice") })
 }
 
 func TestAgentCampaignUnansweredAgentNeverDialsClient(t *testing.T) {
@@ -162,9 +161,7 @@ func TestAgentCampaignClientBusyReleasesAgent(t *testing.T) {
 		t.Fatal(got)
 	}
 	h.readUntil(agent, msgEnded)
-	if h.srv.agentOnCall(h.tenant.String(), "alice") {
-		t.Fatal("agent still busy after client busy")
-	}
+	waitFor(t, "agent free after client busy", func() bool { return !h.srv.agentOnCall(h.tenant.String(), "alice") })
 	if m.answered {
 		t.Fatal("busy client marked answered")
 	}
