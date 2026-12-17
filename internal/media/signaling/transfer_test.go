@@ -12,6 +12,7 @@ import (
 
 	"github.com/gobwas/ws/wsutil"
 	"github.com/google/uuid"
+	"github.com/pion/rtp"
 
 	"github.com/shridarpatil/tring/internal/media/room"
 	"github.com/shridarpatil/tring/internal/media/sfu"
@@ -1014,3 +1015,67 @@ func TestTransferTargetDeclineReturnsCallAtOnce(t *testing.T) {
 	}
 	caller.Leave()
 }
+
+// A phone caller is the room's port, so the agent who answers a transfer sees
+// the transferring agent as their only peer. That agent leaving must not reach
+// them as peer-left: the SDK ends a call whose last peer left, which hung up
+// every phone call the moment its transfer to an agent was answered.
+func TestAnsweredPhoneTransferKeepsTargetOnCall(t *testing.T) {
+	s := newHandoffServer(t)
+	spyIsolation(s)
+	tenant := uuid.New()
+	rid := room.RoomID(tenant.String() + "/pstn-xfer")
+	plug := &hangupPlug{hangups: make(chan room.CallID, 1)}
+	pstnRoom(s, plug, rid, "call-xfer")
+	// The real thing attaches the phone leg as the room's port, which is what
+	// keeps a lone agent from being ended as "alone" (endIfAlone).
+	if err := s.sfu.AttachPort(rid, idlePhoneLeg{}, room.Opus, func(*rtp.Packet) error { return nil }); err != nil {
+		t.Fatalf("attach port: %v", err)
+	}
+	agent, err := s.rooms.Join(rid, "agent")
+	if err != nil {
+		t.Fatalf("join agent: %v", err)
+	}
+	ringing := &fakeConn{}
+	s.mu.Lock()
+	s.agents[tenant.String()] = map[string]*conn{"bob": ringing.conn("bob-pid")}
+	s.mu.Unlock()
+
+	fc := &fakeConn{}
+	s.mu.Lock()
+	s.conns[agent.ID()] = fc.conn(agent.ID())
+	s.mu.Unlock()
+	go s.handleTransfer(fc.conn(agent.ID()), agent, tenant, "alice", msg{Type: msgTransfer, ToSip: "bob"})
+	waitIncoming(t, ringing)
+
+	bob, err := s.rooms.Join(rid, "bob") // bob answers: joins the call…
+	if err != nil {
+		t.Fatalf("join bob: %v", err)
+	}
+	bobConn := &fakeConn{}
+	s.mu.Lock()
+	s.conns[bob.ID()] = bobConn.conn(bob.ID())
+	s.mu.Unlock()
+	s.signalRing(rid) // …which resolves the ring (handleWS does this on his join)
+	waitGone(t, s, rid, agent.ID())
+
+	if bobConn.saw(msgPeerLeft) {
+		t.Fatal("the answering agent was told their last peer left, which ends the call in the SDK")
+	}
+	if r, ok := s.rooms.Get(rid); !ok || !hasParticipant(r, bob.ID()) {
+		t.Fatal("the answering agent was dropped by the answered transfer")
+	}
+	select {
+	case id := <-plug.hangups:
+		t.Fatalf("phone leg %q was hung up by the answered transfer", id)
+	default:
+	}
+	bob.Leave()
+}
+
+// idlePhoneLeg is a phone leg that never sends audio.
+type idlePhoneLeg struct{}
+
+func (idlePhoneLeg) ID() room.ParticipantID        { return "phone-leg" }
+func (idlePhoneLeg) Close() error                  { return nil }
+func (idlePhoneLeg) ReadRTP() (*rtp.Packet, error) { select {} }
