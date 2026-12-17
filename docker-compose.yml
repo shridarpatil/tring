@@ -22,7 +22,7 @@ services:
       # Each call holds several sockets (carrier + fsplug RTP/RTCP); the
       # default soft limit of 1024 rejects calls with 488 past ~120.
       nofile: 65536
-    # Start after the tring container so the api has written the dynamic trunk
+    # Start after the tring (app) container so the api has written the dynamic trunk
     # gateways (and listens for ESL-driven rescans) before FreeSWITCH loads.
     # service_started (not _healthy) because tring is a distroless image with no
     # shell/curl for a healthcheck — ordering only.
@@ -131,35 +131,37 @@ services:
     restart: unless-stopped
 
   # ---- Tring ------------------------------------------------------------
-  # One binary, one container: the api role (REST, console, /fs callbacks,
-  # migrations) and the gateway role (pion SFU + brain on /rtc, fsplug). Host
-  # networking so it can speak to FreeSWITCH on the standard 127.0.0.1:8021 ESL
-  # port and the host-mapped Postgres on :5434 without bridge-DNS gymnastics,
-  # and so the UDP media range exchanges media with browsers without NAT
-  # hairpinning.
+  # One image, two containers, one role each:
+  #   tring          the app: REST API, admin console, /fs callbacks,
+  #                  migrations (`tring --api`)
+  #   tring-gateway  the call plane: pion SFU + brain on /rtc, fsplug
+  #                  (`tring --gateway`)
+  # Calls live in the gateway's memory, so keeping it apart means the app can
+  # be restarted or upgraded (`docker compose up -d tring`) without dropping
+  # them. Host networking so both can speak to FreeSWITCH on the standard
+  # 127.0.0.1:8021 ESL port and the host-mapped Postgres on :5434 without
+  # bridge-DNS gymnastics, and so the UDP media range exchanges media with
+  # browsers without NAT hairpinning. The app reaches the gateway's control
+  # port on loopback (TRING_GATEWAY_CONTROL_URL).
   #
-  # For dev hot-reload, stop the container and `go run` it on the host
-  # instead:  `docker compose stop tring && make run`.
-  tring:
+  # For dev hot-reload, stop both and `go run` on the host instead:
+  #   `docker compose stop tring tring-gateway && make run`.
+  tring: &tring
     # Pulls the published image by default. CI/CD pushes :develop on every
     # main push and a versioned tag (:v0.1.0) on each release. Pin via
     # `TRING_TAG=v0.1.0` in .env. Local source-tree dev: bypass with
-    # `docker compose up -d --build tring`.
+    # `docker compose up -d --build tring tring-gateway`.
     image: shridh0r/tring:${TRING_TAG:-develop}
     build:
       context: .
     container_name: tring
+    command: ["--api"]
     network_mode: host
     # Run as the typical host UID so the bind-mounted dirs below (trunk XMLs,
     # sounds, recordings spool) are writable from inside the distroless
     # container (the default `nonroot` UID 65532 would clash with host dirs
     # owned by 1000). Override TRING_API_UID/GID for other host users.
     user: "${TRING_API_UID:-1000}:${TRING_API_GID:-1000}"
-    # docker stop waits this long before SIGKILL. On SIGTERM the gateway role
-    # stops taking new calls and lets live ones finish for up to
-    # TRING_GATEWAY_DRAIN_SECONDS (default 300), then ends the rest (≤10s) and
-    # flushes recordings (≤20s); keep this above drain + ~40s.
-    stop_grace_period: 345s
     depends_on:
       postgres:
         condition: service_healthy
@@ -176,16 +178,40 @@ services:
       # Same host path mounted at the same container path so the Go code
       # can write to /etc/freeswitch/... by default.
       - ./freeswitch/conf/sip_profiles/external/dynamic:/etc/freeswitch/sip_profiles/external/dynamic:rw
-      # Tenant sound library — the api role writes uploaded audio + synthesized
-      # TTS here and stores each file in Postgres; the gateway role plays it
-      # on the media plane (audio_dir), reading a missing file from Postgres.
+      # Tenant sound library — the app writes uploaded audio + synthesized
+      # TTS here and stores each file in Postgres.
       - ./freeswitch/sounds:/var/lib/tring/sounds:rw
-      # Call recordings — the gateway role records media-plane calls (web +
-      # phone plug) into this spool and the api role serves them (and uploads
-      # to S3 when set). A host bind-mount owned by the host user, NOT a
-      # root-owned volume — FreeSWITCH no longer writes recordings.
+      # Call recordings — the gateway records into this spool and the app
+      # serves them (and uploads to S3 when set). A host bind-mount owned by
+      # the host user, NOT a root-owned volume.
       - ./recordings:/var/lib/tring/recordings
     restart: unless-stopped
+
+  tring-gateway:
+    # Everything above except what is set again here.
+    <<: *tring
+    container_name: tring-gateway
+    command: ["--gateway"]
+    # docker stop waits this long before SIGKILL. On SIGTERM the gateway
+    # stops taking new calls and lets live ones finish for up to
+    # TRING_GATEWAY_DRAIN_SECONDS (default 300), then ends the rest (≤10s) and
+    # flushes recordings (≤20s); keep this above drain + ~40s.
+    stop_grace_period: 345s
+    # After the app, which migrates the schema the gateway reads (the gateway
+    # waits for it either way; this only saves the wait on a first start).
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      tring:
+        condition: service_started
+    volumes:
+      # The gateway plays tenant audio from its own audio_dir, fetching a
+      # missing file from Postgres. On one box it shares the app's folder, so
+      # nothing needs fetching; on a box of its own this is just a local cache.
+      - ./freeswitch/sounds:/var/lib/tring/sounds:rw
+      - ./recordings:/var/lib/tring/recordings
 
   # Local SIP trunk simulator — stands in for the Tata SBC during dev.
   # Listens on UDP/5070 as a SIPp UAS; answers every INVITE 200 OK so

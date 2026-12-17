@@ -314,7 +314,7 @@ You don't need the Meta-generated SIP password (`include_sip_credentials=true`) 
 
    ```bash
    docker logs -f tring-fs 2>&1 | grep -iE 'whatsapp|INVITE|SIP/2.0'
-   docker logs -f tring
+   docker logs -f tring-gateway
    ```
 
 3. From a **personal** WhatsApp account (not the business number), open the business chat and tap **Call**.

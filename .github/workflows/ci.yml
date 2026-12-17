@@ -289,7 +289,7 @@ jobs:
 
       - name: Dump logs on failure
         if: failure()
-        run: docker compose logs --tail=200 tring freeswitch
+        run: docker compose logs --tail=200 tring tring-gateway freeswitch
 
   images:
     name: image · ${{ matrix.name }}

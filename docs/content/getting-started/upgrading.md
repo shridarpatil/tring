@@ -1,6 +1,6 @@
 ---
 title: Upgrading
-description: How to upgrade a Docker Compose install, and the one-time switch to the single tring image.
+description: How to upgrade a Docker Compose install, and the one-time changes some releases need.
 order: 4
 ---
 
@@ -11,7 +11,19 @@ docker compose pull
 docker compose up -d
 ```
 
-The `tring` container drains on restart: it stops taking new calls and lets live ones finish, for up to `TRING_GATEWAY_DRAIN_SECONDS` (300 by default). Upgrade outside call hours when you can.
+The `tring-gateway` container drains on restart: it stops taking new calls and lets live ones finish, for up to `TRING_GATEWAY_DRAIN_SECONDS` (300 by default). Upgrade outside call hours when you can.
+
+The `tring` container (REST API and console) holds no calls. To restart or upgrade only it, leaving live calls alone, run `docker compose up -d tring`.
+
+## One-time: the app and the gateway in separate containers
+
+From this release `docker-compose.yml` runs the one `tring` image as two containers: `tring` (the app: REST API, console) and `tring-gateway` (the call plane). Before, one `tring` container ran both.
+
+1. Fetch the new `docker-compose.yml` (see step 2 under [the single `tring` image](#one-time-the-single-tring-image) below).
+2. Outside call hours, run `docker compose pull && docker compose up -d`. The old `tring` container drains its calls and stops, then both new ones start.
+3. Check that `curl -s localhost:8087/healthz` returns 200, then place one web call and one phone call.
+
+`.env` needs no changes, and both containers read it. Call-plane logs (calls, `/rtc`, recordings) are now in `docker logs -f tring-gateway`; API and console logs stay in `docker logs -f tring`.
 
 ## One-time: sounds move into Postgres
 
@@ -52,6 +64,6 @@ If you track `:develop`, `docker compose pull` with the old `docker-compose.yml`
    `--remove-orphans` stops the old `tring-api` and `tring-gateway` containers. Without it they keep running and the new `tring` container can't bind `:8085`, `:8087` and `:8089`.
 5. Check that `curl -s localhost:8087/healthz` returns 200, then place one web call and one phone call.
 
-Apart from `TRING_TAG`, your `.env` needs no changes. Logs are now in one place: `docker logs -f tring`.
+Apart from `TRING_TAG`, your `.env` needs no changes.
 
 One behaviour change: the api and the call plane now restart together, so a deploy that only changes the api also drains live calls.
