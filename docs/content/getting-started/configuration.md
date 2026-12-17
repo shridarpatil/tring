@@ -126,7 +126,7 @@ The gateway role runs browser WebRTC on `/rtc`, the IVR, agent routing and call 
 |---|---|---|
 | `TRING_TRUNK_IP` | empty | IP the FreeSWITCH trunk (external) profile binds **and** advertises. Empty uses the primary interface and advertises `TRING_PUBLIC_IP`. Set it when the carrier reaches you on a private circuit on another interface. |
 | `TRING_SIP_RELAYS` | empty | Shares this server's carrier trunk with other Tring servers (a UAT box, a dedicated instance). `name=ipv4:port:numbers` entries separated by `;`, where `numbers` is a comma-separated list of E.164 numbers and `A-B` ranges (at most 1000 per relay). Calls to a relay's numbers are sent to that server; calls from that server's IP go out over the carrier, keeping their caller ID only if it is one of the relay's numbers (otherwise the relay's first number). Each relay's IP is added to the carrier ACL. Malformed entries are skipped and logged. See [Sharing a trunk with another server](#sharing-a-trunk-with-another-server). |
-| `TRING_SIP_RELAY_GATEWAY` | empty | Gateway name of the carrier trunk that relays call out on (`t_…`, shown in the FreeSWITCH log and `sofia status`). Unset rejects relays' outbound calls. |
+| `TRING_SIP_RELAY_GATEWAY` | empty | Gateway name of **this** server's carrier trunk, which relays' calls go out on (`t_…`, shown in the FreeSWITCH log and `sofia status` here). Unset rejects relays' outbound calls. |
 | `TRING_WHATSAPP_ENABLED` | `false` | Loads the TLS-only `whatsapp` SIP profile for inbound WhatsApp calls. Off binds nothing. Needs the certificates described in the [WhatsApp guide](/tring/guides/whatsapp-sip/). |
 | `TRING_WHATSAPP_IP` | empty | IP the `whatsapp` profile binds. Empty uses the primary interface. |
 | `TRING_WHATSAPP_PUBLIC_IP` | empty | IP advertised to Meta in SIP/SDP. Empty falls back to `TRING_PUBLIC_IP`, then the bind IP. |
@@ -142,10 +142,49 @@ TRING_SIP_RELAY_GATEWAY=t_0a1b2c3d4e5f
 ```
 
 - **On the trunk server:** set the two variables above and restart the `freeswitch` container. Store the numbers in the format the carrier sends (for Tata, `+91…`).
-- **On the relayed server:** add a trunk pointing at the trunk server's FreeSWITCH (`<ip>:5080`, IP authentication), set that IP as the trunk's carrier source IPs (`auth_acl_cidr`), and add the relayed numbers as inbound numbers.
-- **Network:** the two servers must reach each other on UDP `5080` and the RTP range. Open them between those two hosts only. The trunk server stays in the audio path.
+- **On the relayed server:** add a trunk pointing at the trunk server's trunk profile (IP authentication), set that IP as the trunk's carrier source IPs (`auth_acl_cidr`), and add the relayed numbers as inbound numbers. It also needs `TRING_FSPLUG_ENABLED=true`, like any server that takes phone calls.
+- **Network:** the two servers must reach each other over UDP on their trunk profile ports and the RTP range. Open them between those two hosts only. The trunk server stays in the audio path.
 
 A relay's IP can place calls over your carrier, so only list hosts you control.
+
+#### Which address and port to use
+
+Each side must name the other's **trunk profile**: the address and port in the `external` line of `sofia status` on that server.
+
+| Setting | Where | Value |
+|---|---|---|
+| `ip:port` in `TRING_SIP_RELAYS` | trunk server | The relayed server's trunk profile: its `TRING_TRUNK_IP` (the primary interface when unset) and `TRING_EXTERNAL_SIP_PORT` (`5080` when unset). |
+| The trunk's proxy, in the console | relayed server | The trunk server's trunk profile, as `ip:port`: its `TRING_TRUNK_IP` and `TRING_EXTERNAL_SIP_PORT`. A server on a carrier circuit often uses `5060`, not `5080`. |
+| The trunk's carrier source IPs | relayed server | The same trunk server IP. |
+
+The relayed server's address is used twice on the trunk server: calls to its numbers are sent there, and only calls from it are accepted. If the relayed server's trunk profile moves (you set or change its `TRING_TRUNK_IP`), update `TRING_SIP_RELAYS` and restart `freeswitch` on the trunk server.
+
+#### When the servers share the carrier subnet
+
+If the relayed server has its own interface on the trunk server's carrier subnet, set `TRING_TRUNK_IP` on the relayed server to its address on that subnet, and use that address in `TRING_SIP_RELAYS`:
+
+```
+# relayed server: 10.0.0.20 (primary), 10.0.9.6 (carrier subnet)
+TRING_TRUNK_IP=10.0.9.6
+
+# trunk server: carrier subnet address 10.0.9.5
+TRING_SIP_RELAYS=uat=10.0.9.6:5080:+912240000001-+912240000030
+```
+
+Without it, FreeSWITCH on the relayed server sends from its primary address through the carrier-subnet interface, and cloud networks drop packets whose source address doesn't belong to the interface they leave from. A `telnet` or `nc` test from the same server still connects, because the operating system picks the right source address for it. Only FreeSWITCH's own traffic is lost.
+
+#### Checking it
+
+The trunk's **online** badge on the relayed server only shows that the trunk server answers its SIP ping. It does not show that the trunk server routes the numbers or accepts calls, so place one call each way.
+
+| Symptom | Likely cause |
+|---|---|
+| Trunk shows offline with "no ping reply" on the relayed server, though `telnet` to the trunk server's port connects | The relayed server sends from the wrong address (see above), or UDP is blocked where TCP is not. |
+| Trunk is online, but calls to the relayed numbers never reach the relayed server | `TRING_SIP_RELAYS` names an address or port the relayed server's trunk profile doesn't listen on, or the numbers aren't in the format the carrier sends. |
+| Outbound calls from the relayed server get `403` | Its sending address isn't the one in `TRING_SIP_RELAYS`, or `freeswitch` on the trunk server wasn't restarted after the change. |
+| The caller hears ringing and the call is logged as missed on the relayed server | No gateway there takes phone calls: set `TRING_FSPLUG_ENABLED=true`. |
+
+To see the SIP messages on either server, run `sofia global siptrace on` in `fs_cli` (and `off` afterwards).
 
 ### Inbound phone calls (SIP plug)
 
