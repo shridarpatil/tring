@@ -235,5 +235,5 @@ The console shows the same log under **Webhooks**.
 
 - Use an `https://` endpoint.
 - Verify every signature and enforce the timestamp tolerance.
-- Keep the webhook secret in a secret manager, never in front-end code or source control. To rotate it, register a new webhook with a new secret, switch your receiver to accept both, repoint your flows to the new webhook, then delete the old one.
+- Keep the webhook secret in a secret manager, never in front-end code or source control. If it leaks or was never saved, use **Regenerate secret** on the webhook's row (or `POST /v1/webhooks/{id}/regenerate-secret`): the old secret stops working at once, so give your receiver the new one right away. To rotate with no rejected deliveries, register a new webhook instead, switch your receiver to accept both secrets, repoint your flows to the new webhook, then delete the old one.
 - Treat payloads as data: validate fields before using them.

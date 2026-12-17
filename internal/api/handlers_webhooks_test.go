@@ -130,12 +130,33 @@ func TestWebhookRegistryLifecycle(t *testing.T) {
 	if len(list) != 1 || list[0].ID != h.ID || list[0].Secret != "" {
 		t.Fatalf("list = %+v", list)
 	}
+	// Regenerating replaces the stored secret and returns the new one once.
+	rec = do("POST", "/v1/webhooks/"+h.ID.String()+"/regenerate-secret", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("regenerate secret: %d %s", rec.Code, rec.Body.String())
+	}
+	var regen Webhook
+	_ = json.Unmarshal(rec.Body.Bytes(), &regen)
+	if !strings.HasPrefix(regen.Secret, "whsec_") || regen.Secret == h.Secret || regen.ID != h.ID || regen.Name != "CRM prod" {
+		t.Fatalf("regenerated = %+v, want the same webhook with a new secret (old %q)", regen, h.Secret)
+	}
+	var secret string
+	if err := f.DB.Pool.QueryRow(context.Background(), `SELECT secret FROM webhooks WHERE id = $1`, h.ID).Scan(&secret); err != nil {
+		t.Fatal(err)
+	}
+	if secret != regen.Secret {
+		t.Fatalf("stored secret = %q, want the returned %q", secret, regen.Secret)
+	}
+
 	if rec := do("DELETE", "/v1/webhooks/"+h.ID.String(), ""); rec.Code != http.StatusNoContent {
 		t.Fatalf("delete: %d", rec.Code)
 	}
+	if rec := do("POST", "/v1/webhooks/"+h.ID.String()+"/regenerate-secret", ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("regenerate a deleted webhook's secret: %d, want 404", rec.Code)
+	}
 }
 
-// Another tenant's webhook can't be edited or deleted.
+// Another tenant's webhook can't be edited or deleted, nor its secret regenerated.
 func TestWebhookCrossTenant(t *testing.T) {
 	f := dbtest.Setup(t)
 	s := newTestServer(f)
@@ -152,5 +173,17 @@ func TestWebhookCrossTenant(t *testing.T) {
 		if rec.Code != http.StatusNotFound {
 			t.Errorf("%s another tenant's webhook: %d, want 404", m.method, rec.Code)
 		}
+	}
+	rec := httptest.NewRecorder()
+	s.Router().ServeHTTP(rec, authedRequest(t, s, f, "POST", "/v1/webhooks/"+id.String()+"/regenerate-secret", ""))
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("regenerate another tenant's secret: %d, want 404", rec.Code)
+	}
+	var secret string
+	if err := f.DB.Pool.QueryRow(context.Background(), `SELECT secret FROM webhooks WHERE id = $1`, id).Scan(&secret); err != nil {
+		t.Fatal(err)
+	}
+	if secret != "s" {
+		t.Errorf("another tenant's secret changed to %q", secret)
 	}
 }

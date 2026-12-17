@@ -501,6 +501,7 @@ func (s *Server) Router() http.Handler {
 					r.Post("/webhooks", s.handleCreateWebhook)
 					r.Get("/webhooks", s.handleListWebhooks)
 					r.Patch("/webhooks/{id}", s.handleUpdateWebhook)
+					r.Post("/webhooks/{id}/regenerate-secret", s.handleRegenerateWebhookSecret)
 					r.Delete("/webhooks/{id}", s.handleDeleteWebhook)
 					r.Get("/webhooks/{id}/deliveries", s.handleListDeliveries)
 

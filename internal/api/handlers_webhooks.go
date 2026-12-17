@@ -28,7 +28,7 @@ type Webhook struct {
 	TenantID    uuid.UUID `json:"tenant_id"`
 	Name        string    `json:"name"`
 	URL         string    `json:"url"`
-	Secret      string    `json:"secret,omitempty"` // returned only on create
+	Secret      string    `json:"secret,omitempty"` // returned only on create and regenerate
 	HeaderNames []string  `json:"header_names"`
 	Active      bool      `json:"active"`
 	CreatedAt   time.Time `json:"created_at"`
@@ -247,6 +247,34 @@ func (s *Server) handleUpdateWebhook(w http.ResponseWriter, r *http.Request) {
 		s.writeServerError(w, r, http.StatusInternalServerError, "update webhook failed", err)
 		return
 	}
+	s.invalidateWebhooks(r.Context(), t.ID)
+	writeJSON(w, http.StatusOK, h)
+}
+
+// handleRegenerateWebhookSecret replaces a webhook's signing secret with a
+// fresh one and returns it, the only time it is shown. The old secret stops
+// signing at once (the gateway's cached copy is dropped), so the receiver
+// fails verification until it is given the new one.
+func (s *Server) handleRegenerateWebhookSecret(w http.ResponseWriter, r *http.Request) {
+	t := tenantFromCtx(r.Context())
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid id")
+		return
+	}
+	var h Webhook
+	var headers string
+	err = s.db.Pool.QueryRow(r.Context(), s.q.RegenerateWebhookSecret, id, t.ID, generateWebhookSecret()).
+		Scan(&h.ID, &h.TenantID, &h.Name, &h.URL, &h.Secret, &headers, &h.Active, &h.CreatedAt, &h.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "webhook not found")
+		return
+	}
+	if err != nil {
+		s.writeServerError(w, r, http.StatusInternalServerError, "regenerate secret failed", err)
+		return
+	}
+	h.HeaderNames = s.webhookHeaderNames(headers)
 	s.invalidateWebhooks(r.Context(), t.ID)
 	writeJSON(w, http.StatusOK, h)
 }
