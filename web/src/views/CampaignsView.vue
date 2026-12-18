@@ -427,7 +427,7 @@ const dateLabel = (value: string | null) => value ? new Date(value).toLocaleStri
             <div data-field>
               <label for="r-paste">Or paste phone numbers</label>
               <textarea id="r-paste" v-model="pasted" class="mono" rows="6" placeholder="One phone number per line" :disabled="busy" />
-              <small data-hint>Validated as Indian mobile numbers.</small>
+              <small data-hint>Checked against the countries this server may call (Indian mobile numbers by default).</small>
             </div>
             <Button block :disabled="busy || !pasted.trim()" @click="action(importPaste)"><Plus :size="16" />Add recipients</Button>
             <div v-if="importResult" class="vstack gap-2 mt-4">

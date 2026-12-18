@@ -97,7 +97,7 @@ Some carriers check the host part of the `From` header and expect your own circu
 | `airtel`, `jio`, `tata` | Indian numbers, normalized to `+91XXXXXXXXXX`. Accepts `+91`, `91`, `0`-prefixed and bare 10-digit forms of mobile numbers starting 6–9. Anything else is rejected before it reaches the carrier. |
 | `generic` | No normalization; the number is passed as given. |
 
-Every outbound call is dialed by the media gateway today (`POST /v1/calls`, `POST /v1/calls/connect`, and an IVR [transfer to a number](/tring/features/ivr-flows/#transfer)), and the gateway always uses the Indian rules. So a `generic` trunk can't yet dial numbers outside India.
+Every outbound call is dialed by the media gateway today (`POST /v1/calls`, `POST /v1/calls/connect`, and an IVR [transfer to a number](/tring/features/ivr-flows/#transfer)), and the gateway uses the server's [outbound number rules](/tring/getting-started/configuration/#outbound-number-rules), not the trunk's provider. By default those allow only Indian mobile numbers. To call other countries, set `TRING_DIAL_DEFAULT_COUNTRY_CODE` and `TRING_DIAL_ALLOWED_PREFIXES` on the server.
 
 :::caution[Keep FreeSWITCH private]
 Only open the trunk profile's SIP port and RTP range to your carrier's IP ranges. Trunk credentials are stored in the database in plain text; restrict database access accordingly.

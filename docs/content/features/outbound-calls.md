@@ -37,7 +37,7 @@ curl -sS -X POST https://api.example.com/v1/calls \
 | Field | Required | What it does |
 |---|---|---|
 | `agent_id` | yes | The agent's UUID or `sip_username`. |
-| `to` | yes | Destination, normalized to an Indian `+91` mobile number. An invalid number is rejected with `400` before anything is dialed. |
+| `to` | yes | Destination, normalized by the server's [outbound number rules](/tring/getting-started/configuration/#outbound-number-rules) (by default, an Indian `+91` mobile number). An invalid number, or one in a country the server doesn't allow, is rejected with `400` before anything is dialed. |
 | `agent_label` | no | Non-sensitive text shown to the agent, such as a ticket or account reference. The agent never receives `to`. |
 | `caller_id` | no | The number the customer sees, instead of the trunk's own number. Must be one of your tenant's active numbers ([caller-ID rule](/tring/features/numbers-and-trunks/#caller-id-ownership)). |
 
@@ -54,7 +54,7 @@ curl -sS -X POST https://api.example.com/v1/calls/connect \
   -d '{"agent_number":"+919800000003","client_number":"+919800000001"}'
 ```
 
-Both numbers are normalized to Indian `+91` mobile numbers. Both legs show your primary trunk's number. While the client's phone rings, the agent hears your hold music. This endpoint has **no** `caller_id` override, and it uses only the first selected trunk. The call record has no `agent_id`; a call that never connects ends `failed` with a `hangup_cause` saying which side didn't answer ([details](/tring/api-reference/calls/#post-v1callsconnect)).
+Both numbers are normalized by the server's [outbound number rules](/tring/getting-started/configuration/#outbound-number-rules) (by default, Indian `+91` mobile numbers). Both legs show your primary trunk's number. While the client's phone rings, the agent hears your hold music. This endpoint has **no** `caller_id` override, and it uses only the first selected trunk. The call record has no `agent_id`; a call that never connects ends `failed` with a `hangup_cause` saying which side didn't answer ([details](/tring/api-reference/calls/#post-v1callsconnect)).
 
 ## Number masking
 

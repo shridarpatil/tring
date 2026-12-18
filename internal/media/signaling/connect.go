@@ -19,7 +19,6 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/shridarpatil/tring/internal/authtoken"
-	"github.com/shridarpatil/tring/internal/dial"
 	"github.com/shridarpatil/tring/internal/logging"
 	"github.com/shridarpatil/tring/internal/media/room"
 	"github.com/shridarpatil/tring/internal/trunkselect"
@@ -39,11 +38,11 @@ func (s *Server) Connect(ctx context.Context, tenant uuid.UUID, agentNumber, cli
 	if s.cfg.Originator == nil || s.cfg.Trunks == nil || s.cfg.Calls == nil {
 		return uuid.Nil, errDialUnavailable
 	}
-	agent, err := dial.India(agentNumber)
+	agent, err := s.cfg.Dial.Normalize(agentNumber)
 	if err != nil {
 		return uuid.Nil, fmt.Errorf("%w: agent_number: %v", errDialInvalidNumber, err)
 	}
-	client, err := dial.India(clientNumber)
+	client, err := s.cfg.Dial.Normalize(clientNumber)
 	if err != nil {
 		return uuid.Nil, fmt.Errorf("%w: client_number: %v", errDialInvalidNumber, err)
 	}

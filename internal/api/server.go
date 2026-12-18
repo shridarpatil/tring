@@ -22,6 +22,7 @@ import (
 	"github.com/shridarpatil/tring/internal/cache"
 	"github.com/shridarpatil/tring/internal/campaign"
 	"github.com/shridarpatil/tring/internal/db"
+	"github.com/shridarpatil/tring/internal/dial"
 	"github.com/shridarpatil/tring/internal/events"
 	"github.com/shridarpatil/tring/internal/freeswitch"
 	"github.com/shridarpatil/tring/internal/presence"
@@ -109,6 +110,9 @@ type Config struct {
 	// to build the SSO redirect URI.
 	ConsolePublicURL string
 
+	// Dial decides which numbers a campaign may call (the gateway applies the
+	// same rules when it dials). The zero value is India only.
+	Dial dial.Rules
 	// OutboundAllow are private CIDRs tenant-supplied URLs (webhooks) may
 	// still reach — the operator's escape hatch for an on-prem CRM. Empty (the
 	// default) = public internet only. See internal/safehttp.
@@ -201,6 +205,8 @@ type Server struct {
 	// outboundAllow: private CIDRs webhook URLs may target (validated on create;
 	// enforced again at delivery by the notifier's safehttp client).
 	outboundAllow []netip.Prefix
+	// dial: which numbers a campaign may call (zero = India only).
+	dial dial.Rules
 
 	secrets *secretbox.Box // nil = plaintext mode (no TRING_SECRETS_KEY)
 	hooks   Webhooks       // nil = webhooks off
@@ -264,6 +270,7 @@ func NewServer(cfg Config) *Server {
 		ssoHTTP:           safehttp.NewClient(cfg.OutboundAllow, 10*time.Second),
 		consolePublicURL:  strings.TrimRight(cfg.ConsolePublicURL, "/"),
 		outboundAllow:     cfg.OutboundAllow,
+		dial:              cfg.Dial,
 		secrets:           cfg.Secrets,
 		hooks:             cfg.Webhooks,
 		version:           cfg.Version,

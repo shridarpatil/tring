@@ -13,6 +13,7 @@ import (
 	"github.com/shridarpatil/tring/internal/cache"
 	"github.com/shridarpatil/tring/internal/config"
 	"github.com/shridarpatil/tring/internal/db"
+	"github.com/shridarpatil/tring/internal/dial"
 	"github.com/shridarpatil/tring/internal/events"
 	"github.com/shridarpatil/tring/internal/logging"
 	"github.com/shridarpatil/tring/internal/queries"
@@ -27,6 +28,7 @@ type deps struct {
 	log           *slog.Logger
 	secrets       *secretbox.Box // nil when secrets_key is unset
 	outboundAllow []netip.Prefix
+	dial          dial.Rules        // which numbers outbound calls may reach
 	cache         *cache.Cache      // nil when Redis is unreachable
 	rdb           *redis.Client     // the inbound queue and gateway heartbeat; nil when cache is
 	pub           *events.Publisher // nil when Redis is unreachable
@@ -61,6 +63,14 @@ func newDeps(k *koanf.Koanf, gatewayOnly bool) (*deps, error) {
 		return nil, fmt.Errorf("invalid outbound_allow_cidrs: %w", err)
 	}
 	d.outboundAllow = allow
+
+	// Refuse to start on a typo here: a rule that silently fell back to the
+	// default would block, or open, countries the operator didn't mean.
+	rules, err := dial.NewRules(k.String("dial_default_country_code"), csv(k.String("dial_allowed_prefixes")))
+	if err != nil {
+		return nil, fmt.Errorf("invalid dial_default_country_code / dial_allowed_prefixes: %w", err)
+	}
+	d.dial = rules
 
 	// Shared Redis: agent presence, single-use call tokens, the DID/flow cache
 	// (the api invalidates what the gateway caches). Optional here: log-and-

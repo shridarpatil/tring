@@ -158,6 +158,7 @@ func startAPI(d *deps, o options) (*apiRole, error) {
 		Webhooks:          notifier,
 		TrustedProxies:    csv(k.String("trusted_proxies")),
 		OutboundAllow:     d.outboundAllow,
+		Dial:              d.dial,
 		Secrets:           d.secrets,
 		Version:           version,
 		Logger:            logger,

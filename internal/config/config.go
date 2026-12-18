@@ -76,6 +76,14 @@ var defaults = map[string]any{
 	// overrides EVERY block — listing 127.0.0.0/8 or 169.254.0.0/16 re-opens
 	// local services / cloud credentials to every tenant, so don't.
 	"outbound_allow_cidrs": "",
+	// Outbound number rules (both roles; internal/dial). A number written
+	// without a country code gets dial_default_country_code. Only numbers in
+	// dial_allowed_prefixes ("+91,+972") can be called, plus the default
+	// country: anything else is refused, so a leaked key can't run up
+	// international calls; "*" allows every country. Indian numbers must be
+	// mobiles.
+	"dial_default_country_code": "91",
+	"dial_allowed_prefixes":     "",
 	// WebRTC media gateway (ADR-001): browser-facing HTTP signaling + media.
 	// gateway_public_url is the browser-reachable base URL of the gateway the
 	// API hands to visitors in a mint response (override per environment).

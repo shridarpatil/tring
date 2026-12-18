@@ -224,6 +224,35 @@ An inbound phone or WhatsApp call is not sent straight to a gateway. FreeSWITCH 
 Inbound phone calls need Redis and the api. While either is down, callers ring and nobody answers; calls still ringing when it comes back are answered, and the rest end at `TRING_PARK_SECONDS` as missed calls. There is no fallback path.
 :::
 
+### Outbound number rules
+
+These decide which numbers Tring will dial, for every kind of outbound call: `POST /v1/calls`, `POST /v1/calls/connect`, campaigns, and numbers a flow or agent dials. Set them the same on the **api** and the **gateway**. Inbound calls are not affected.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `TRING_DIAL_DEFAULT_COUNTRY_CODE` | `91` | The country code given to a number written without one, digits only (`972`, `44`, `1`). That country can always be called. |
+| `TRING_DIAL_ALLOWED_PREFIXES` | empty | Other countries that may be called: comma-separated prefixes, each `+` and up to 7 digits (`+1,+44`). A longer prefix narrows it, for example `+447` for UK mobiles only. `*` allows every country. |
+
+How a number is read:
+
+- **Starts with `+` or `00`:** an international number. It must be 8 to 15 digits and begin with the default country code or an allowed prefix (any country with `*`), otherwise the call is rejected with `400`.
+- **Anything else:** a national number of the default country. One leading `0` is dropped and the country code is added, so with `972`, `050-123-4567` becomes `+972501234567`. Write numbers of other countries with `+`.
+- **Indian numbers** (`+91`, or any national number when the default is `91`) must be mobiles: 10 digits starting 6 to 9. Landlines are rejected.
+- Spaces, dashes, dots and brackets are ignored.
+
+For example, a server in Israel that also calls the US:
+
+```bash
+TRING_DIAL_DEFAULT_COUNTRY_CODE=972
+TRING_DIAL_ALLOWED_PREFIXES=+1
+```
+
+Outside India only the length and the country are checked, not the country's numbering plan; a number that doesn't exist is rejected by the carrier. Both binaries refuse to start on a malformed value.
+
+:::caution
+Allow only the countries you call. Anyone holding a tenant API key or an agent login can place calls, and international calls are billed by your carrier. `TRING_DIAL_ALLOWED_PREFIXES=*` removes the check for every country: use it only when your carrier limits where the trunk can call, or you trust everyone who can place a call.
+:::
+
 ## 6. Call recording storage
 
 Recording, its sample rate and its S3 bucket are per-tenant settings (see [Recording and call logs](/tring/features/recording-and-call-logs/#storage)). These variables control the local spool every recording passes through.

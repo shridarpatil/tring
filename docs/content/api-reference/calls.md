@@ -70,7 +70,7 @@ The media gateway places the call, so it's handled like every other gateway call
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `agent_id` | string | yes | The agent's UUID or `sip_username`, in your tenant. With `sip_username` you can pass your CRM's own user ID if you used it as the agent's SIP username. |
-| `to` | string | yes | Destination number, normalised to Indian E.164 (`+91XXXXXXXXXX`; `+91`, `91`, `0`-prefixed and bare 10-digit mobile numbers are accepted). |
+| `to` | string | yes | Destination number, normalised to E.164 by the server's [outbound number rules](/tring/getting-started/configuration/#outbound-number-rules). By default that is Indian mobile numbers only (`+91XXXXXXXXXX`; `+91`, `91`, `0`-prefixed and bare 10-digit forms are accepted). |
 | `agent_label` | string | no | Text shown to the agent for this call, for example a ticket reference. Don't put the customer's number or other personal data here. Empty shows a generic label. |
 | `caller_id` | string | no | The number the customer sees. Must be one of your tenant's **active** numbers (any type), matched exactly. Use it, for example, to present your support line on a masked callback. Empty uses the first-choice trunk's own DID. |
 
@@ -145,7 +145,7 @@ The media gateway places the call, so it's handled like every other gateway call
 | `agent_number` | string | yes | Rung first. |
 | `client_number` | string | yes | Dialed once the agent answers. |
 
-Both numbers are normalised to Indian E.164 (`+91XXXXXXXXXX`; `+91`, `91`, `0`-prefixed and bare 10-digit mobile numbers are accepted). Only the first-choice trunk is used; there's no failover between trunks. There's no `caller_id` override. Each number rings for up to 60 seconds.
+Both numbers are normalised to E.164 by the server's [outbound number rules](/tring/getting-started/configuration/#outbound-number-rules) (by default, Indian mobile numbers only: `+91XXXXXXXXXX`; `+91`, `91`, `0`-prefixed and bare 10-digit forms are accepted). Only the first-choice trunk is used; there's no failover between trunks. There's no `caller_id` override. Each number rings for up to 60 seconds.
 
 ```bash
 curl -sS -X POST "$TRING_URL/v1/calls/connect" \
