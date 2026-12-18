@@ -226,29 +226,25 @@ Inbound phone calls need Redis and the api. While either is down, callers ring a
 
 ### Outbound number rules
 
-This decides which countries Tring will dial, for every kind of outbound call: `POST /v1/calls`, `POST /v1/calls/connect`, campaigns, and numbers a flow or agent dials. Set it the same on the **api** and the **gateway**. Inbound calls are not affected.
+This decides which numbers Tring will dial, for every kind of outbound call: `POST /v1/calls`, `POST /v1/calls/connect`, campaigns, and numbers a flow or agent dials. Set it the same on the **api** and the **gateway**. Inbound calls are not affected.
 
 | Variable | Default | What it does |
 |---|---|---|
-| `TRING_DIAL_ALLOWED_PREFIXES` | `+91` | The countries that may be called: comma-separated prefixes, each `+` and up to 7 digits (`+91,+972,+1`). A longer prefix narrows it, for example `+447` for UK mobiles only. `*` allows every country. |
+| `TRING_DIAL_ALLOW_INTERNATIONAL` | `false` | `false`: only Indian mobile numbers can be called. `true`: numbers in any country can be called, written with `+` and their country code. |
 
-How a number is read:
+With it off, a number must be an Indian mobile: `+91…`, `91…`, `0…` or the bare 10 digits, starting 6 to 9. Anything else is rejected with `400`.
 
-- **Starts with `+` or `00`:** it carries its country code. It must be 8 to 15 digits and begin with an allowed prefix (any country with `*`), otherwise the call is rejected with `400`.
-- **No country code:** taken as an Indian number, in the forms India has always accepted (`91…`, `0…` or the bare 10 digits). Anything else is rejected with "write the number with + and its country code". Tring does not guess another country's local format: a leading `0` or a missing country code means different things in different countries, and a wrong guess dials a wrong number.
-- **Indian numbers** must be mobiles: 10 digits starting 6 to 9. Landlines are rejected.
+With it on:
+
+- **Starts with `+` or `00`:** it carries its country code and is dialed as written. It must be 8 to 15 digits.
+- **No country code:** taken as an Indian number, in the forms above. Anything else is rejected with "write the number with + and its country code". Tring does not guess another country's local format: a leading `0` or a missing country code means different things in different countries, and a wrong guess dials a wrong number.
+- **Indian numbers** must still be mobiles. Landlines are rejected.
 - Spaces, dashes, dots and brackets are ignored.
 
-For example, a server in Israel that also calls the US, and not India:
-
-```bash
-TRING_DIAL_ALLOWED_PREFIXES=+972,+1
-```
-
-Numbers are then entered as `+972501234567` or `+14155551234`. Outside India only the length and the country are checked, not the country's numbering plan; a number that doesn't exist is rejected by the carrier. Both binaries refuse to start on a malformed value.
+Outside India only the length is checked, not the country's numbering plan; a number that doesn't exist is rejected by the carrier.
 
 :::caution
-Allow only the countries you call. Anyone holding a tenant API key or an agent login can place calls, and international calls are billed by your carrier. `*` removes the check for every country: use it only when your carrier limits where the trunk can call, or you trust everyone who can place a call.
+With international calls on, Tring does not limit which countries can be called. Anyone holding a tenant API key or an agent login can place calls, and your carrier bills you for them. If you only call a few countries, ask your carrier to restrict the trunk to those.
 :::
 
 ## 6. Call recording storage

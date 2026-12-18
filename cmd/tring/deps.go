@@ -64,13 +64,7 @@ func newDeps(k *koanf.Koanf, gatewayOnly bool) (*deps, error) {
 	}
 	d.outboundAllow = allow
 
-	// Refuse to start on a typo here: a rule that silently fell back to the
-	// default would block, or open, countries the operator didn't mean.
-	rules, err := dial.NewRules(csv(k.String("dial_allowed_prefixes")))
-	if err != nil {
-		return nil, fmt.Errorf("invalid dial_allowed_prefixes: %w", err)
-	}
-	d.dial = rules
+	d.dial = dial.Rules{International: k.Bool("dial_allow_international")}
 
 	// Shared Redis: agent presence, single-use call tokens, the DID/flow cache
 	// (the api invalidates what the gateway caches). Optional here: log-and-

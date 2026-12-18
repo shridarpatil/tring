@@ -451,7 +451,7 @@ func (c *connectCallLog) TimeoutWrapUp(context.Context, uuid.UUID, uuid.UUID) (b
 }
 
 // Outbound numbers follow the deployment's dial rules: India only by default,
-// other countries once the operator allows them.
+// any country once the operator turns international calls on.
 func TestConnectFollowsDialRules(t *testing.T) {
 	srv := newConnectServer(t, newConnectOriginator(), newConnectCallLog())
 	srv.cfg.Trunks = fakeTrunkResolver{} // no trunk: a number that passes the rules stops here
@@ -459,16 +459,9 @@ func TestConnectFollowsDialRules(t *testing.T) {
 		t.Errorf("Israeli number under the default rules: err = %v, want errDialInvalidNumber", err)
 	}
 
-	rules, err := dial.NewRules([]string{"+91", "+972"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv.cfg.Dial = rules
+	srv.cfg.Dial = dial.Rules{International: true}
 	if _, err := srv.Connect(context.Background(), uuid.New(), "+972 50-123-4567", "9812345678"); !errors.Is(err, errDialNoTrunk) {
-		t.Errorf("an allowed country: err = %v, want the numbers accepted (errDialNoTrunk)", err)
-	}
-	if _, err := srv.Connect(context.Background(), uuid.New(), "+972501234567", "+14155551234"); !errors.Is(err, errDialInvalidNumber) {
-		t.Errorf("a country that isn't allowed: err = %v, want errDialInvalidNumber", err)
+		t.Errorf("international calls on: err = %v, want the numbers accepted (errDialNoTrunk)", err)
 	}
 	if _, err := srv.Connect(context.Background(), uuid.New(), "050-123-4567", "9812345678"); !errors.Is(err, errDialInvalidNumber) {
 		t.Errorf("a foreign number without its country code: err = %v, want errDialInvalidNumber", err)

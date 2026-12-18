@@ -71,7 +71,7 @@ func (s *Server) originateOn(ctx context.Context, roomID room.RoomID, tenant uui
 		return nil, "", to, errDialUnavailable
 	}
 
-	// Normalize to E.164 by the deployment's rules (allowed countries) here, so a number we won't dial fails with a clear error
+	// Normalize to E.164 by the deployment's rules (India only, or any country) here, so a number we won't dial fails with a clear error
 	// instead of going to FreeSWITCH and being rejected by the carrier.
 	normalized, err := s.cfg.Dial.Normalize(to)
 	if err != nil {
