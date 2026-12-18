@@ -36,7 +36,7 @@ The definition is JSON:
 | `entry_node` | Id of the first node. The editor always saves its Start node, `node_start`. Required. |
 | `nodes[]` | `id`, `type`, `label`, `position` (editor canvas only) and a type-specific `config` object. |
 | `edges[]` | `from` node id, `to` node id, and `condition`: the **outcome** of the `from` node that follows this edge. |
-| `end_webhook_id` | Optional. The webhook that receives every call event for calls through this flow (answered, ended, recording ready, wrapped up). Set with **Call events** in the editor's toolbar. See [Webhooks](/tring/features/webhooks/). |
+| `end_webhook_id` | Optional. The webhook that receives every call event for calls that enter through this flow (answered, ended, recording ready, wrapped up). Not used for calls that reach this flow through another flow's [Go to flow](#go-to-flow). Set with **Call events** in the editor's toolbar. See [Webhooks](/tring/features/webhooks/). |
 
 ### How a call walks the graph
 
@@ -196,6 +196,8 @@ Hours are evaluated in the server's timezone (`TZ`, see [Configuration](/tring/g
 `type: "goto_flow"`. Config: `flow_id`, the target flow.
 
 On a live call the caller carries on at the start of the target flow, keeping any values gathered so far. The target flow must be active; if it is inactive or deleted the call ends at this step with an error. Two flows that send callers to each other stop after 64 steps.
+
+Call events (`call.answered`, `call.ended`, `call.recording_ready`, `call.wrapped_up`) keep going to the **Call events** webhook of the flow the call entered. The target flow's Call events webhook is not used for calls that arrive through this step, so set it on the entry flow: if the entry flow has none, the call sends no call events. A step's **Notify webhook** in the target flow is sent as usual.
 
 :::note
 The Test panel does not follow the jump: it stops at this node with "would jump to flow …". Test the target flow on its own. Campaigns do not accept flows with a Go to flow node.

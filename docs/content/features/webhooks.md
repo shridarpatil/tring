@@ -23,6 +23,8 @@ Nodes that send a webhook show a bell icon on the canvas.
 - **A transfer node** sends `answered` the moment an agent or the dialed number picks up, or `no_answer`.
 - **Call events** sends the call record at each stage: `call.answered` with the agent who picked up (use it for a CRM screen-pop), `call.ended` with duration and hang-up cause, `call.recording_ready` with the recording link, and `call.wrapped_up` with the disposition, notes and tags the agent chose.
 
+A call uses the **Call events** webhook of the flow it entered: the one its number or web widget points at. When that flow hands the call to another with [Go to flow](/tring/features/ivr-flows/#go-to-flow), the other flow's Call events webhook is not used, so a call whose entry flow has none sends no call events. Set Call events on every flow that calls can enter. Step webhooks are not affected: a step in the target flow sends to its own **Notify webhook**.
+
 `call.wrapped_up` is sent once per wrap-up, by whichever closes it: the agent's save (sent by the API) or the timer running out (sent by the gateway, with `disposition: null`). A timeout that loses the race to a save sends nothing. It is also sent on every [`PATCH /v1/calls/{id}/wrap-up`](/tring/api-reference/dispositions-and-tags/#patch-v1callsidwrap-up). Calls that ran no flow send none.
 
 A webhook that is **disabled** on the Webhooks page is never sent, from any flow. Turn it back on and every flow that picks it sends again, with no flow changes. Webhooks are sent in the background, so a slow or failing endpoint never delays the caller. This is the difference from the [HTTP callback node](/tring/features/ivr-flows/#http-callback), which waits for your response and branches on it.
