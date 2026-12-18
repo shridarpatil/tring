@@ -459,15 +459,18 @@ func TestConnectFollowsDialRules(t *testing.T) {
 		t.Errorf("Israeli number under the default rules: err = %v, want errDialInvalidNumber", err)
 	}
 
-	rules, err := dial.NewRules("972", nil)
+	rules, err := dial.NewRules([]string{"+91", "+972"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	srv.cfg.Dial = rules
-	if _, err := srv.Connect(context.Background(), uuid.New(), "050-123-4567", "+972521234567"); !errors.Is(err, errDialNoTrunk) {
-		t.Errorf("Israeli numbers with 972 as the default country: err = %v, want them accepted (errDialNoTrunk)", err)
+	if _, err := srv.Connect(context.Background(), uuid.New(), "+972 50-123-4567", "9812345678"); !errors.Is(err, errDialNoTrunk) {
+		t.Errorf("an allowed country: err = %v, want the numbers accepted (errDialNoTrunk)", err)
 	}
-	if _, err := srv.Connect(context.Background(), uuid.New(), "050-123-4567", "+14155551234"); !errors.Is(err, errDialInvalidNumber) {
+	if _, err := srv.Connect(context.Background(), uuid.New(), "+972501234567", "+14155551234"); !errors.Is(err, errDialInvalidNumber) {
 		t.Errorf("a country that isn't allowed: err = %v, want errDialInvalidNumber", err)
+	}
+	if _, err := srv.Connect(context.Background(), uuid.New(), "050-123-4567", "9812345678"); !errors.Is(err, errDialInvalidNumber) {
+		t.Errorf("a foreign number without its country code: err = %v, want errDialInvalidNumber", err)
 	}
 }

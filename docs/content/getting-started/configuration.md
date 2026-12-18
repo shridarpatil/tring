@@ -226,31 +226,29 @@ Inbound phone calls need Redis and the api. While either is down, callers ring a
 
 ### Outbound number rules
 
-These decide which numbers Tring will dial, for every kind of outbound call: `POST /v1/calls`, `POST /v1/calls/connect`, campaigns, and numbers a flow or agent dials. Set them the same on the **api** and the **gateway**. Inbound calls are not affected.
+This decides which countries Tring will dial, for every kind of outbound call: `POST /v1/calls`, `POST /v1/calls/connect`, campaigns, and numbers a flow or agent dials. Set it the same on the **api** and the **gateway**. Inbound calls are not affected.
 
 | Variable | Default | What it does |
 |---|---|---|
-| `TRING_DIAL_DEFAULT_COUNTRY_CODE` | `91` | The country code given to a number written without one, digits only (`972`, `44`, `1`). That country can always be called. |
-| `TRING_DIAL_ALLOWED_PREFIXES` | empty | Other countries that may be called: comma-separated prefixes, each `+` and up to 7 digits (`+1,+44`). A longer prefix narrows it, for example `+447` for UK mobiles only. `*` allows every country. |
+| `TRING_DIAL_ALLOWED_PREFIXES` | `+91` | The countries that may be called: comma-separated prefixes, each `+` and up to 7 digits (`+91,+972,+1`). A longer prefix narrows it, for example `+447` for UK mobiles only. `*` allows every country. |
 
 How a number is read:
 
-- **Starts with `+` or `00`:** an international number. It must be 8 to 15 digits and begin with the default country code or an allowed prefix (any country with `*`), otherwise the call is rejected with `400`.
-- **Anything else:** a national number of the default country. One leading `0` is dropped and the country code is added, so with `972`, `050-123-4567` becomes `+972501234567`. A number that already starts with the default country code and is 11 digits or more is taken as having it (`972501234567` becomes `+972501234567`, not `+972972…`). Write numbers of other countries with `+`: without it, one longer than 11 digits is rejected rather than dialed as a wrong number.
-- **Indian numbers** (`+91`, or any national number when the default is `91`) must be mobiles: 10 digits starting 6 to 9. Landlines are rejected.
+- **Starts with `+` or `00`:** it carries its country code. It must be 8 to 15 digits and begin with an allowed prefix (any country with `*`), otherwise the call is rejected with `400`.
+- **No country code:** taken as an Indian number, in the forms India has always accepted (`91…`, `0…` or the bare 10 digits). Anything else is rejected with "write the number with + and its country code". Tring does not guess another country's local format: a leading `0` or a missing country code means different things in different countries, and a wrong guess dials a wrong number.
+- **Indian numbers** must be mobiles: 10 digits starting 6 to 9. Landlines are rejected.
 - Spaces, dashes, dots and brackets are ignored.
 
-For example, a server in Israel that also calls the US:
+For example, a server in Israel that also calls the US, and not India:
 
 ```bash
-TRING_DIAL_DEFAULT_COUNTRY_CODE=972
-TRING_DIAL_ALLOWED_PREFIXES=+1
+TRING_DIAL_ALLOWED_PREFIXES=+972,+1
 ```
 
-Outside India only the length and the country are checked, not the country's numbering plan; a number that doesn't exist is rejected by the carrier. Both binaries refuse to start on a malformed value.
+Numbers are then entered as `+972501234567` or `+14155551234`. Outside India only the length and the country are checked, not the country's numbering plan; a number that doesn't exist is rejected by the carrier. Both binaries refuse to start on a malformed value.
 
 :::caution
-Allow only the countries you call. Anyone holding a tenant API key or an agent login can place calls, and international calls are billed by your carrier. `TRING_DIAL_ALLOWED_PREFIXES=*` removes the check for every country: use it only when your carrier limits where the trunk can call, or you trust everyone who can place a call.
+Allow only the countries you call. Anyone holding a tenant API key or an agent login can place calls, and international calls are billed by your carrier. `*` removes the check for every country: use it only when your carrier limits where the trunk can call, or you trust everyone who can place a call.
 :::
 
 ## 6. Call recording storage

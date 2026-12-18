@@ -55,9 +55,8 @@ type Config struct {
 	TURNTTL    time.Duration
 	// Grace is the room reconnect window (0 → room.DefaultGrace).
 	Grace time.Duration
-	// Dial decides which numbers outbound calls may reach and how a number
-	// written without a country code is read (dial_default_country_code,
-	// dial_allowed_prefixes). The zero value is India only.
+	// Dial decides which countries outbound calls may reach
+	// (dial_allowed_prefixes). The zero value is India only.
 	Dial dial.Rules
 	// TransferTimeouts resolves a tenant's transfer timeout: how long an
 	// agent's transfer rings before the call goes back to them (flowstore.Store

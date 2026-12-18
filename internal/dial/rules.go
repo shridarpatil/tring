@@ -7,27 +7,36 @@ import (
 	"strings"
 )
 
-// ErrNotAllowed is a well-formed number in a country this deployment doesn't
-// dial (dial_allowed_prefixes).
-var ErrNotAllowed = errors.New("calls to this country are not allowed")
+var (
+	// ErrNotAllowed is a well-formed number in a country this deployment
+	// doesn't dial (dial_allowed_prefixes).
+	ErrNotAllowed = errors.New("calls to this country are not allowed")
+	// ErrNoCountryCode is a number written without its country code where
+	// that can't be taken for an Indian one.
+	ErrNoCountryCode = errors.New("write the number with + and its country code")
+)
 
-// indiaCC is the country code whose numbers keep India's own stricter rules.
-const indiaCC = "91"
+const (
+	// indiaPrefix is the one country whose numbers may be written without a
+	// country code, and which keeps its own stricter rules (India).
+	indiaPrefix = "+91"
+	// AnyCountry, as an allowed prefix, lets every country be dialed.
+	AnyCountry = "*"
+)
 
 var (
-	countryCode   = regexp.MustCompile(`^[1-9]\d{0,2}$`)
 	allowedPrefix = regexp.MustCompile(`^\+[1-9]\d{0,6}$`)
 	// e164 is a full international number: + and 8 to 15 digits.
 	e164 = regexp.MustCompile(`^\+[1-9]\d{7,14}$`)
 )
 
-// Rules decides which numbers a deployment dials and how a number written
-// without a country code is read. The zero value is India only, which is what
-// every deployment did before the rules could be set.
+// Rules decides which countries a deployment dials. The zero value is India
+// only, which is what every deployment did before the rules could be set.
+//
+// Only Indian numbers may be written without a country code. Guessing another
+// country's national format (its trunk prefix, whether a leading 0 is part of
+// the number) dials wrong numbers, so every other number must carry its own.
 type Rules struct {
-	// defaultCC is the country code given to a number written without one
-	// ("" = India).
-	defaultCC string
 	// allowed are the "+<digits>" prefixes that may be dialed (nil = +91).
 	// A leaked API key or agent login can place calls, so anything not listed
 	// is refused rather than left to the carrier's bill.
@@ -36,22 +45,11 @@ type Rules struct {
 	anyCountry bool
 }
 
-// AnyCountry, as an allowed prefix, lets every country be dialed.
-const AnyCountry = "*"
-
-// NewRules builds the rules from config: defaultCC is a bare country code
-// ("91", "972"), allowed a list of "+<digits>" prefixes, or AnyCountry for no
-// country check. Empty values mean India. The default country is always
-// dialable.
-func NewRules(defaultCC string, allowed []string) (Rules, error) {
-	defaultCC = strings.TrimPrefix(strings.TrimSpace(defaultCC), "+")
-	if defaultCC == "" {
-		defaultCC = indiaCC
-	}
-	if !countryCode.MatchString(defaultCC) {
-		return Rules{}, fmt.Errorf("default country code %q: want 1-3 digits, like 91", defaultCC)
-	}
-	r := Rules{defaultCC: defaultCC, allowed: []string{"+" + defaultCC}}
+// NewRules builds the rules from config: a list of "+<digits>" prefixes that
+// may be dialed, or AnyCountry for no country check. An empty list means
+// India only.
+func NewRules(allowed []string) (Rules, error) {
+	var r Rules
 	for _, p := range allowed {
 		if p = strings.TrimSpace(p); p == "" {
 			continue
@@ -68,42 +66,34 @@ func NewRules(defaultCC string, allowed []string) (Rules, error) {
 	return r, nil
 }
 
-// maxNational is the longest national number taken without a country code
-// (China's and Brazil's mobiles are 11 digits). Anything longer is another
-// country's number written without its +: adding our country code would dial
-// a wrong number, so it is refused.
-const maxNational = 11
-
-// nationalToE164 reads digits, a number written without + or 00, as a number
-// of country cc ("" = unusable). Written with the trunk prefix 0 it is
-// national. Starting with the country code and too long to be national
-// ("972501234567"), it already has its country code, as people often write it,
-// and gets only the +. Anything else is national.
-func nationalToE164(digits, cc string) string {
-	if n := strings.TrimPrefix(digits, "0"); n != digits {
-		if len(n) > maxNational {
-			return ""
+// allows reports whether an E.164 number is in a country that may be dialed.
+func (r Rules) allows(number string) bool {
+	if r.anyCountry {
+		return true
+	}
+	if len(r.allowed) == 0 {
+		return strings.HasPrefix(number, indiaPrefix)
+	}
+	for _, p := range r.allowed {
+		if strings.HasPrefix(number, p) {
+			return true
 		}
-		return "+" + cc + n
 	}
-	if strings.HasPrefix(digits, cc) && len(digits) >= 11 {
-		return "+" + digits
-	}
-	if len(digits) > maxNational {
-		return ""
-	}
-	return "+" + cc + digits
+	return false
+}
+
+// indiaOnly reports whether India is the only country dialed, which decides
+// what a caller is told about a number that isn't an Indian one.
+func (r Rules) indiaOnly() bool {
+	return !r.anyCountry && (len(r.allowed) == 0 || len(r.allowed) == 1 && r.allowed[0] == indiaPrefix)
 }
 
 // Normalize turns a user-supplied number into E.164, or says why it can't be
-// dialed. A number starting with + (or 00) is international and must be in an
-// allowed country. Anything else is a national number of the default country.
-// Indian numbers, however written, keep India's rules (mobiles only).
+// dialed. A number starting with + (or 00) carries its country code and must
+// be in an allowed country. One without is an Indian number in any of the
+// forms India accepts, or it is refused. Indian numbers, however written, keep
+// India's rules (mobiles only).
 func (r Rules) Normalize(raw string) (string, error) {
-	cc, allowed := r.defaultCC, r.allowed
-	if cc == "" {
-		cc, allowed = indiaCC, []string{"+" + indiaCC}
-	}
 	cleaned := stripper.ReplaceAllString(strings.TrimSpace(raw), "")
 	if cleaned == "" {
 		return "", ErrEmpty
@@ -112,28 +102,24 @@ func (r Rules) Normalize(raw string) (string, error) {
 		cleaned = "+" + cleaned[2:]
 	}
 	if !strings.HasPrefix(cleaned, "+") {
-		if cc == indiaCC {
-			return India(cleaned)
+		number, err := India(cleaned)
+		switch {
+		case err != nil && r.indiaOnly():
+			return "", err
+		case err != nil:
+			return "", ErrNoCountryCode
+		case !r.allows(number):
+			return "", ErrNoCountryCode // India isn't dialed here: not an Indian number
 		}
-		cleaned = nationalToE164(cleaned, cc)
-		if cleaned == "" {
-			return "", ErrBadFormat
-		}
+		return number, nil
 	}
 	if !e164.MatchString(cleaned) {
 		return "", ErrBadFormat
 	}
-	ok := r.anyCountry
-	for _, p := range allowed {
-		if strings.HasPrefix(cleaned, p) {
-			ok = true
-			break
-		}
-	}
-	if !ok {
+	if !r.allows(cleaned) {
 		return "", ErrNotAllowed
 	}
-	if strings.HasPrefix(cleaned, "+"+indiaCC) {
+	if strings.HasPrefix(cleaned, indiaPrefix) {
 		return India(cleaned)
 	}
 	return cleaned, nil

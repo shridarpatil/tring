@@ -66,9 +66,9 @@ func newDeps(k *koanf.Koanf, gatewayOnly bool) (*deps, error) {
 
 	// Refuse to start on a typo here: a rule that silently fell back to the
 	// default would block, or open, countries the operator didn't mean.
-	rules, err := dial.NewRules(k.String("dial_default_country_code"), csv(k.String("dial_allowed_prefixes")))
+	rules, err := dial.NewRules(csv(k.String("dial_allowed_prefixes")))
 	if err != nil {
-		return nil, fmt.Errorf("invalid dial_default_country_code / dial_allowed_prefixes: %w", err)
+		return nil, fmt.Errorf("invalid dial_allowed_prefixes: %w", err)
 	}
 	d.dial = rules
 
