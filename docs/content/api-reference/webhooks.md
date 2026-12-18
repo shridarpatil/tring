@@ -23,6 +23,8 @@ A flow test with [`notify_webhooks`](/tring/api-reference/flows/#post-v1flowsids
 
 A disabled or deleted webhook is skipped silently. Call and node events are sent in the background, so they never delay the call. One flow sends all its call events to one webhook, so handle them in one endpoint and ignore event types you don't use.
 
+Call events use the webhook of the flow the call **entered**. A [`goto_flow`](/tring/features/ivr-flows/#go-to-flow) step does not switch to the target flow's `end_webhook_id`: if the entry flow has none, the call sends no call events, whatever the target flow has set. `ivr.node` is sent for steps in the target flow as usual.
+
 :::caution
 - `call.ended` has no `recording_url`: the recording is merged after the call ends. Wait for `call.recording_ready`, sent to the same webhook once the file is stored.
 - Calls your backend places with [`POST /v1/calls`](/tring/api-reference/calls/#post-v1calls) or `/v1/calls/connect` don't run an IVR flow, so they send no webhooks. Poll [`GET /v1/calls/{id}`](/tring/api-reference/calls/#get-v1callsid) for their outcome.
@@ -104,7 +106,7 @@ So one handler can read `data.call.client_ref`, `data.call.agent_sip` and `data.
 
 | `data.node` field | Type | Description |
 |---|---|---|
-| `flow_id` | UUID | The flow the call is running. |
+| `flow_id` | UUID | The flow the call entered. It stays the entry flow's id for steps the call runs in another flow after a `goto_flow`. |
 | `id`, `type`, `label` | string | The step that sent it. `id` is the step's id in the flow definition: the console generates ids like `node_1764592800123_3` (the start step is `node_start`), and the `n_…` ids on this page are illustrative. It changes if the step is deleted and re-added, so match on `type` and `outcome`, or on `label` to tell two steps of the same type apart. |
 | `outcome` | string | The step's result: the edge the flow takes next (`default`, `digit:2`, `timeout`, `in_hours`, `http:2xx`, `no_answer`, …). A transfer sends `answered` when someone picks up. |
 | `dtmf` | string | Keys the caller pressed in this step: the menu choice, or the digits a gather collected. Empty otherwise. |
