@@ -2,6 +2,8 @@ package fsplug
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"strings"
@@ -443,5 +445,23 @@ func TestOriginateOffersRoomCodec(t *testing.T) {
 	}
 	if strings.Contains(strings.ToLower(offer), "opus") {
 		t.Fatalf("PCMA offer still carries Opus:\n%s", offer)
+	}
+}
+
+// An INVITE that times out unanswered (a FreeSWITCH that isn't listening where
+// fsplug_fs_sip points) becomes ErrNoResponse naming the address, instead of
+// a bare transaction timeout. Any other failure is left alone.
+func TestNoResponseNamesFreeSWITCH(t *testing.T) {
+	// What sipgo's WaitAnswer returns when Timer B fires.
+	timeout := errors.Join(errors.New("transaction terminated"), fmt.Errorf("Timer_B timed out. %w", sip.ErrTransactionTimeout))
+	err := noResponse(timeout, "127.0.0.1:5060")
+	if !errors.Is(err, ErrNoResponse) || !errors.Is(err, sip.ErrTransactionTimeout) {
+		t.Fatalf("err = %v, want ErrNoResponse wrapping the timeout", err)
+	}
+	if !strings.Contains(err.Error(), "127.0.0.1:5060") {
+		t.Fatalf("err = %q, want it to name the FreeSWITCH address", err)
+	}
+	if err := noResponse(errors.New("486 Busy Here"), "127.0.0.1:5060"); err != nil {
+		t.Fatalf("a rejection became %v, want nil", err)
 	}
 }
