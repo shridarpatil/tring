@@ -49,6 +49,11 @@ func TestRulesOtherCountry(t *testing.T) {
 	}{
 		{"050-123-4567", "+972501234567", nil}, // national, trunk 0 dropped
 		{"501234567", "+972501234567", nil},    // national, no trunk prefix
+		{"972501234567", "+972501234567", nil}, // country code already there, no +
+		{"972-50-123-4567", "+972501234567", nil},
+		{"97251234", "+97297251234", nil},  // short: a national number that starts 972
+		{"919876543210", "", ErrBadFormat}, // another country's number without +
+		{"0919876543210", "", ErrBadFormat},
 		{"+972 50 123 4567", "+972501234567", nil},
 		{"00972501234567", "+972501234567", nil},
 		{"+14155551234", "+14155551234", nil},   // listed

@@ -236,7 +236,7 @@ These decide which numbers Tring will dial, for every kind of outbound call: `PO
 How a number is read:
 
 - **Starts with `+` or `00`:** an international number. It must be 8 to 15 digits and begin with the default country code or an allowed prefix (any country with `*`), otherwise the call is rejected with `400`.
-- **Anything else:** a national number of the default country. One leading `0` is dropped and the country code is added, so with `972`, `050-123-4567` becomes `+972501234567`. Write numbers of other countries with `+`.
+- **Anything else:** a national number of the default country. One leading `0` is dropped and the country code is added, so with `972`, `050-123-4567` becomes `+972501234567`. A number that already starts with the default country code and is 11 digits or more is taken as having it (`972501234567` becomes `+972501234567`, not `+972972…`). Write numbers of other countries with `+`: without it, one longer than 11 digits is rejected rather than dialed as a wrong number.
 - **Indian numbers** (`+91`, or any national number when the default is `91`) must be mobiles: 10 digits starting 6 to 9. Landlines are rejected.
 - Spaces, dashes, dots and brackets are ignored.
 

@@ -68,6 +68,33 @@ func NewRules(defaultCC string, allowed []string) (Rules, error) {
 	return r, nil
 }
 
+// maxNational is the longest national number taken without a country code
+// (China's and Brazil's mobiles are 11 digits). Anything longer is another
+// country's number written without its +: adding our country code would dial
+// a wrong number, so it is refused.
+const maxNational = 11
+
+// nationalToE164 reads digits, a number written without + or 00, as a number
+// of country cc ("" = unusable). Written with the trunk prefix 0 it is
+// national. Starting with the country code and too long to be national
+// ("972501234567"), it already has its country code, as people often write it,
+// and gets only the +. Anything else is national.
+func nationalToE164(digits, cc string) string {
+	if n := strings.TrimPrefix(digits, "0"); n != digits {
+		if len(n) > maxNational {
+			return ""
+		}
+		return "+" + cc + n
+	}
+	if strings.HasPrefix(digits, cc) && len(digits) >= 11 {
+		return "+" + digits
+	}
+	if len(digits) > maxNational {
+		return ""
+	}
+	return "+" + cc + digits
+}
+
 // Normalize turns a user-supplied number into E.164, or says why it can't be
 // dialed. A number starting with + (or 00) is international and must be in an
 // allowed country. Anything else is a national number of the default country.
@@ -88,8 +115,10 @@ func (r Rules) Normalize(raw string) (string, error) {
 		if cc == indiaCC {
 			return India(cleaned)
 		}
-		// National format: drop the trunk prefix 0 and add the country code.
-		cleaned = "+" + cc + strings.TrimPrefix(cleaned, "0")
+		cleaned = nationalToE164(cleaned, cc)
+		if cleaned == "" {
+			return "", ErrBadFormat
+		}
 	}
 	if !e164.MatchString(cleaned) {
 		return "", ErrBadFormat
