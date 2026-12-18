@@ -62,6 +62,10 @@ func terminateEstablished(dlg *sipgo.DialogClientSession) {
 	_ = dlg.Bye(context.Background())
 }
 
+// ErrNoResponse is Originate's failure when FreeSWITCH never replied to the
+// INVITE: it isn't listening at fsplug_fs_sip, or something drops the packets.
+var ErrNoResponse = errors.New("fsplug: no SIP response from FreeSWITCH")
+
 // Originate places an outbound call via FreeSWITCH and returns the answered leg.
 // It implements room.Originator. Originate blocks until the call is answered,
 // fails, or ctx is cancelled; onProgress is called with a synthetic "ringing"
@@ -114,6 +118,14 @@ func (p *Plug) Originate(ctx context.Context, req room.OriginateRequest, onProgr
 	}
 	if err := dlg.WaitAnswer(ctx, sipgo.AnswerOptions{}); err != nil {
 		m.Close()
+		if errors.Is(err, sip.ErrTransactionTimeout) {
+			// Nothing replied at all, not even a rejection: the INVITE never
+			// reached FreeSWITCH. Say where it went, as the usual cause is
+			// this address not being the one FreeSWITCH listens on.
+			p.log.Warn("fsplug: no SIP response from FreeSWITCH to an outbound call; check that fsplug_fs_sip is the address its internal profile listens on (TRING_INTERNAL_IP)",
+				"fs_sip", p.cfg.FSSIP)
+			return nil, fmt.Errorf("%w at %s: %w", ErrNoResponse, p.cfg.FSSIP, err)
+		}
 		var response *sipgo.ErrDialogResponse
 		if errors.As(err, &response) && response.Res != nil {
 			outcome := ""

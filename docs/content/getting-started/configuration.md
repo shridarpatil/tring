@@ -196,7 +196,20 @@ The SIP plug is a SIP endpoint inside the gateway. FreeSWITCH holds each inbound
 | `TRING_FSPLUG_SIP_LISTEN` | `:5090` | The plug's SIP bind address. Must not be `:5080` (FreeSWITCH's trunk profile). |
 | `TRING_FSPLUG_ALLOW_CIDRS` | *(empty)* | Extra IPs/CIDRs (comma-separated) the plug accepts SIP from. It always accepts this host's own addresses, which covers FreeSWITCH on the same host; anything else gets `403`. Set this only when FreeSWITCH runs on another host. Keep port 5090 closed in the firewall either way. |
 | `TRING_FSPLUG_SIP_ADVERTISE` | `127.0.0.1` | The gateway's IP as FreeSWITCH reaches it: the gateway asks for each call it pulls to be sent here, on the port in `TRING_FSPLUG_SIP_LISTEN`. Must be an IP inside `TRING_GATEWAY_CIDRS`. |
+| `TRING_FSPLUG_FS_SIP` | `127.0.0.1:5060` | Where the gateway sends outbound calls (click-to-call, campaigns, numbers a flow or agent dials): the IP and port of FreeSWITCH's private profile. It must be the address FreeSWITCH listens on, which is `TRING_INTERNAL_IP` and `TRING_INTERNAL_SIP_PORT`. The defaults don't match: FreeSWITCH binds the primary interface, not loopback. Set `TRING_INTERNAL_IP=127.0.0.1` on a single machine, or point this at FreeSWITCH's private IP. |
 | `TRING_FSPLUG_RTP_MIN` / `TRING_FSPLUG_RTP_MAX` | `12000` / `12100` | UDP range for the FreeSWITCH-to-gateway audio leg (separate from the browser range). Open it on the host firewall. |
+
+#### Outbound calls that never leave
+
+If every outbound call fails after about 32 seconds and FreeSWITCH never sends anything to the carrier, the gateway's INVITE is not reaching FreeSWITCH. The gateway log says `no SIP response from FreeSWITCH` with the address it tried (`fs_sip`), and a campaign attempt ends as `originate_failed`.
+
+Check where FreeSWITCH's `internal` profile listens:
+
+```bash
+fs_cli -x "sofia status"
+```
+
+`TRING_FSPLUG_FS_SIP` must be that IP and port. If it is, check that FreeSWITCH is running and that no firewall drops UDP on that port between the two. A reachable FreeSWITCH that refuses the gateway answers with a rejection (`403` or `407`) instead of silence: then add the gateway's address to `TRING_GATEWAY_CIDRS`.
 
 #### The inbound queue
 
@@ -277,7 +290,7 @@ These are not in `.env.example` but are read by the binaries, Compose or FreeSWI
 | `TRING_API_ADDR` | `:8085` | The api's listen address (also `--addr`). |
 | `TRING_TURN_TTL_SECONDS` | `14700` | Lifetime of the TURN credential the gateway mints for its own relay candidate. Must outlive the longest call. |
 | `TRING_GATEWAY_DIR` | `/etc/freeswitch/sip_profiles/external/dynamic` | Where the api writes trunk gateway XML. Must be the directory FreeSWITCH includes. |
-| `TRING_INTERNAL_IP` | primary interface | FreeSWITCH: IP of the private profile the gateway talks to. `127.0.0.1` for single-machine dev. |
+| `TRING_INTERNAL_IP` | primary interface | FreeSWITCH: IP of the private profile the gateway talks to. `127.0.0.1` for single-machine dev. The gateway's `TRING_FSPLUG_FS_SIP` must point at this IP, or outbound calls get no answer from FreeSWITCH. |
 | `TRING_EXTERNAL_SIP_PORT` | `5080` | FreeSWITCH: trunk profile SIP port. Set to the port your carrier signals on. |
 | `TRING_INTERNAL_SIP_PORT` | `5060` | FreeSWITCH: private profile SIP port. |
 | `TRING_RTP_START_PORT` / `TRING_RTP_END_PORT` | `16384` / `32768` | FreeSWITCH RTP range. Narrow it on a VPS and open only that range. |
