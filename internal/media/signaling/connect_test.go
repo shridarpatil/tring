@@ -16,6 +16,7 @@ import (
 	"github.com/pion/rtp"
 
 	"github.com/shridarpatil/tring/internal/authtoken"
+	"github.com/shridarpatil/tring/internal/dial"
 	"github.com/shridarpatil/tring/internal/ivr"
 	"github.com/shridarpatil/tring/internal/media/room"
 	"github.com/shridarpatil/tring/internal/media/sfu"
@@ -447,4 +448,22 @@ func (c *connectCallLog) BeginWrapUp(context.Context, uuid.UUID, uuid.UUID, stri
 }
 func (c *connectCallLog) TimeoutWrapUp(context.Context, uuid.UUID, uuid.UUID) (bool, error) {
 	return false, nil
+}
+
+// Outbound numbers follow the deployment's dial rules: India only by default,
+// any country once the operator turns international calls on.
+func TestConnectFollowsDialRules(t *testing.T) {
+	srv := newConnectServer(t, newConnectOriginator(), newConnectCallLog())
+	srv.cfg.Trunks = fakeTrunkResolver{} // no trunk: a number that passes the rules stops here
+	if _, err := srv.Connect(context.Background(), uuid.New(), "+972501234567", "9812345678"); !errors.Is(err, errDialInvalidNumber) {
+		t.Errorf("Israeli number under the default rules: err = %v, want errDialInvalidNumber", err)
+	}
+
+	srv.cfg.Dial = dial.Rules{International: true}
+	if _, err := srv.Connect(context.Background(), uuid.New(), "+972 50-123-4567", "9812345678"); !errors.Is(err, errDialNoTrunk) {
+		t.Errorf("international calls on: err = %v, want the numbers accepted (errDialNoTrunk)", err)
+	}
+	if _, err := srv.Connect(context.Background(), uuid.New(), "050-123-4567", "9812345678"); !errors.Is(err, errDialInvalidNumber) {
+		t.Errorf("a foreign number without its country code: err = %v, want errDialInvalidNumber", err)
+	}
 }

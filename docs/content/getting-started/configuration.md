@@ -224,6 +224,29 @@ An inbound phone or WhatsApp call is not sent straight to a gateway. FreeSWITCH 
 Inbound phone calls need Redis and the api. While either is down, callers ring and nobody answers; calls still ringing when it comes back are answered, and the rest end at `TRING_PARK_SECONDS` as missed calls. There is no fallback path.
 :::
 
+### Outbound number rules
+
+This decides which numbers Tring will dial, for every kind of outbound call: `POST /v1/calls`, `POST /v1/calls/connect`, campaigns, and numbers a flow or agent dials. Set it the same on the **api** and the **gateway**. Inbound calls are not affected.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `TRING_DIAL_ALLOW_INTERNATIONAL` | `false` | `false`: only Indian mobile numbers can be called. `true`: numbers in any country can be called, written with `+` and their country code. |
+
+With it off, a number must be an Indian mobile: `+91…`, `91…`, `0…` or the bare 10 digits, starting 6 to 9. Anything else is rejected with `400`.
+
+With it on:
+
+- **Starts with `+` or `00`:** it carries its country code and is dialed as written. It must be 8 to 15 digits.
+- **No country code:** taken as an Indian number, in the forms above. Anything else is rejected with "write the number with + and its country code". Tring does not guess another country's local format: a leading `0` or a missing country code means different things in different countries, and a wrong guess dials a wrong number.
+- **Indian numbers** must still be mobiles. Landlines are rejected.
+- Spaces, dashes, dots and brackets are ignored.
+
+Outside India only the length is checked, not the country's numbering plan; a number that doesn't exist is rejected by the carrier.
+
+:::caution
+With international calls on, Tring does not limit which countries can be called. Anyone holding a tenant API key or an agent login can place calls, and your carrier bills you for them. If you only call a few countries, ask your carrier to restrict the trunk to those.
+:::
+
 ## 6. Call recording storage
 
 Recording, its sample rate and its S3 bucket are per-tenant settings (see [Recording and call logs](/tring/features/recording-and-call-logs/#storage)). These variables control the local spool every recording passes through.

@@ -166,7 +166,7 @@ Other fields:
 | `audio_file` | all | | An announcement from your sound library instead of text. If it can't be played, the transfer goes ahead without it. |
 | `priority` | team | `false` | Saved by the editor ("let them skip the line"). The live routing engine does not apply it yet; callers queue in arrival order. |
 
-While a number rings, the caller hears the tenant's hold music, which stops when it answers. A number transfer needs the SIP plug (`TRING_FSPLUG_ENABLED=true`) and an outbound trunk. The live call normalizes the number as an Indian number (`+91XXXXXXXXXX`). A blank number, or one that still contains an unresolved variable, is not dialed.
+While a number rings, the caller hears the tenant's hold music, which stops when it answers. A number transfer needs the SIP plug (`TRING_FSPLUG_ENABLED=true`) and an outbound trunk. The live call normalizes the number by the server's [outbound number rules](/tring/getting-started/configuration/#outbound-number-rules) (Indian mobile numbers only, unless the operator changed them). A blank number, or one that still contains an unresolved variable, is not dialed.
 
 | Outcome | When |
 |---|---|

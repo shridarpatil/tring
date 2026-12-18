@@ -30,6 +30,7 @@ import (
 
 	"github.com/shridarpatil/tring/internal/brain"
 	"github.com/shridarpatil/tring/internal/cache"
+	"github.com/shridarpatil/tring/internal/dial"
 	"github.com/shridarpatil/tring/internal/events"
 	"github.com/shridarpatil/tring/internal/ivr"
 	"github.com/shridarpatil/tring/internal/media/room"
@@ -54,6 +55,9 @@ type Config struct {
 	TURNTTL    time.Duration
 	// Grace is the room reconnect window (0 → room.DefaultGrace).
 	Grace time.Duration
+	// Dial decides which numbers outbound calls may reach
+	// (dial_allow_international). The zero value is India only.
+	Dial dial.Rules
 	// TransferTimeouts resolves a tenant's transfer timeout: how long an
 	// agent's transfer rings before the call goes back to them (flowstore.Store
 	// implements it). nil, or a failed read → defaultTransferTimeout.

@@ -192,6 +192,7 @@ func startGateway(d *deps) (*gatewayRole, error) {
 		TURNTTL:          time.Duration(k.Int("turn_ttl_seconds")) * time.Second,
 		Grace:            time.Duration(k.Int("media_grace_seconds")) * time.Second,
 		DevTokens:        k.Bool("rtc_dev_tokens"),
+		Dial:             d.dial,
 		Flows:            flows,
 		Teams:            teams,
 		HoldMusic:        holdMusic,       // tenant hold music for agent-initiated hold (msgHold)

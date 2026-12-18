@@ -13,6 +13,7 @@ import (
 	"github.com/shridarpatil/tring/internal/cache"
 	"github.com/shridarpatil/tring/internal/config"
 	"github.com/shridarpatil/tring/internal/db"
+	"github.com/shridarpatil/tring/internal/dial"
 	"github.com/shridarpatil/tring/internal/events"
 	"github.com/shridarpatil/tring/internal/logging"
 	"github.com/shridarpatil/tring/internal/queries"
@@ -27,6 +28,7 @@ type deps struct {
 	log           *slog.Logger
 	secrets       *secretbox.Box // nil when secrets_key is unset
 	outboundAllow []netip.Prefix
+	dial          dial.Rules        // which numbers outbound calls may reach
 	cache         *cache.Cache      // nil when Redis is unreachable
 	rdb           *redis.Client     // the inbound queue and gateway heartbeat; nil when cache is
 	pub           *events.Publisher // nil when Redis is unreachable
@@ -61,6 +63,8 @@ func newDeps(k *koanf.Koanf, gatewayOnly bool) (*deps, error) {
 		return nil, fmt.Errorf("invalid outbound_allow_cidrs: %w", err)
 	}
 	d.outboundAllow = allow
+
+	d.dial = dial.Rules{International: k.Bool("dial_allow_international")}
 
 	// Shared Redis: agent presence, single-use call tokens, the DID/flow cache
 	// (the api invalidates what the gateway caches). Optional here: log-and-

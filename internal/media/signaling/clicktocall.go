@@ -16,7 +16,6 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/shridarpatil/tring/internal/dial"
 	"github.com/shridarpatil/tring/internal/logging"
 	"github.com/shridarpatil/tring/internal/media/room"
 	"github.com/shridarpatil/tring/internal/routing"
@@ -49,7 +48,7 @@ func (s *Server) Call(ctx context.Context, tenant uuid.UUID, req CallRequest) (u
 	if s.cfg.Originator == nil || s.cfg.Trunks == nil || s.cfg.Calls == nil {
 		return uuid.Nil, errDialUnavailable
 	}
-	to, err := dial.India(req.To)
+	to, err := s.cfg.Dial.Normalize(req.To)
 	if err != nil {
 		return uuid.Nil, fmt.Errorf("%w: %v", errDialInvalidNumber, err)
 	}

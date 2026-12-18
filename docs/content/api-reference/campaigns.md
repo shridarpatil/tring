@@ -73,7 +73,7 @@ Updates, preparation, lifecycle actions, and test calls use optimistic revisions
 }
 ```
 
-For CSV, send multipart field `file` with headers `phone,external_ref`. `external_ref` is optional and limited to 200 bytes. Maximum 10,000 rows and a 2 MB request per import. Numbers normalize using the same Indian mobile validation as outbound calls.
+For CSV, send multipart field `file` with headers `phone,external_ref`. `external_ref` is optional and limited to 200 bytes. Maximum 10,000 rows and a 2 MB request per import. Numbers are normalized by the server's [outbound number rules](/tring/getting-started/configuration/#outbound-number-rules), like every outbound call (by default, Indian mobile numbers only).
 
 The response is `{ "added": 1, "duplicates": 1, "rejected": [{ "row": 3, "phone": "invalid", "error": "..." }] }`. Valid rows are imported; invalid rows are reported. Row numbers are one-based data rows, excluding the CSV header. Duplicates are checked both within the import and against existing campaign recipients.
 

@@ -18,7 +18,6 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/shridarpatil/tring/internal/dial"
 	"github.com/shridarpatil/tring/internal/logging"
 	"github.com/shridarpatil/tring/internal/media/room"
 	"github.com/shridarpatil/tring/internal/trunkselect"
@@ -72,16 +71,9 @@ func (s *Server) originateOn(ctx context.Context, roomID room.RoomID, tenant uui
 		return nil, "", to, errDialUnavailable
 	}
 
-	// India-primary normalization (dial.India).
-	// Without this, a bare 10-digit or 0-/91-prefixed number sails straight
-	// into room.OriginateRequest.To and gets rejected downstream instead of
-	// here, with a much less useful error.
-	//
-	// FOLLOW-UP (not built here): this is India-specific. TrunkResolver
-	// already surfaces provider_type per trunk, which is where a future
-	// per-provider normalizer selection would hook in for international
-	// trunks (Twilio/Plivo).
-	normalized, err := dial.India(to)
+	// Normalize to E.164 by the deployment's rules (India only, or any country) here, so a number we won't dial fails with a clear error
+	// instead of going to FreeSWITCH and being rejected by the carrier.
+	normalized, err := s.cfg.Dial.Normalize(to)
 	if err != nil {
 		return nil, "", to, fmt.Errorf("%w: %v", errDialInvalidNumber, err)
 	}

@@ -17,9 +17,9 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+
 	"github.com/shridarpatil/tring/internal/audiopath"
 	"github.com/shridarpatil/tring/internal/campaign"
-	"github.com/shridarpatil/tring/internal/dial"
 	"github.com/shridarpatil/tring/internal/ivr"
 	"github.com/shridarpatil/tring/internal/media/prompt"
 )
@@ -237,7 +237,7 @@ func (s *Server) handleTestCampaign(w http.ResponseWriter, r *http.Request) {
 	if !campaignDecode(w, r, &req) {
 		return
 	}
-	phone, err := dial.India(req.To)
+	phone, err := s.dial.Normalize(req.To)
 	if err != nil {
 		writeError(w, 400, "invalid test number")
 		return
@@ -389,7 +389,7 @@ func (s *Server) handleImportCampaign(w http.ResponseWriter, r *http.Request) {
 	seen := map[string]bool{}
 	duplicates := 0
 	for i, row := range input {
-		phone, err := dial.India(row.Phone)
+		phone, err := s.dial.Normalize(row.Phone)
 		if err != nil || len(row.ExternalRef) > 200 {
 			rejected = append(rejected, map[string]any{"row": i + 1, "phone": row.Phone, "error": "invalid number or reference exceeds 200 bytes"})
 			continue
