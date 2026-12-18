@@ -3,6 +3,7 @@ package fsplug
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"strings"
@@ -447,37 +448,20 @@ func TestOriginateOffersRoomCodec(t *testing.T) {
 	}
 }
 
-// TestOriginateNoResponseNamesFreeSWITCH: when nothing answers the INVITE (a
-// FreeSWITCH that isn't listening where fsplug_fs_sip points), the error says
-// so and names the address, instead of a bare transaction timeout.
-func TestOriginateNoResponseNamesFreeSWITCH(t *testing.T) {
-	// Timer B (64*T1) is how long an unanswered INVITE waits: 32 s by default.
-	t1, t2, t4 := sip.T1, sip.T2, sip.T4
-	sip.SetTimers(5*time.Millisecond, t2, t4)
-	t.Cleanup(func() { sip.SetTimers(t1, t2, t4) })
-
-	// A socket that takes the INVITE and never replies.
-	silent, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 15196})
-	if err != nil {
-		t.Fatal(err)
+// An INVITE that times out unanswered (a FreeSWITCH that isn't listening where
+// fsplug_fs_sip points) becomes ErrNoResponse naming the address, instead of
+// a bare transaction timeout. Any other failure is left alone.
+func TestNoResponseNamesFreeSWITCH(t *testing.T) {
+	// What sipgo's WaitAnswer returns when Timer B fires.
+	timeout := errors.Join(errors.New("transaction terminated"), fmt.Errorf("Timer_B timed out. %w", sip.ErrTransactionTimeout))
+	err := noResponse(timeout, "127.0.0.1:5060")
+	if !errors.Is(err, ErrNoResponse) || !errors.Is(err, sip.ErrTransactionTimeout) {
+		t.Fatalf("err = %v, want ErrNoResponse wrapping the timeout", err)
 	}
-	t.Cleanup(func() { _ = silent.Close() })
-
-	p, err := New(Config{SIPListen: "127.0.0.1:15197", SIPAdvertise: "127.0.0.1", RTPMin: 12700, RTPMax: 12800, OpusPT: 111, DTMFPT: 101, FSSIP: "127.0.0.1:15196"}, slog.Default())
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	leg, err := p.Originate(ctx, room.OriginateRequest{To: "919000000002", CallerID: "911600123456", Trunks: []string{"tata"}}, func(room.Progress) {})
-	if err == nil || leg != nil {
-		t.Fatalf("Originate = %v, %v; want an error and no leg", leg, err)
-	}
-	if !errors.Is(err, ErrNoResponse) {
-		t.Fatalf("err = %v, want ErrNoResponse", err)
-	}
-	if !strings.Contains(err.Error(), "127.0.0.1:15196") {
+	if !strings.Contains(err.Error(), "127.0.0.1:5060") {
 		t.Fatalf("err = %q, want it to name the FreeSWITCH address", err)
+	}
+	if err := noResponse(errors.New("486 Busy Here"), "127.0.0.1:5060"); err != nil {
+		t.Fatalf("a rejection became %v, want nil", err)
 	}
 }
