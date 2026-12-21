@@ -34,9 +34,13 @@ type Peer struct {
 	pid    room.ParticipantID
 	roomID room.RoomID
 	pc     *webrtc.PeerConnection
-	sig    Signaler
-	sfu    *SFU
-	log    *slog.Logger
+	// sig is the client's current signalling socket. Rebind swaps it when the
+	// socket drops and the client comes back on a new one. Atomic rather than
+	// under mu: pion may fire OnICECandidate synchronously inside
+	// SetLocalDescription, which Negotiate calls with mu held.
+	sig atomic.Pointer[signalerRef]
+	sfu *SFU
+	log *slog.Logger
 
 	// OnConnected / OnClosed let the signaling layer mirror transport state onto
 	// the room.Participant. nil in standalone tests.
@@ -58,6 +62,60 @@ type Peer struct {
 	closed      bool
 
 	everConnected atomic.Bool // reached Connected at least once (connect timeout)
+}
+
+// signalerRef boxes a Signaler so it can sit in an atomic.Pointer.
+type signalerRef struct{ Signaler }
+
+// signaler returns the peer's current signalling socket.
+func (p *Peer) signaler() Signaler { return p.sig.Load().Signaler }
+
+// Connected reports whether the peer's transport is up right now.
+func (p *Peer) Connected() bool {
+	p.mu.Lock()
+	closed := p.closed
+	p.mu.Unlock()
+	return !closed && p.pc.ConnectionState() == webrtc.PeerConnectionStateConnected
+}
+
+// Rebind points the peer at a new signalling socket after the old one
+// dropped, and brings the client up to date: an offer that was outstanding
+// when the socket dropped is sent again, and track changes that could not
+// be offered meanwhile are offered now.
+//
+// The outstanding offer is re-sent as is rather than rolled back and
+// recreated: the PC is still in have-local-offer with it, so the client's
+// answer applies normally, and HandleAnswer then offers anything that changed
+// since (needSync). Whether the old socket's send failed or the offer was lost
+// in flight, negotiating is still set, so both cases are covered.
+func (p *Peer) Rebind(sig Signaler) {
+	p.mu.Lock()
+	p.sig.Store(&signalerRef{sig})
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	var resend string
+	if p.negotiating {
+		if d := p.pc.PendingLocalDescription(); d != nil && d.Type == webrtc.SDPTypeOffer {
+			resend = d.SDP
+		} else {
+			p.negotiating = false // no offer is actually pending; offer afresh below
+			p.needSync = true
+		}
+	}
+	resync := resend == "" && (p.needSync || p.dirty)
+	p.mu.Unlock()
+
+	if resend != "" {
+		if err := sig.SendOffer(resend); err != nil {
+			p.log.Warn("resend offer", "err", err)
+		}
+		return
+	}
+	if resync {
+		p.Negotiate()
+	}
 }
 
 // Publish invites the client to send an additional media kind (screen-share
@@ -242,8 +300,9 @@ func (p *Peer) Negotiate() {
 		p.log.Error("set local offer", "err", err)
 		return
 	}
+	sig := p.signaler() // read with the offer under mu, so Rebind re-sends it if this socket is stale
 	p.mu.Unlock()
-	if err := p.sig.SendOffer(offer.SDP); err != nil {
+	if err := sig.SendOffer(offer.SDP); err != nil {
 		p.log.Warn("send offer", "err", err)
 	}
 }
