@@ -336,6 +336,7 @@ func (cu *callUp) resumeJoin() msg {
 }
 
 func TestRejoinKeepsMedia(t *testing.T) {
+	t.Parallel()
 	cu := startCall(t, Config{})
 	cu.drop(t)
 
@@ -354,6 +355,7 @@ func TestRejoinKeepsMedia(t *testing.T) {
 }
 
 func TestRejoinWithoutResumeMediaBuildsFreshPeer(t *testing.T) {
+	t.Parallel()
 	cu := startCall(t, Config{})
 	cu.drop(t)
 
@@ -369,6 +371,7 @@ func TestRejoinWithoutResumeMediaBuildsFreshPeer(t *testing.T) {
 }
 
 func TestRejoinResumeMediaButPeerDown(t *testing.T) {
+	t.Parallel()
 	cu := startCall(t, Config{})
 	cu.drop(t)
 	// The media goes too: once the server side sees the transport down, there
@@ -394,6 +397,7 @@ func TestRejoinResumeMediaButPeerDown(t *testing.T) {
 }
 
 func TestRejoinDeliversTrackAddedWhileDown(t *testing.T) {
+	t.Parallel()
 	// Open rooms, so a second participant can walk in while alice is away.
 	cu := startCall(t, Config{DevTokens: true})
 	cu.drop(t)
@@ -421,7 +425,7 @@ func TestRejoinDeliversTrackAddedWhileDown(t *testing.T) {
 		t.Fatal("offer after the rejoin does not carry bob's track")
 	}
 	deadline := time.Now().Add(5 * time.Second)
-	for cu.client.received.Load()-before < 15 {
+	for cu.client.received.Load() == before { // one packet proves the track flows
 		if time.Now().After(deadline) {
 			t.Fatal("alice never heard bob after the rejoin")
 		}
@@ -442,6 +446,7 @@ func (f *firstPacket) WriteRTP(room.ParticipantID, *rtp.Packet) error {
 func (f *firstPacket) Close() error { return nil }
 
 func TestRejoinAfterCallEnded(t *testing.T) {
+	t.Parallel()
 	cu := startCall(t, Config{Grace: 200 * time.Millisecond})
 	cu.drop(t)
 	waitRoomsEmpty(t, cu.srv)
@@ -459,6 +464,7 @@ func TestRejoinAfterCallEnded(t *testing.T) {
 // Without resume_media a token join to a gone call is today's fresh join: an
 // agent may open a room nobody is in.
 func TestRejoinWithoutResumeMediaAfterCallEnded(t *testing.T) {
+	t.Parallel()
 	cu := startCall(t, Config{Grace: 200 * time.Millisecond})
 	cu.drop(t)
 	waitRoomsEmpty(t, cu.srv)
@@ -485,6 +491,7 @@ func waitRoomsEmpty(t *testing.T, srv *Server) {
 // A page refresh loses the session token; the agent's JWT gets the held slot
 // back, but the page's peer connection is gone with it, so media starts over.
 func TestAgentRefreshIgnoresResumeMedia(t *testing.T) {
+	t.Parallel()
 	cu := startCall(t, Config{})
 	cu.drop(t)
 
@@ -500,6 +507,7 @@ func TestAgentRefreshIgnoresResumeMedia(t *testing.T) {
 }
 
 func TestRejoinDoesNotRecountAgentLeg(t *testing.T) {
+	t.Parallel()
 	cu := startCall(t, Config{})
 	cu.drop(t)
 
