@@ -110,6 +110,16 @@ type msg struct {
 	CallID             string `json:"call_id,omitempty"`
 	EndsAt             string `json:"ends_at,omitempty"`
 	RequireDisposition bool   `json:"require_disposition,omitempty"`
+
+	// join (client → server): resume the media of a dropped socket's call
+	// instead of starting a fresh peer connection
+	ResumeMedia bool `json:"resume_media,omitempty"`
+	// joined (server → client): the resumed call's media was kept, so the
+	// client keeps its peer connection rather than renegotiating
+	MediaKept bool `json:"media_kept,omitempty"`
+	// register (client → server): a presence socket that only stands by for
+	// ringing and never takes media itself
+	Standby bool `json:"standby,omitempty"`
 }
 
 // ICEServer is the browser-facing STUN/TURN entry sent in `joined` (ephemeral

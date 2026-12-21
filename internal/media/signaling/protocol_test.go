@@ -18,6 +18,7 @@ func TestWireContractFrozen(t *testing.T) {
 		Participant: "p", State: "st", ICEServers: []ICEServer{{URLs: []string{"u"}}},
 		From: "fr", ToTeam: "sales", ToSip: "bob", Reason: "re", Phone: true,
 		CallID: "c", EndsAt: "e", RequireDisposition: true,
+		ResumeMedia: true, MediaKept: true, Standby: true,
 	}
 	b, err := json.Marshal(m)
 	if err != nil {
@@ -32,7 +33,7 @@ func TestWireContractFrozen(t *testing.T) {
 		"type", "room", "name", "session_token", "flow_id", "digit", "sdp",
 		"kind", "candidate", "participant_id", "state", "ice_servers", "from",
 		"to_team", "to_sip", "reason", "phone", "call_id", "ends_at",
-		"require_disposition",
+		"require_disposition", "resume_media", "media_kept", "standby",
 	}
 	gotKeys := make([]string, 0, len(got))
 	for k := range got {
