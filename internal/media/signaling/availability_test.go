@@ -107,7 +107,7 @@ func TestRingCandidatesSkipAway(t *testing.T) {
 func connectAgent(t *testing.T, s *Server, tenant string) net.Conn {
 	t.Helper()
 	serverConn, clientConn := net.Pipe()
-	go s.handleAgentPresence(&conn{Conn: serverConn}, tenant, "alice")
+	go s.handleAgentPresence(&conn{Conn: serverConn}, tenant, "alice", false)
 	t.Cleanup(func() { _ = clientConn.Close() })
 	if m := readMsg(t, clientConn); m.Type != msgReady {
 		t.Fatalf("first message = %+v, want ready", m)

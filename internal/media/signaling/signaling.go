@@ -433,7 +433,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			_ = netConn.Close()
 			return
 		}
-		s.handleAgentPresence(c, tenant, princ.sip)
+		s.handleAgentPresence(c, tenant, princ.sip, first.Standby)
 		return
 	}
 	if first.Type != msgJoin {
