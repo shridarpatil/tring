@@ -257,7 +257,11 @@ func (s *Server) handleAgentPresence(c *conn, tenant, sip string, standby bool) 
 	}
 	if !behind {
 		s.log.Info("agent online", "tenant", tenant, "sip", sip)
-		s.greetAgent(c, tenant, sip)
+		// A standby register is a live tab whose socket dropped, not a
+		// refreshed page: it has no call to resume, and the agent's call is
+		// another tab's, rejoining on its own. Offering it here would let this
+		// tab auto-accept and take that tab's media.
+		s.greetAgent(c, tenant, sip, !standby)
 	}
 	// superseded is set on disconnect when a newer, still-live socket (another
 	// tab/device) replaced this one: that socket owns the agent's presence, so
@@ -355,7 +359,7 @@ func (s *Server) handleAgentPresence(c *conn, tenant, sip string, standby bool) 
 			s.log.Info("agent standby took over", "tenant", tenant, "sip", sip)
 			// Off this goroutine: the availability lookup can take seconds and
 			// must not hold up closing this socket.
-			go s.greetAgent(next, tenant, sip)
+			go s.greetAgent(next, tenant, sip, true)
 		}
 		_ = c.Close()
 		s.log.Info("agent offline", "tenant", tenant, "sip", sip)
@@ -378,8 +382,9 @@ func (s *Server) handleAgentPresence(c *conn, tenant, sip string, standby bool) 
 
 // greetAgent tells a socket it now owns the agent's presence — on register, or
 // when a standby takes over from a closed owner — and replays what a page that
-// just became the active one needs: Away flag, a call to resume, a wrap-up.
-func (s *Server) greetAgent(c *conn, tenant, sip string) {
+// just became the active one needs: Away flag, a call to resume (only when
+// offerCall), a wrap-up.
+func (s *Server) greetAgent(c *conn, tenant, sip string, offerCall bool) {
 	_ = c.send(msg{Type: msgReady})
 	// Read after the caller registered c, so a change that lands meanwhile is
 	// either in this read or pushed to the socket by PushAvailability.
@@ -388,7 +393,7 @@ func (s *Server) greetAgent(c *conn, tenant, sip string) {
 	// slot so the SDK rejoins it within the grace window (handleWS reattaches it).
 	// phone/auto restore what the widget showed: a phone call hides screen
 	// share, and an outbound leg means the agent placed it (keeps the keypad).
-	if p := s.droppedAgentLeg(tenant, sip); p != nil {
+	if p := s.droppedAgentLeg(tenant, sip); offerCall && p != nil {
 		roomID := p.Room().ID()
 		s.mu.Lock()
 		_, outbound := s.outboundLegs[roomID]
