@@ -438,9 +438,9 @@ await call.join();
 
 A call has two connections: the signalling socket (`/rtc`) and the media connection that carries the audio. When only the socket drops (a Wi-Fi blip, a proxy restart in front of the gateway), the media connection stays up and the audio continues:
 
-1. The call emits `reconnecting` (the widget shows **Reconnecting…**). Microphone, audio, video and screen sharing are left as they are.
+1. The call emits `reconnecting`. Microphone, audio, video and screen sharing are left as they are. (The agent widget's badge follows the agent's presence connection, not the call: it shows **Reconnecting…** when that connection drops too, as it does when a proxy in front of `/rtc` restarts.)
 2. The SDK opens a new socket and rejoins the call with its session token, retrying after 0.5 s, 1 s, 2 s and then every 4 s, with a fresh token from `getToken` each time.
-3. The gateway, which holds the call for 30 s after a drop, hands the new socket the media connection it kept. Nothing is renegotiated and the call goes on. If the gateway had to drop its side of the media too, the SDK builds a new media connection from the gateway's offer, as it does for a new call.
+3. The gateway, which holds the call for 30 s after a drop, hands the new socket the media connection it kept. Nothing is renegotiated and the call goes on. If either side's media connection is no longer up (the browser's or the gateway's), the media is not kept: the SDK builds a new media connection from the gateway's offer, as it does for a new call, and video and screen sharing stop.
 4. If it cannot rejoin within 28 s, or the gateway says the call is gone (for example after a gateway restart), the call ends with reason `"disconnected"` or the gateway's reason.
 
 `reconnectAttempts: 0` turns this off: the call ends as soon as its socket drops.
