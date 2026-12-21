@@ -109,9 +109,6 @@ const CALL_KEEPALIVE_MS = 25_000;
 const RECONNECT_WINDOW_MS = 28_000;
 // Delay before each rejoin attempt; the last value repeats.
 const RECONNECT_DELAYS_MS = [500, 1_000, 2_000, 4_000];
-// After a rejoin, how long to wait for the gateway to re-announce the peers
-// still in the room before treating the others as gone.
-const PEER_RECONCILE_MS = 500;
 
 export class RtcCall extends Emitter<RtcCallEvent> {
   private ws: WebSocket | null = null;
@@ -124,6 +121,9 @@ export class RtcCall extends Emitter<RtcCallEvent> {
     (state) => this.emit({ type: "local-video", ...state }),
   );
   private sessionToken = "";
+  // This leg's id in the room, from the first `joined`. A rejoin that comes
+  // back under another id landed in a new room: the call it belonged to is gone.
+  private participantId = "";
   private remoteDescSet = false;
   private pendingIce: RTCIceCandidateInit[] = [];
   private edgeIce: RtcIceServer[] = [];
@@ -138,10 +138,6 @@ export class RtcCall extends Emitter<RtcCallEvent> {
   private retryIndex = 0;
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
   private giveUpTimer: ReturnType<typeof setTimeout> | undefined;
-  // After a rejoin: the peers known before it that the gateway hasn't
-  // re-announced yet, checked once the reconcile timer fires.
-  private unconfirmedPeers = new Set<string>();
-  private reconcileTimer: ReturnType<typeof setTimeout> | undefined;
   // While a transfer rings: the mic state to restore if the call comes back
   // (null = no transfer waiting).
   private micBeforeTransfer: boolean | null = null;
@@ -224,14 +220,26 @@ export class RtcCall extends Emitter<RtcCallEvent> {
   private async onMessage(m: RtcMessage): Promise<void> {
     switch (m.type) {
       case ServerMsgType.Joined: {
+        if (this.reconnecting() && this.participantId && m.participant_id && m.participant_id !== this.participantId) {
+          // The gateway admitted us as someone new: the call ended while the
+          // socket was down (an older gateway, or a join without resume_media,
+          // opens a fresh room instead of refusing). Leave it, end the call.
+          this.send({ type: ClientMsgType.Bye });
+          this.end("call ended");
+          break;
+        }
         this.sessionToken = m.session_token ?? "";
         this.edgeIce = m.ice_servers ?? [];
+        if (!this.participantId) this.participantId = m.participant_id ?? "";
         if (!this.reconnecting()) {
           this.ensurePC();
           break;
         }
+        // The peers known before the drop stay as they are, even ones the
+        // gateway does not re-announce: in phone, transfer and handoff rooms
+        // it never says peer-left at all, so a missing peer proves nothing.
+        // Only a live peer-left, ended or error ends the call.
         this.stopReconnect();
-        this.reconcilePeers();
         if (m.media_kept && this.pc) {
           // The gateway kept our media connection: audio never stopped, so
           // nothing to rebuild. Any renegotiation arrives as a normal offer.
@@ -248,11 +256,12 @@ export class RtcCall extends Emitter<RtcCallEvent> {
         const pc = this.ensurePC();
         try {
           await pc.setRemoteDescription({ type: "offer", sdp: m.sdp });
-        } catch {
+        } catch (e) {
           // After a rejoin the gateway may re-send an offer this connection
           // already applied, or one that races our pending answer; the
           // signalling state then rejects it. The media is still flowing, so
-          // keep the call rather than end it over a duplicate offer.
+          // keep the call rather than end it over a duplicate offer, but say so.
+          this.emit({ type: "error", error: e instanceof Error ? e : new Error(String(e)) });
           break;
         }
         await this.video.answerOffer(m.sdp!);
@@ -270,7 +279,6 @@ export class RtcCall extends Emitter<RtcCallEvent> {
         break;
       case ServerMsgType.PeerJoined:
         this.peers.add(m.participant_id ?? "");
-        this.unconfirmedPeers.delete(m.participant_id ?? "");
         this.emit({ type: "peer-joined", participantId: m.participant_id ?? "", name: m.name });
         break;
       case ServerMsgType.PeerLeft:
@@ -439,8 +447,6 @@ export class RtcCall extends Emitter<RtcCallEvent> {
       return;
     }
     this.emit({ type: "reconnecting" });
-    clearTimeout(this.reconcileTimer); // a rejoin's peer check is moot now
-    this.reconcileTimer = undefined;
     if (this.droppedAt === null) {
       this.droppedAt = Date.now();
       this.retryIndex = 0;
@@ -476,21 +482,6 @@ export class RtcCall extends Emitter<RtcCallEvent> {
     clearTimeout(this.retryTimer);
     clearTimeout(this.giveUpTimer);
     this.retryTimer = this.giveUpTimer = undefined;
-  }
-
-  /** reconcilePeers waits for the gateway to re-announce the peers known
-   *  before a rejoin; those it doesn't left while the socket was down. */
-  private reconcilePeers(): void {
-    clearTimeout(this.reconcileTimer);
-    this.unconfirmedPeers = new Set(this.peers);
-    this.reconcileTimer = setTimeout(() => {
-      this.reconcileTimer = undefined;
-      for (const id of this.unconfirmedPeers) {
-        if (this.closedByUser) break; // the last one ended the call
-        if (this.peers.has(id)) this.peerLeft(id);
-      }
-      this.unconfirmedPeers.clear();
-    }, PEER_RECONCILE_MS);
   }
 
   private peerLeft(id: string): void {
@@ -541,8 +532,6 @@ export class RtcCall extends Emitter<RtcCallEvent> {
   private teardown(): void {
     this.stopKeepalive();
     this.stopReconnect();
-    clearTimeout(this.reconcileTimer);
-    this.reconcileTimer = undefined;
     this.discardMedia();
     // Borrowed streams are released by their owner; normal calls own the mic.
     if (!this.opts.keepMic) this.mic?.getTracks().forEach((t) => t.stop());
@@ -702,6 +691,9 @@ export class RtcAgent extends Emitter<RtcAgentEvent> {
         // on its own socket and is unaffected.
         this.incoming = null;
         this.standby = true;
+        // The socket is healthy, just not the owner: a later drop starts
+        // from the short delay, not one grown by earlier failures.
+        this.backoffMs = 1000;
         this.emit({ type: "superseded" });
       } else if (m.type === ServerMsgType.WrapUp) {
         // The call ended into wrap-up; re-sent on reconnect with the same ends_at.

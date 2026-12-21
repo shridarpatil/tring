@@ -134,6 +134,9 @@ test('a re-sent offer the kept connection rejects does not end the call',async t
  await receive(sockets[1],{type:'offer',sdp:'v=0'});
  assert.equal(pc.closes,0);
  assert.ok(!types(events).includes('ended'));
+ const errors=events.filter(e=>e.type==='error');
+ assert.equal(errors.length,1);
+ assert.match(errors[0].error.message,/wrong signaling state/);
  assert.ok(!sockets[1].sent.some(m=>m.type==='answer'));
  // The connection still takes the next offer.
  pc.failRemote=null;
@@ -236,37 +239,66 @@ test('hangup while reconnecting stops retrying',async t=>{
  assert.equal(events.filter(e=>e.type==='ended').length,1);
 });
 
-test('a peer that left while the socket was down ends the call',async t=>{
- const {call,events}=newCall(t);
- await connect(call);
- receive(sockets[0],{type:'peer-joined',participant_id:'p1'});
- sockets[0].close();
- await tick(500);
- receive(sockets[1],{type:'joined',session_token:'s1',media_kept:true});
- events.length=0;
- await tick(400);
- assert.deepEqual(types(events),[]);
- await tick(200);
- assert.deepEqual(types(events),['peer-left','ended']);
- assert.equal(events[0].participantId,'p1');
- assert.equal(events[1].reason,'peer left');
- assert.ok(sockets[1].sent.some(m=>m.type==='bye'));
-});
+for(const [label,joined] of [['media_kept',{media_kept:true}],['no media_kept',{}]]){
+ test(`peers the gateway does not re-announce after a rejoin do not end the call (${label})`,async t=>{
+  const {call,events}=newCall(t);
+  await connect(call);
+  receive(sockets[0],{type:'peer-joined',participant_id:'p1'});
+  sockets[0].close();
+  await tick(500);
+  events.length=0;
+  receive(sockets[1],{type:'joined',session_token:'s1',...joined});
+  await tick(30000);
+  assert.ok(!types(events).includes('peer-left'));
+  assert.ok(!types(events).includes('ended'));
+  assert.ok(!sockets[1].sent.some(m=>m.type==='bye'));
+  // A live peer-left still ends the call, as before.
+  receive(sockets[1],{type:'peer-left',participant_id:'p1'});
+  assert.deepEqual(types(events).filter(x=>x==='peer-left'||x==='ended'),['peer-left','ended']);
+  assert.ok(sockets[1].sent.some(m=>m.type==='bye'));
+ });
+}
 
-test('a peer still there is kept',async t=>{
+for(const [label,joined] of [['media_kept',{media_kept:true}],['no media_kept',{}]]){
+ test(`a rejoin that keeps the participant id continues the call (${label})`,async t=>{
+  const {call,events}=newCall(t);
+  await call.join();
+  await flush();
+  receive(sockets[0],{type:'joined',session_token:'s1',participant_id:'me'});
+  pcs[0].connectionState='connected';
+  sockets[0].close();
+  await tick(500);
+  events.length=0;
+  receive(sockets[1],{type:'joined',session_token:'s1',participant_id:'me',...joined});
+  assert.ok(!types(events).includes('ended'));
+  assert.ok(!sockets[1].sent.some(m=>m.type==='bye'));
+  assert.equal(micTrack.readyState,'live');
+  call.hangup();
+ });
+}
+
+test('a rejoin into a different participant ends the call',async t=>{
  const {call,events}=newCall(t);
- await connect(call);
- receive(sockets[0],{type:'peer-joined',participant_id:'p1'});
+ await call.join();
+ await flush();
+ receive(sockets[0],{type:'joined',session_token:'s1',participant_id:'me'});
+ // Not connected: no resume_media, so a gateway whose call is gone admits a fresh join.
+ pcs[0].connectionState='failed';
  sockets[0].close();
  await tick(500);
- receive(sockets[1],{type:'joined',session_token:'s1',media_kept:true});
- await tick(100);
- receive(sockets[1],{type:'peer-joined',participant_id:'p1'});
  events.length=0;
- await tick(1000);
- assert.ok(!types(events).includes('peer-left'));
- assert.ok(!types(events).includes('ended'));
- call.hangup();
+ receive(sockets[1],{type:'joined',session_token:'s2',participant_id:'someone-new'});
+ assert.ok(sockets[1].sent.some(m=>m.type==='bye'));
+ const ended=events.filter(e=>e.type==='ended');
+ assert.equal(ended.length,1);
+ assert.equal(ended[0].reason,'call ended');
+ // No new media connection, and the socket is closed so no offer can build one.
+ assert.equal(pcs.length,1);
+ assert.equal(sockets[1].readyState,3);
+ await tick(30000);
+ assert.equal(pcs.length,1);
+ assert.equal(sockets.length,2);
+ assert.equal(micTrack.readyState,'ended');
 });
 
 test('reconnectAttempts 0 disables it',async t=>{

@@ -128,6 +128,25 @@ test('a standby that gets ready becomes the owner',async t=>{
  });
 });
 
+test('superseded resets the reconnect backoff',async t=>{
+ await withSockets(t,async(a,sockets)=>{
+  t.mock.method(Math,'random',()=>1); // delay = 1.3x the backoff
+  // Two failed reconnects grow the backoff to 4 s.
+  sockets[0].close();
+  await wait(t,1300);
+  sockets[1].close();
+  await wait(t,2600);
+  assert.equal(sockets.length,3);
+  sockets[2].onopen();
+  say(sockets[2],{type:'superseded'});
+  sockets[2].close();
+  await wait(t,1299);
+  assert.equal(sockets.length,3);
+  await wait(t,2);
+  assert.equal(sockets.length,4);
+ });
+});
+
 test('an owner reconnects without the flag',async t=>{
  await withSockets(t,async(a,sockets)=>{
   sockets[0].close();
