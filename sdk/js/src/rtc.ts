@@ -653,7 +653,12 @@ export class RtcAgent extends Emitter<RtcAgentEvent> {
     const ws = new WebSocket(wsURL(this.opts.gatewayUrl, this.token));
     this.ws = ws;
     ws.onopen = () => {
-      ws.send(JSON.stringify({ type: ClientMsgType.Register }));
+      // A reconnecting standby says so: registering plainly would take the
+      // rings back from the tab that superseded it. Keepalives below stay plain.
+      const reg: RtcMessage = this.standby
+        ? { type: ClientMsgType.Register, standby: true }
+        : { type: ClientMsgType.Register };
+      ws.send(JSON.stringify(reg));
       this.startKeepalive();
     };
     ws.onmessage = (ev) => {
@@ -717,15 +722,11 @@ export class RtcAgent extends Emitter<RtcAgentEvent> {
         this.emit({ type: "offline" });
         return;
       }
-      // A standby that drops must NOT reconnect: registering again would take
-      // the rings back and the other tab would do the same, flapping forever.
-      // It stays superseded until goOnline() (Tring.takeOver).
-      if (this.standby) {
-        if (this.ws === ws) this.ws = null;
-        return;
-      }
       // Unexpected drop (idle timeout, network blip, gateway redeploy, token
       // expiry): keep the agent online by reconnecting with a fresh token.
+      // A standby reconnects too, but as a standby (see onopen): with the flag
+      // it no longer takes the rings back, so two tabs cannot flap. It stays
+      // superseded until the server answers ready or goOnline() (Tring.takeOver).
       this.emit({ type: "reconnecting" });
       this.scheduleReconnect();
     };
@@ -750,7 +751,9 @@ export class RtcAgent extends Emitter<RtcAgentEvent> {
 
   private scheduleReconnect(): void {
     if (this.reconnectTimer) return;
-    const delay = this.backoffMs;
+    // Jitter (0.7-1.3x) so agents dropped together by a gateway restart do not
+    // all come back in the same instant. Doubling and the cap use the base.
+    const delay = this.backoffMs * (0.7 + Math.random() * 0.6);
     this.backoffMs = Math.min(this.backoffMs * 2, 10_000); // cap at 10s
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = undefined;

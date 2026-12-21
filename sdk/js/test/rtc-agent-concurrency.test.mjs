@@ -77,3 +77,84 @@ test('failed answers release the local slot and decline the failed room',async()
  receive({type:'incoming',room:'next'});
  assert.equal(agent.hasIncoming(),true);
 });
+
+// --- standby reconnects and reconnect jitter ---
+// Own fake socket that keeps every instance and mock timers, as in rtc-call-reconnect.test.mjs.
+const flush=()=>new Promise(resolve=>setImmediate(resolve));
+async function withSockets(t,run){
+ agent.goOffline();
+ t.mock.timers.enable({apis:['setTimeout','setInterval']});
+ const sockets=[];
+ globalThis.WebSocket=class {
+  static OPEN=1;
+  readyState=1;
+  sent=[];
+  constructor(){sockets.push(this);}
+  send(message){this.sent.push(JSON.parse(message));}
+  close(){if(this.readyState===3)return;this.readyState=3;this.onclose?.();}
+ };
+ const a=new RtcAgent({gatewayUrl:'https://test.invalid',token:'test'});
+ const events=[];
+ a.on('online',()=>events.push('online'));
+ try{await a.goOnline();sockets[0].onopen();await run(a,sockets,events);}finally{a.goOffline();}
+}
+const say=(s,message)=>s.onmessage({data:JSON.stringify(message)});
+const wait=async(t,ms)=>{t.mock.timers.tick(ms);await flush();};
+
+test('a dropped standby reconnects as a standby',async t=>{
+ await withSockets(t,async(a,sockets,events)=>{
+  say(sockets[0],{type:'superseded'});
+  sockets[0].close();
+  await wait(t,1300);
+  assert.equal(sockets.length,2);
+  sockets[1].onopen();
+  assert.deepEqual(sockets[1].sent,[{type:'register',standby:true}]);
+  assert.deepEqual(events,[]);
+ });
+});
+
+test('a standby that gets ready becomes the owner',async t=>{
+ await withSockets(t,async(a,sockets,events)=>{
+  say(sockets[0],{type:'superseded'});
+  sockets[0].close();
+  await wait(t,1300);
+  sockets[1].onopen();
+  say(sockets[1],{type:'ready'});
+  assert.deepEqual(events,['online']);
+  sockets[1].close();
+  await wait(t,2600);
+  sockets[2].onopen();
+  assert.deepEqual(sockets[2].sent,[{type:'register'}]);
+ });
+});
+
+test('an owner reconnects without the flag',async t=>{
+ await withSockets(t,async(a,sockets)=>{
+  sockets[0].close();
+  await wait(t,1300);
+  sockets[1].onopen();
+  assert.deepEqual(sockets[1].sent,[{type:'register'}]);
+ });
+});
+
+test('goOnline from standby takes the rings back',async t=>{
+ await withSockets(t,async(a,sockets)=>{
+  say(sockets[0],{type:'superseded'});
+  await a.goOnline();
+  sockets[1].onopen();
+  assert.deepEqual(sockets[1].sent,[{type:'register'}]);
+ });
+});
+
+for(const [random,at] of [[0,700],[1,1300]]){
+ test(`reconnect delay is jittered (Math.random ${random} fires at ${at} ms)`,async t=>{
+  await withSockets(t,async(a,sockets)=>{
+   t.mock.method(Math,'random',()=>random);
+   sockets[0].close();
+   await wait(t,at-2);
+   assert.equal(sockets.length,1);
+   await wait(t,3);
+   assert.equal(sockets.length,2);
+  });
+ });
+}
