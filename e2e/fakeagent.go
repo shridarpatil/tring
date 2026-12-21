@@ -43,6 +43,11 @@ type wsMsg struct {
 	ToSip     string          `json:"to_sip,omitempty"`
 	ToTeam    string          `json:"to_team,omitempty"`
 	Reason    string          `json:"reason,omitempty"`
+	// Keeping a call's media across a socket drop: the session token from
+	// joined, sent back in join with resume_media; joined says media_kept.
+	Token       string `json:"session_token,omitempty"`
+	ResumeMedia bool   `json:"resume_media,omitempty"`
+	MediaKept   bool   `json:"media_kept,omitempty"`
 }
 
 // sock is one /rtc WebSocket: serialized writes, and every message read
@@ -118,11 +123,15 @@ type Agent struct {
 	id, sip string
 	tone    float64
 	pres    *sock
-	call    *sock
 	ctrl    chan wsMsg // call-socket messages other than offer/ice
 	got     *Recorder
 
 	mu       sync.Mutex
+	call     *sock // the current call socket; Rejoin swaps it
+	pc       *webrtc.PeerConnection
+	media    chan struct{} // closed when pc fails or closes: the mic stops
+	room     string
+	session  string // session_token from the last joined
 	silent   bool
 	joinedAt time.Time
 	codec    room.Codec // the mic's, from the gateway's offer (the room's)
@@ -177,22 +186,31 @@ var errNotLive = errors.New("agent peer connection never connected")
 func (a *Agent) Join(room string) error {
 	a.t.Helper()
 	token, gw := a.api.AgentToken(a.id)
-	a.call = dialSock(a.t, gw, token)
+	call := dialSock(a.t, gw, token)
 	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
 		return err
 	}
 	a.t.Cleanup(func() { _ = pc.Close() })
 	connected := make(chan struct{})
-	var once sync.Once
+	// The mic lives as long as the PeerConnection, not the socket: a socket
+	// can drop and be replaced (Rejoin) while the media carries on.
+	mediaDone := make(chan struct{})
+	a.mu.Lock()
+	a.call, a.pc, a.media, a.room = call, pc, mediaDone, room
+	a.mu.Unlock()
+	var once, doneOnce sync.Once
 	pc.OnConnectionStateChange(func(s webrtc.PeerConnectionState) {
-		if s == webrtc.PeerConnectionStateConnected {
+		switch s {
+		case webrtc.PeerConnectionStateConnected:
 			once.Do(func() {
 				a.mu.Lock()
 				a.joinedAt = time.Now()
 				a.mu.Unlock()
 				close(connected)
 			})
+		case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed:
+			doneOnce.Do(func() { close(mediaDone) })
 		}
 	})
 	pc.OnICECandidate(func(c *webrtc.ICECandidate) {
@@ -200,13 +218,13 @@ func (a *Agent) Join(room string) error {
 			return
 		}
 		b, _ := json.Marshal(c.ToJSON())
-		a.call.send(wsMsg{Type: "ice", Candidate: b})
+		a.callSock().send(wsMsg{Type: "ice", Candidate: b})
 	})
 	pc.OnTrack(func(tr *webrtc.TrackRemote, _ *webrtc.RTPReceiver) { a.record(tr) })
-	go a.signal(pc, a.call)
+	go a.signal(pc, call, mediaDone)
 
-	a.call.send(wsMsg{Type: "join", Room: room, Name: a.sip})
-	a.call.keepalive(wsMsg{Type: "ping"})
+	call.send(wsMsg{Type: "join", Room: room, Name: a.sip})
+	call.keepalive(wsMsg{Type: "ping"})
 	select {
 	case <-connected:
 		return nil
@@ -219,10 +237,12 @@ func (a *Agent) Join(room string) error {
 // other call-socket message is kept for WaitMsg. The mic is added on the first
 // offer, in the codec it offers (a phone room offers only its G.711 law), as a
 // browser's answer picks it.
-func (a *Agent) signal(pc *webrtc.PeerConnection, call *sock) {
+func (a *Agent) signal(pc *webrtc.PeerConnection, call *sock, mediaDone <-chan struct{}) {
 	var pending []webrtc.ICECandidateInit
-	haveRemote := false
-	published := false
+	// A rejoined socket signals for a PeerConnection that already has its
+	// remote description and its mic.
+	haveRemote := pc.RemoteDescription() != nil
+	published := len(pc.GetSenders()) > 0
 	for {
 		var m wsMsg
 		select {
@@ -234,7 +254,7 @@ func (a *Agent) signal(pc *webrtc.PeerConnection, call *sock) {
 		case "offer":
 			if !published {
 				published = true
-				if err := a.addMic(pc, micCodec(m.SDP), call); err != nil {
+				if err := a.addMic(pc, micCodec(m.SDP), mediaDone); err != nil {
 					a.log.Errorf("agent %s: mic: %v", a.sip, err)
 				}
 			}
@@ -267,6 +287,11 @@ func (a *Agent) signal(pc *webrtc.PeerConnection, call *sock) {
 				pending = append(pending, c)
 			}
 		default:
+			if m.Type == "joined" {
+				a.mu.Lock()
+				a.session = m.Token
+				a.mu.Unlock()
+			}
 			a.ctrl <- m
 		}
 	}
@@ -285,7 +310,7 @@ func micCodec(offer string) room.Codec {
 }
 
 // addMic adds the agent's mic track in codec c and starts publishing to it.
-func (a *Agent) addMic(pc *webrtc.PeerConnection, c room.Codec, call *sock) error {
+func (a *Agent) addMic(pc *webrtc.PeerConnection, c room.Codec, done <-chan struct{}) error {
 	track, err := webrtc.NewTrackLocalStaticSample(sfu.AudioCapability(c), "audio", "agent-"+a.sip)
 	if err != nil {
 		return err
@@ -296,7 +321,7 @@ func (a *Agent) addMic(pc *webrtc.PeerConnection, c room.Codec, call *sock) erro
 	a.mu.Lock()
 	a.codec = c
 	a.mu.Unlock()
-	go a.publish(track, c, call)
+	go a.publish(track, c, done)
 	return nil
 }
 
@@ -354,8 +379,8 @@ func (k *coder) decode(data []byte, pcm []int16) (int, error) {
 }
 
 // publish sends the agent's tone (or silence while held, as a muted Chrome
-// does) as 20 ms frames in codec c.
-func (a *Agent) publish(track *webrtc.TrackLocalStaticSample, c room.Codec, call *sock) {
+// does) as 20 ms frames in codec c, until done closes.
+func (a *Agent) publish(track *webrtc.TrackLocalStaticSample, c room.Codec, done <-chan struct{}) {
 	k, err := newCoder(c)
 	if err != nil {
 		a.log.Errorf("agent %s: coder: %v", a.sip, err)
@@ -371,7 +396,7 @@ func (a *Agent) publish(track *webrtc.TrackLocalStaticSample, c room.Codec, call
 	defer tick.Stop()
 	for {
 		select {
-		case <-call.done:
+		case <-done:
 			return
 		case <-tick.C:
 		}
@@ -424,11 +449,11 @@ func (a *Agent) JoinedAt() time.Time {
 // silence as a muted mic would; Resume undoes both.
 func (a *Agent) Hold() {
 	a.setSilent(true)
-	a.call.send(wsMsg{Type: "hold"})
+	a.callSock().send(wsMsg{Type: "hold"})
 }
 
 func (a *Agent) Resume() {
-	a.call.send(wsMsg{Type: "resume"})
+	a.callSock().send(wsMsg{Type: "resume"})
 	a.setSilent(false)
 }
 
@@ -438,8 +463,8 @@ func (a *Agent) setSilent(s bool) {
 	a.mu.Unlock()
 }
 
-func (a *Agent) TransferToAgent(sip string) { a.call.send(wsMsg{Type: "transfer", ToSip: sip}) }
-func (a *Agent) TransferToTeam(team string) { a.call.send(wsMsg{Type: "transfer", ToTeam: team}) }
+func (a *Agent) TransferToAgent(sip string) { a.callSock().send(wsMsg{Type: "transfer", ToSip: sip}) }
+func (a *Agent) TransferToTeam(team string) { a.callSock().send(wsMsg{Type: "transfer", ToTeam: team}) }
 
 // WaitMsg waits for a call-socket message of type typ (answered, transfer-ok,
 // ended, …).
@@ -460,7 +485,49 @@ func (a *Agent) WaitMsg(typ string, timeout time.Duration) wsMsg {
 
 // Hangup ends the agent's call leg.
 func (a *Agent) Hangup() {
-	if a.call != nil {
-		a.call.send(wsMsg{Type: "bye"})
+	if call := a.callSock(); call != nil {
+		call.send(wsMsg{Type: "bye"})
 	}
+}
+
+func (a *Agent) callSock() *sock {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.call
+}
+
+// DropSocket closes the call socket the way a network blip or a proxy
+// restart does: no bye, and the PeerConnection (with its mic and what it
+// hears) stays up.
+func (a *Agent) DropSocket() {
+	call := a.callSock()
+	_ = call.conn.Close()
+	<-call.done
+}
+
+// Rejoin is what the SDK does after DropSocket: a new call socket, a join
+// carrying the session token with resume_media, and the same PeerConnection
+// answering whatever the gateway offers on it. It returns the joined reply.
+func (a *Agent) Rejoin(timeout time.Duration) wsMsg {
+	a.t.Helper()
+	a.mu.Lock()
+	pc, mediaDone, rm, session := a.pc, a.media, a.room, a.session
+	a.mu.Unlock()
+	if session == "" {
+		a.t.Fatalf("agent %s: rejoin without a session token", a.sip)
+	}
+	// Skip what the dropped socket left (its joined among it), so WaitMsg
+	// below sees only the new socket's replies.
+	for len(a.ctrl) > 0 {
+		<-a.ctrl
+	}
+	token, gw := a.api.AgentToken(a.id)
+	call := dialSock(a.t, gw, token)
+	a.mu.Lock()
+	a.call = call
+	a.mu.Unlock()
+	go a.signal(pc, call, mediaDone)
+	call.send(wsMsg{Type: "join", Room: rm, Token: session, ResumeMedia: true})
+	call.keepalive(wsMsg{Type: "ping"})
+	return a.WaitMsg("joined", timeout)
 }

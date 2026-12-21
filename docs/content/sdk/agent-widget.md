@@ -187,7 +187,7 @@ The agent's connection and any active call live in the page's JavaScript. A full
 
 If your CRM reloads pages on every click, host the widget somewhere that doesn't reload: a persistent iframe (with `allow="microphone; display-capture"`) or a pop-out window, like a classic dialer toolbar.
 
-On short network drops (Wi-Fi blips, gateway redeploys, an expired token), the widget reconnects by itself, backing off from 1 second up to 10 seconds and fetching a fresh token each time. A call in progress gets up to 3 attempts to rejoin.
+On short network drops (Wi-Fi blips, gateway redeploys, an expired token), the widget reconnects by itself, backing off from 1 second up to 10 seconds and fetching a fresh token each time. If only the connection dropped and the gateway is still running, a call in progress keeps its audio and rejoins for up to 28 seconds; past that, or if the gateway itself restarted, the call ends. See [When the connection drops](/tring/sdk/javascript-api/#when-the-connection-drops).
 
 ## Agent availability
 

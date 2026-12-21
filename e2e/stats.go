@@ -138,3 +138,27 @@ func Hears(as []Arrival, rate int, freqs []float64) (float64, bool) {
 	}
 	return Dominant(pcm, rate, freqs)
 }
+
+// CheckNoSilence: within [from, to) no stretch longer than max passes without
+// audible audio, whether packets stop or keep coming silent. The window's
+// edges count, so audio that stops for good is caught too.
+func CheckNoSilence(as []Arrival, from, to time.Time, max time.Duration) error {
+	last, worst, worstAt := from, time.Duration(0), from
+	gap := func(at time.Time) {
+		if d := at.Sub(last); d > worst {
+			worst, worstAt = d, last
+		}
+	}
+	for _, a := range Between(as, from, to) {
+		if len(a.PCM) == 0 || rms(a.PCM) < silenceRMS {
+			continue
+		}
+		gap(a.At)
+		last = a.At
+	}
+	gap(to)
+	if worst > max {
+		return fmt.Errorf("no audible audio for %v from %v into the window (want ≤%v)", worst.Round(time.Millisecond), worstAt.Sub(from).Round(time.Millisecond), max)
+	}
+	return nil
+}

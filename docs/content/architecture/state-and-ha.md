@@ -43,9 +43,12 @@ we will stop treating it as one. The achievable goals are:
    `answered` forever; presence/locks self-heal.
 
 Reconnect ≠ restart: a *transient socket drop with the page still alive* IS
-recoverable (the room grace window + `sessionToken` reattach, already built). A
-*process restart* or *full page navigation* is not — the media is gone. We keep
-the grace window for the former and design the posture around the latter.
+recoverable (the room grace window + `sessionToken` reattach, already built).
+Only the signalling socket is lost there: the gateway keeps the call's SFU peer
+for the grace window, and an SDK that rejoins with `resume_media` gets it back
+(`joined` with `media_kept`), so the audio never stops. A *process restart* or
+*full page navigation* is not recoverable — the media is gone. We keep the
+grace window for the former and design the posture around the latter.
 
 ## 3. State inventory
 
@@ -87,8 +90,8 @@ and a lost folder loses nothing.
 
 | Event | Result today | Acceptable? |
 |---|---|---|
-| Transient WS drop, page alive | reconnect via grace + reattach | ✅ handled |
-| Gateway restart/crash | all its calls drop; **CDRs stuck `answered`**; presence self-heals (TTL) | ⚠️ orphaned CDRs |
+| Transient WS drop, page alive (gateway up, e.g. a proxy restart in front of `/rtc`) | the media connection is kept and the audio continues; the SDK rejoins with its session token + `resume_media` for up to 28 s (inside the 30 s grace), then the call ends. An older SDK closes its media and rejoins with a fresh one (up to 3 attempts; audio gap while it reconnects) | ✅ handled |
+| Gateway restart/crash | all its calls drop (media is in-process); the SDK's rejoin is refused (`call ended`) or times out at 28 s, and the call ends; **CDRs stuck `answered`**; presence self-heals (TTL) | ⚠️ orphaned CDRs |
 | Orchestrator restart | FS-path calls drop; **masking pool lost** (active masked calls misroute) | ❌ masking loss |
 | Deploy (`docker compose up`) | hard kill mid-call | ❌ no drain |
 | Add a 2nd gateway | calls/agents split across processes with no affinity → broken | ❌ no routing story |
