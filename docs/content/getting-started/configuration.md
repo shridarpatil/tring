@@ -55,13 +55,15 @@ Store the key in a password manager or secret store, **separately from your data
 | Variable | Default | What it does |
 |---|---|---|
 | `TRING_DSN` | `postgres://tring:<password>@127.0.0.1:5434/tring` | Postgres connection string, used by the api and the gateway. The dev Compose stack publishes Postgres on port `5434`. The api applies schema migrations on startup. |
-| `TRING_REDIS_ADDR` | `127.0.0.1:6379` in `.env.example`; empty built-in | Redis `host:port`, shared by the api and the gateway: flow cache, agent presence, queue depth, reservations, single-use call tokens and the dashboard live stream. Both binaries **must** use the same Redis. Empty disables all of these, except that a single process (both roles) keeps agent state in memory; an api-only process without Redis cannot show who is online. |
+| `TRING_REDIS_ADDR` | `127.0.0.1:6379` in `.env.example`; empty built-in | Redis `host:port`, shared by the api and the gateway: flow cache, agent presence, delivery of rings to agents' sockets (pub/sub), queue depth, reservations, single-use call tokens and the dashboard live stream. Both binaries **must** use the same Redis. Empty disables all of these, except that a process running the gateway role keeps agent state in memory and carries rings on an in-process bus (one gateway only); an api-only process without Redis cannot show who is online. |
 | `TRING_REDIS_PASSWORD` | empty | Redis `AUTH` password, sent by every Redis client in the api and the gateway. The Compose `redis` service sets `requirepass` to the same value when it is non-empty. `make .env` / `install.sh` generate one; empty means no authentication. Use letters and digits only. |
 | `TRING_LOG_FORMAT` | `text` | `text` (logfmt, readable locally) or `json` (for log shippers). |
 | `TRING_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error`. |
 
 :::note
 Redis is a **hard dependency** of the gateway when `TRING_GATEWAY_REQUIRE_AUTH=true` (the default): the gateway refuses to start without a reachable Redis, because it needs Redis to burn visitor call tokens single-use.
+
+The gateway also refuses to start when Redis is set but only part of it connects at boot: the agent presence cache, the event publisher and the event subscriber must all be on Redis, or all in-process with `TRING_REDIS_ADDR` empty. The error names the part that failed.
 :::
 
 In production, use a strong Postgres password, enable TLS on the connection where the database is remote (`?sslmode=require` or stricter), and bind Postgres and Redis to private interfaces only. The Compose stack publishes Redis on `127.0.0.1` only, but any process on the host can still reach that port, so set `TRING_REDIS_PASSWORD`. The startup secret check does not require it, because you may run Redis elsewhere behind network isolation instead.

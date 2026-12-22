@@ -53,7 +53,7 @@ One Go binary (`cmd/tring`) running two roles, one Postgres, one Redis, one (PRI
 | **gateway** | The call plane: **pion media plane** (browser media over UDP; its `/rtc` is reached only through the api) with the **brain** (IVR + agent routing + CDR) embedded **in-process** | browsers (WebRTC) | in-proc rooms | `8087` (private; `/rtc` is relayed to it by the api) |
 
 Datastores: **Postgres** (the system of record — see §10), **Redis** (agent
-state: online, on a call, in wrap-up, + single-use token jtis + cross-plane queue depth/reservations; a hard
+state: online, on a call, in wrap-up, + the events bus that carries rings to agents' sockets + single-use token jtis + cross-plane queue depth/reservations; a hard
 dependency when gateway auth is on), **FreeSWITCH** (PSTN trunk edge only —
 terminates outbound trunks; never internet-exposed; not involved in web calls
 at all). Carriers get G.711 only (PCMA/PCMU), and a phone call's room carries
@@ -137,9 +137,17 @@ has stopped to the front of the queue. There is one path for one gateway or
 many, and no fallback: without Redis or the api, callers ring to the park
 limit.
 
-This release does not yet make more than one gateway work: agents are rung
-only by the gateway their presence socket is on, so a call pulled by another
-gateway cannot ring them.
+Any gateway can ring any agent: a ring is published on the events bus and
+delivered by whichever gateway holds the agent's presence socket (see [rings on
+the events bus](/tring/architecture/state-and-ha/#rings-on-the-events-bus)), so
+an inbound call pulled by a second gateway rings agents connected to the first.
+More than one gateway is still not a supported setup. Restarting the gateway
+that holds the presence sockets disconnects every agent until their widget
+reconnects. Click-to-call, connect and campaigns, and the control requests the
+api sends a gateway (saving a wrap-up, kicking an agent, transferring a live
+call through the API), still go to the one
+gateway address in `gateway_control_url`. Recordings and per-gateway media
+addresses are separate work.
 
 Outbound PSTN is originated through the same plug. **Swapping/adding a
 channel** = implementing `room.Plug` in a sibling package; nothing in
@@ -197,12 +205,16 @@ each participant's audio to the others.
    presents one of the tenant's own numbers, and `label` replaces the caller's
    number on the agent's ring.
 8. **The ring.** Each online agent already holds a quiet **presence socket**
-   (registered at login). To ring them the gateway just **pushes an `incoming`
-   message** down those sockets and their widget rings — no phone network, just a
-   message on an open connection. Whether an agent can be rung is read from shared state in Redis; see [agent state in Redis](/tring/architecture/state-and-ha/#agent-state-in-redis). Rings up to 30s, else `no_answer`.
+   (registered at login). To ring them the gateway running the call **publishes
+   an `incoming` message** for each agent on the events bus (Redis pub/sub), and
+   the gateway holding that agent's presence socket writes it down the socket.
+   Their widget rings — no phone network, just a message on an open connection.
+   This is the same path when the socket is on the ringing gateway itself.
+   Whether an agent can be rung is read from shared state in Redis; see [agent state in Redis](/tring/architecture/state-and-ha/#agent-state-in-redis). Rings up to 30s, else `no_answer`.
 9. **An agent accepts.** Their browser grabs its mic and opens its own `join` into
-   the **same room** (same handshake as step 5). First to answer wins; the rest
-   stop ringing.
+   the **same room** (same handshake as step 5); the api relays that socket to
+   the gateway holding the room, which checks the agent was rung for it. First
+   to answer wins; the rest stop ringing.
 10. **Connected.** The SFU now forwards visitor↔agent audio both ways. The CDR
     flips `ringing → answered`; if recording is on, each side is captured
     separately and merged to one stereo file.
@@ -417,3 +429,4 @@ Scale by adding **gateway** instances (horizontal); FS scales vertically.
 | Browser SDK | `sdk/js/` → served at `/sdk/*` |
 | FS dialplan / plug | `freeswitch/conf/dialplan/{public,whatsapp,tring_pull,default}.xml`, `internal/fsplug` |
 | Inbound queue | `internal/inq` (Redis), `internal/freeswitch/inbound_queue.go` (api), `media/signaling/{inbound,missed}.go` (gateway), `internal/gwbeat` |
+| Rings to agents' sockets (events bus) | `media/signaling/agentbus.go`, `internal/events` (`agentbus.go`, `local.go`) |
