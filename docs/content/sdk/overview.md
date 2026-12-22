@@ -5,7 +5,7 @@ order: 1
 label: Overview
 ---
 
-The Tring browser SDK puts WebRTC calling on any web page. It comes in two forms: drop-in widgets that you add with one `<script>` tag, and a small JavaScript API for building your own UI. The browser talks only to the Tring media gateway. It never speaks SIP and never reaches FreeSWITCH.
+The Tring browser SDK puts WebRTC calling on any web page. It comes in two forms: drop-in widgets that you add with one `<script>` tag, and a small JavaScript API for building your own UI. The browser talks only to Tring: `/rtc` on the api, which relays it to the media gateway, and the gateway's media ports. It never speaks SIP and never reaches FreeSWITCH.
 
 The source lives in [`sdk/js/`](https://github.com/shridarpatil/tring/tree/main/sdk/js). There is a runnable demo in [`examples/demo-portal/`](https://github.com/shridarpatil/tring/tree/main/examples/demo-portal).
 
@@ -54,7 +54,8 @@ The browser never holds your tenant API key. Your backend keeps the key and mint
 browser ──(your session)──► your backend ──(tenant API key)──► Tring API
    ▲                              │
    └──── short-lived token ◄──────┘
-browser ──(token)──► Tring media gateway  /rtc  (WebSocket signaling + WebRTC media)
+browser ──(token)──► Tring api /rtc ──relay──► media gateway   (WebSocket signalling)
+browser ───────────────────────────────────► media gateway   (WebRTC media, UDP)
 ```
 
 | Who | Your backend calls | Token | Lifetime |

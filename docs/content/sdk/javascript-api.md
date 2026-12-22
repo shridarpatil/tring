@@ -436,12 +436,12 @@ await call.join();
 
 #### When the connection drops
 
-A call has two connections: the signalling socket (`/rtc`) and the media connection that carries the audio. When only the socket drops (a Wi-Fi blip, a proxy restart in front of the gateway), the media connection stays up and the audio continues:
+A call has two connections: the signalling socket (`/rtc`) and the media connection that carries the audio. When only the socket drops (a Wi-Fi blip, a proxy restart in front of `/rtc`), the media connection stays up and the audio continues:
 
 1. The call emits `reconnecting`. Microphone, audio, video and screen sharing are left as they are. (The agent widget's badge follows the agent's presence connection, not the call: it shows **Reconnecting…** when that connection drops too, as it does when a proxy in front of `/rtc` restarts.)
 2. The SDK opens a new socket and rejoins the call with its session token, retrying after 0.5 s, 1 s, 2 s and then every 4 s, with a fresh token from `getToken` each time.
 3. The gateway, which holds the call for 30 s after a drop, hands the new socket the media connection it kept. Nothing is renegotiated and the call goes on. If either side's media connection is no longer up (the browser's or the gateway's), the media is not kept: the SDK builds a new media connection from the gateway's offer, as it does for a new call, and video and screen sharing stop.
-4. If it cannot rejoin within 28 s, or the gateway says the call is gone (for example after a gateway restart), the call ends with reason `"disconnected"` or the gateway's reason. If the rejoin lands the SDK in a new, empty room instead (the call ended while the socket was down), it leaves that room and the call ends with reason `"call ended"`.
+4. If it cannot rejoin within 28 s, or the gateway says the call is gone (for example after a gateway restart), the call ends with reason `"disconnected"` or the gateway's reason. An api restart is a socket drop too: it closes every `/rtc` socket, and the SDK rejoins through the restarted api. If the rejoin lands the SDK in a new, empty room instead (the call ended while the socket was down), it leaves that room and the call ends with reason `"call ended"`.
 
 `reconnectAttempts: 0` turns this off: the call ends as soon as its socket drops.
 

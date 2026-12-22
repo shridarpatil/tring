@@ -4,12 +4,12 @@ description: Browser calling for website visitors and agents over WebRTC to the 
 order: 1
 ---
 
-Visitors call you from a web page ("call us"), and agents take calls in their browser. Both connect over plain WebRTC to the gateway's `/rtc` endpoint. There is no SIP and no FreeSWITCH in a browser call.
+Visitors call you from a web page ("call us"), and agents take calls in their browser. Both open the `/rtc` WebSocket on the api, which relays it to the gateway holding the call, and send media over plain WebRTC straight to the gateway. There is no SIP and no FreeSWITCH in a browser call.
 
 ```
  Visitor browser ─┐                       ┌─ IVR (a participant)
                   ├─ WebSocket + WebRTC ─►│  room ──► routing ──► agent browser
- Agent browser  ──┘   gateway /rtc :8087  └─ recording, call log
+ Agent browser  ──┘   api /rtc :8085  └─ recording, call log
 ```
 
 Every call is a **room** on the gateway. The visitor, the IVR and the agent are all participants in it, so "connect to a human" means an agent joins the room and the IVR leaves.

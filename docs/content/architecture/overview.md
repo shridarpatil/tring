@@ -49,8 +49,8 @@ One Go binary (`cmd/tring`) running two roles, one Postgres, one Redis, one (PRI
 
 | Role | Does | Faces | State | Ports |
 |---|---|---|---|---|
-| **api** | Public REST + admin console + token minting; outbound PSTN originate via FS ESL | integrators (server→server), operators | stateless | `8085` |
-| **gateway** | The call plane: browser-facing **pion media plane** (`/rtc`) with the **brain** (IVR + agent routing + CDR) embedded **in-process** | browsers (WebRTC) | in-proc rooms | `8087` (+ `/rtc`) |
+| **api** | Public REST + admin console + token minting; serves `/rtc` and relays each socket to a gateway; outbound PSTN originate via FS ESL | integrators (server→server), operators | stateless | `8085` |
+| **gateway** | The call plane: **pion media plane** (browser media over UDP; its `/rtc` is reached only through the api) with the **brain** (IVR + agent routing + CDR) embedded **in-process** | browsers (WebRTC) | in-proc rooms | `8087` (private; `/rtc` is relayed to it by the api) |
 
 Datastores: **Postgres** (the system of record — see §10), **Redis** (agent
 presence + single-use token jtis + cross-plane queue depth/reservations; a hard
@@ -330,25 +330,28 @@ own folder may keep playing its copy until that file is removed.
 
 | Component | Net | Ports |
 |---|---|---|
-| Gateway browser face | **public** | `8087`→TLS `443` (WSS `/rtc`), UDP media on `TRING_PUBLIC_IP`: the `TRING_GATEWAY_UDP_MUX_PORT` port(s) when set, else `TRING_GATEWAY_UDP_MIN`–`MAX` (def 10000–10100) |
+| API `/rtc` | **public** | `8085`→TLS `443` (WSS `/rtc`), relayed by the api to a gateway on `8087` |
+| Gateway media | **public** | UDP media on `TRING_PUBLIC_IP`: the `TRING_GATEWAY_UDP_MUX_PORT` port(s) when set, else `TRING_GATEWAY_UDP_MIN`–`MAX` (def 10000–10100) |
 | TURN (coturn) | **public** | `3478` UDP/TCP, `5349` TLS, relay UDP range |
 | SDK bundles `/sdk/*.js` | **public** (CDN/proxy) | — |
 | FreeSWITCH | **private** | SIP `5060`, RTP, ESL `8021` (outbound originate from the API) |
-| API | **private** (recommended) | `8085` (server→server mint; `/admin` over VPN) |
+| Gateway `8087` | **private** | only the api reaches it; it listens on all interfaces by default, so firewall it or bind `TRING_GATEWAY_ADDR` to a private address |
+| API (rest) | **private** (recommended) | `8085` (server→server mint; `/admin` over VPN): put only `/rtc` on the public proxy |
 | Postgres / Redis | **private** | `5432`/`5434`, `6379` |
 
-`/rtc` (WebSocket) is the only browser-facing signaling endpoint. The FS plug
+`/rtc` (WebSocket, on the api) is the only browser-facing signaling endpoint. The api reads the first message of each socket to find the gateway holding its room (through the gateways' heartbeats in Redis), replays it there, then copies bytes both ways. The gateway still does every check. The api dials only addresses inside `TRING_GATEWAY_CIDRS`, at the `TRING_GATEWAY_RTC_ADVERTISE` address each gateway announces. If no gateway can take a socket, the api closes it with code 1013 and the SDK retries. The FS plug
 (§5b) uses a private gateway↔FS SIP/RTP leg (`:5090` + the `fsplug_rtp_*` range).
 
-The **API can stay fully private**: the browser only needs the SDK JS (CDN), a
-token (minted by your backend over server→server), and the gateway (public).
+The **rest of the API can stay private**: the browser needs the SDK JS (CDN), a
+token (minted by your backend over server→server), `/rtc` on the api, and the
+gateway's UDP media ports (public).
 
 ### Networking gotchas (the time-sinks)
 - **Two gateway IPs, don't conflate:** `TRING_PUBLIC_IP` is browser-facing (pion
   rewrites the host ICE candidate to it — public/elastic IP). `TRING_FSPLUG_SIP_ADVERTISE`
   is FS-facing (where FreeSWITCH sends a pulled call — the gateway's private
   IP, inside `TRING_GATEWAY_CIDRS`; keep `127.0.0.1` when both share a host). `TRING_GATEWAY_PUBLIC_URL` is the
-  browser-reachable signaling URL.
+  browser-reachable `/rtc` URL: the api's, not the gateway's.
 - **STUN is off and usually unneeded** — calls aren't P2P; the browser connects
   to the gateway (a public server), which learns the reflexive address itself
   (works through symmetric NAT). What matters: a correct `TRING_PUBLIC_IP` + open

@@ -147,8 +147,8 @@ type Server struct {
 	// the background (StartGatewaySync).
 	gwSync *freeswitch.GatewaySync
 
-	// gatewayPublicURL: browser-reachable gateway base URL, returned to
-	// visitors in a guest mint response.
+	// gatewayPublicURL: browser-reachable /rtc base URL (served by the api and
+	// relayed to a gateway), returned in token and guest mint responses.
 	gatewayPublicURL  string
 	gatewayControlURL string       // gateway control listener base URL (connect)
 	rtc               http.Handler // /rtc relay; nil = not served

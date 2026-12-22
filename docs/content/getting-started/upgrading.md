@@ -15,6 +15,23 @@ The `tring-gateway` container drains on restart: it stops taking new calls and l
 
 The `tring` container (REST API and console) holds no calls. To restart or upgrade only it, leaving live calls alone, run `docker compose up -d tring`.
 
+## One-time: the api serves `/rtc`
+
+From this release browsers connect to `/rtc` on the api (`:8085`), and the api relays each socket to a gateway. They no longer connect to the gateway's port `8087`. Media is unchanged: it still goes straight from the browser to the gateway's UDP ports. See [the call path](/tring/architecture/overview/).
+
+Do this outside call hours:
+
+1. Upgrade the api and the gateway together (`docker compose pull && docker compose up -d`). An old gateway does not announce the address the api relays to.
+2. Set `TRING_GATEWAY_PUBLIC_URL` in `.env` to the api's public URL, for example `https://tring.example.com`. A `.env` written before this release has it on port `8087`, which makes browsers skip the relay.
+3. If a gateway runs on another machine than the api, set `TRING_GATEWAY_RTC_ADVERTISE` on that gateway to its private address, for example `10.0.0.5:8087`, and make sure `TRING_GATEWAY_CIDRS` on the api covers it. The default is a loopback address, which the api would dial on its own loopback.
+4. In your reverse proxy, move the `/rtc` upstream from `8087` to `8085`. Keep the WebSocket upgrade headers (`Upgrade` and `Connection`) and the long read timeout. The token is in the query string of `/rtc`, so make sure the proxy's own access log does not record it.
+5. Keep port `8087` private. The gateway listens on every interface by default, so close it in the firewall or bind `TRING_GATEWAY_ADDR` to a private address. Only the api should reach it.
+6. Place one web call and one phone call.
+
+To roll back, go back to the previous image for both and revert the proxy line to `8087` (and `TRING_GATEWAY_PUBLIC_URL`).
+
+Your integrations should be on an SDK release that keeps a call's audio when its socket drops (see [When the connection drops](/tring/sdk/javascript-api/#when-the-connection-drops)). From now on an api restart drops every `/rtc` socket. Live calls continue, and only that SDK rejoins them. With an older SDK, an api restart cuts the audio and may end live calls.
+
 ## One-time: the app and the gateway in separate containers
 
 From this release `docker-compose.yml` runs the one `tring` image as two containers: `tring` (the app: REST API, console) and `tring-gateway` (the call plane). Before, one `tring` container ran both.

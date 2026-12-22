@@ -58,7 +58,8 @@ func securityHeaders(next http.Handler) http.Handler {
 // inline scripts or eval, fonts self-hosted (plus a data: font and data: SVGs
 // in CSS), recordings/previews played from blob: URLs. Inline styles stay
 // allowed — Vue :style bindings and vue-flow set them. The supervisor monitor
-// opens a WebSocket to the gateway (gateway_public_url), so its ws/wss origin
+// opens a WebSocket to /rtc (gateway_public_url: served by the api and relayed to a
+// gateway), so its ws/wss origin
 // is added to connect-src.
 func adminCSP(gatewayPublicURL string) string {
 	connect := "'self'"

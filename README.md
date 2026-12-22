@@ -76,7 +76,7 @@ The backend is one Go binary, `cmd/tring`, with FreeSWITCH as the carrier edge. 
 
 ```bash
 docker compose up -d   # Postgres, Redis, FreeSWITCH
-make run               # tring: REST API + console on :8085, call plane on :8087
+make run               # tring: REST API + console + /rtc on :8085, call plane on :8087 (private)
 make help              # all targets (sdk, images, test, …)
 ```
 
