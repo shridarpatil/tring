@@ -529,18 +529,198 @@ func TestNoGateway(t *testing.T) {
 	}
 }
 
+// A gateway refusing the handshake (bad token, agent unknown, draining) is
+// the gateway doing its job: logged at Info with the status, not as a fault.
 func TestGatewayRefusesHandshake(t *testing.T) {
 	refuser := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"agent not available"}`, http.StatusUnauthorized)
 	}))
 	t.Cleanup(refuser.Close)
+	var buf syncBuffer
 	loc := &fakeLocator{presenceAddr: refuser.Listener.Addr().String()}
-	_, u := startRelay(t, Config{Locator: loc})
+	_, u := startRelay(t, Config{Locator: loc, Logger: slog.New(slog.NewTextHandler(&buf, nil))})
 	c := dialBrowser(t, u, mintAgent(t, testSecret), false)
 	send(t, c, `{"type":"register"}`)
 	if code := readClose(t, c, 2*time.Second); code != 1013 {
 		t.Errorf("close code %d, want 1013", code)
 	}
+	out := awaitLog(t, &buf, "gateway refused")
+	if !strings.Contains(out, "level=INFO") || !strings.Contains(out, "status=401") || strings.Contains(out, "level=WARN") {
+		t.Errorf("want one Info \"gateway refused\" line with status=401, got:\n%s", out)
+	}
+}
+
+// awaitLog waits for a log line containing want and returns the whole log.
+func awaitLog(t *testing.T, buf *syncBuffer, want string) string {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for !strings.Contains(buf.String(), want) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	out := buf.String()
+	if !strings.Contains(out, want) {
+		t.Fatalf("no %q log line, got:\n%s", want, out)
+	}
+	return out
+}
+
+// Each relay failure that is not the gateway's own answer is a Warn that
+// says which it was.
+func TestFailureLogsSayWhich(t *testing.T) {
+	closedPort := func() string {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := l.Addr().String()
+		l.Close()
+		return a
+	}()
+	gw := fakeGateway(t, nil)
+	for name, tc := range map[string]struct {
+		loc   *fakeLocator
+		allow []netip.Prefix
+		want  string
+	}{
+		"no gateway":        {loc: &fakeLocator{presenceErr: errors.New("none announced")}, want: "rtc relay: no gateway"},
+		"unreachable":       {loc: &fakeLocator{presenceAddr: closedPort}, want: "rtc relay: gateway unreachable"},
+		"outside cidrs":     {loc: &fakeLocator{presenceAddr: gw.addr}, allow: []netip.Prefix{netip.MustParsePrefix("10.255.0.0/16")}, want: "rtc relay: gateway address refused"},
+		"malformed address": {loc: &fakeLocator{presenceAddr: gw.addr + "/x"}, want: "rtc relay: gateway address refused"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var buf syncBuffer
+			_, u := startRelay(t, Config{Locator: tc.loc, Allow: tc.allow, Logger: slog.New(slog.NewTextHandler(&buf, nil))})
+			c := dialBrowser(t, u, mintAgent(t, testSecret), false)
+			send(t, c, `{"type":"register"}`)
+			readClose(t, c, 2*time.Second)
+			out := awaitLog(t, &buf, tc.want)
+			if !strings.Contains(out, "level=WARN") {
+				t.Errorf("want a Warn line, got:\n%s", out)
+			}
+		})
+	}
+	if n := gw.conns.Load(); n != 0 {
+		t.Errorf("gateway saw %d connections, want 0", n)
+	}
+}
+
+// An address from Redis is a plain host:port; anything else (a path, a
+// query, userinfo) is refused before dialing.
+func TestMalformedAddressIsNotDialed(t *testing.T) {
+	gw := fakeGateway(t, nil)
+	for _, addr := range []string{
+		gw.addr + "/v1/x?",
+		gw.addr + "?a=b",
+		gw.addr + "#f",
+		"u@" + gw.addr,
+		"127.0.0.1 :" + gw.addr[strings.LastIndex(gw.addr, ":")+1:],
+		"127.0.0.1:http",
+		gw.addr[:strings.LastIndex(gw.addr, ":")],
+	} {
+		loc := &fakeLocator{presenceAddr: addr}
+		_, u := startRelay(t, Config{Locator: loc})
+		c := dialBrowser(t, u, mintAgent(t, testSecret), false)
+		send(t, c, `{"type":"register"}`)
+		if code := readClose(t, c, 2*time.Second); code != 1013 {
+			t.Errorf("%q: close code %d, want 1013", addr, code)
+		}
+	}
+	if n := gw.conns.Load(); n != 0 {
+		t.Errorf("gateway saw %d connections, want 0", n)
+	}
+}
+
+func TestValidAddr(t *testing.T) {
+	for addr, want := range map[string]bool{
+		"127.0.0.1:8087":       true,
+		"gw-1.internal:8087":   true,
+		"[2001:db8::1]:8087":   true,
+		"127.0.0.1:8085/v1/x?": false,
+		"127.0.0.1:8087?x":     false,
+		"127.0.0.1:8087#x":     false,
+		"user@127.0.0.1:8087":  false,
+		"127.0.0.1:http":       false,
+		"127.0.0.1":            false,
+		"":                     false,
+		"bad host:8087":        false,
+		"127.0.0.1:99999":      false,
+		"127.0.0.1:":           false,
+		"a/b:8087":             false,
+		"127.0.0.1:80\t":       false,
+	} {
+		if got := validAddr(addr); got != want {
+			t.Errorf("validAddr(%q) = %v, want %v", addr, got, want)
+		}
+	}
+}
+
+// A room name that would be an oversized Redis key is never looked up: the
+// socket goes to the presence gateway, which answers it as it does today.
+func TestLongRoomNameGoesToPresence(t *testing.T) {
+	gw := fakeGateway(t, nil)
+	loc := &fakeLocator{presenceAddr: gw.addr, roomAddr: gw.addr}
+	_, u := startRelay(t, Config{Locator: loc})
+	c := dialBrowser(t, u, mintAgent(t, testSecret), false)
+	first := `{"type":"join","room":"` + strings.Repeat("r", 300) + `"}`
+	send(t, c, first)
+	if req := gw.request(t); string(req.first) != first {
+		t.Errorf("gateway first message %q", req.first)
+	}
+	if rooms, pres := loc.calls(); len(rooms) != 0 || pres != 1 {
+		t.Errorf("locator calls: rooms=%d presence=%d, want 0 and 1", len(rooms), pres)
+	}
+}
+
+// A browser that keeps its socket open but stops reading is cut after the
+// write deadline, so it cannot pin the pair (and the gateway's writes) forever.
+func TestStalledBrowserIsCut(t *testing.T) {
+	gwDone := make(chan error, 1)
+	gw := fakeGateway(t, func(_ []byte, c net.Conn) {
+		// Write until the relay hangs up; the deadline only keeps a broken
+		// relay from hanging the test.
+		_ = c.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		chunk := bytes.Repeat([]byte("x"), 64<<10)
+		for {
+			if err := wsutil.WriteServerText(c, chunk); err != nil {
+				gwDone <- err
+				return
+			}
+		}
+	})
+	loc := &fakeLocator{presenceAddr: gw.addr}
+	r := New(Config{JWTSecret: testSecret, Locator: loc, Allow: []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")}})
+	r.writeWait = 200 * time.Millisecond
+	srv := httptest.NewServer(r)
+	t.Cleanup(func() { r.Close(); srv.Close() })
+	c := dialBrowser(t, "ws://"+srv.Listener.Addr().String()+"/rtc", mintAgent(t, testSecret), false)
+	send(t, c, `{"type":"register"}`)
+	gw.request(t)
+	// The browser now never reads.
+
+	select {
+	case err := <-gwDone:
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			t.Fatal("gateway write timed out: the relay never closed its connection")
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("gateway still writing")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for r.tracked() > 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := r.tracked(); n != 0 {
+		t.Fatalf("relay still holds %d connections", n)
+	}
+}
+
+// tracked counts the connections the relay holds; zero once every
+// ServeHTTP (and so every pipe) has returned.
+func (r *Relay) tracked() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.conns)
 }
 
 func TestAddressOutsideAllowIsRefused(t *testing.T) {
@@ -594,8 +774,9 @@ func TestFirstMessageTooLargeOrLate(t *testing.T) {
 	})
 }
 
-// A relayed socket lives for hours: the first-message deadline must not
-// outlive the first message.
+// A relayed socket lives for hours and is idle for long stretches: the
+// first-message deadline must not outlive the first message, and nothing puts
+// a read deadline on it afterwards.
 func TestNoDeadlineAfterFirstMessage(t *testing.T) {
 	eof := make(chan struct{})
 	gw := fakeGateway(t, echoUntilEOF(eof))

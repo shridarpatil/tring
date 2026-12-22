@@ -24,6 +24,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -45,6 +46,14 @@ const (
 	dialTimeout = 5 * time.Second
 	// closeWait bounds writing the 1013 close frame to a browser.
 	closeWait = time.Second
+	// writeWait bounds each write to the browser once relaying. A browser that
+	// keeps its socket open but stops reading would otherwise pin the pair
+	// forever; on the direct path the gateway's own send deadline cut it, but
+	// through the relay the gateway only sees the api's buffers.
+	writeWait = 30 * time.Second
+	// maxRoomBytes caps the room name the relay looks up: it becomes a Redis
+	// key. A longer name goes to the presence gateway, which answers it.
+	maxRoomBytes = 256
 	// statusTryAgainLater is the WebSocket close code 1013, which gobwas does
 	// not name: the SDK reconnects on it.
 	statusTryAgainLater ws.StatusCode = 1013
@@ -70,8 +79,9 @@ type Config struct {
 	// actually connected to so a poisoned locator entry or DNS name cannot
 	// point the relay elsewhere.
 	Allow []netip.Prefix
-	// Logger receives one Warn per failed relay and one Info per ended one.
-	// Nil discards.
+	// Logger receives one line per failed relay (Info when the gateway
+	// refused the socket, Warn otherwise) and one Info per ended one. Nil
+	// discards.
 	Logger *slog.Logger
 }
 
@@ -79,8 +89,10 @@ type Config struct {
 type Relay struct {
 	cfg Config
 	log *slog.Logger
-	// firstWait is the firstWait constant; a field so tests can shorten it.
+	// firstWait and writeWait are the constants; fields so tests can shorten
+	// them.
 	firstWait time.Duration
+	writeWait time.Duration
 
 	mu     sync.Mutex
 	closed bool
@@ -97,6 +109,7 @@ func New(cfg Config) *Relay {
 		cfg:       cfg,
 		log:       log,
 		firstWait: firstWait,
+		writeWait: writeWait,
 		conns:     make(map[net.Conn]struct{}),
 	}
 }
@@ -210,7 +223,7 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	kind, room := route(id, first)
 	gw, addr, err := r.connect(req, raw, room, first, browser)
 	if err != nil {
-		r.log.Warn("rtc relay: no gateway", "tenant", id.tenant, "kind", kind, "gateway", addr, "err", err)
+		r.logFailure(id.tenant, kind, addr, err)
 		_ = browser.SetWriteDeadline(time.Now().Add(closeWait))
 		_ = ws.WriteFrame(browser, ws.NewCloseFrame(ws.NewCloseFrameBody(statusTryAgainLater, "")))
 		return
@@ -226,6 +239,32 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		"duration", time.Since(start).Round(time.Millisecond))
 }
 
+var (
+	// errNoGateway: the locator found no gateway for the socket.
+	errNoGateway = errors.New("no gateway")
+	// errAddrRefused: the locator's address is not a plain host:port, or not
+	// inside gateway_cidrs.
+	errAddrRefused = errors.New("address refused")
+)
+
+// logFailure logs why a socket was not relayed. A gateway answering the
+// handshake with an HTTP status (bad token, unknown agent, draining) is the
+// gateway doing its job, so Info; everything else is a fault worth a Warn.
+// Neither carries the token or the query: connect's errors never include them.
+func (r *Relay) logFailure(tenant, kind, addr string, err error) {
+	var se ws.StatusError
+	switch {
+	case errors.As(err, &se):
+		r.log.Info("rtc relay: gateway refused", "tenant", tenant, "kind", kind, "gateway", addr, "status", int(se))
+	case errors.Is(err, errNoGateway):
+		r.log.Warn("rtc relay: no gateway", "tenant", tenant, "kind", kind, "err", err)
+	case errors.Is(err, errAddrRefused):
+		r.log.Warn("rtc relay: gateway address refused", "tenant", tenant, "kind", kind, "gateway", addr, "err", err)
+	default:
+		r.log.Warn("rtc relay: gateway unreachable", "tenant", tenant, "kind", kind, "gateway", addr, "err", err)
+	}
+}
+
 // route names the socket's kind and, for a supervisor or a join, the room
 // whose gateway it goes to (room "" = the presence gateway). A first message
 // the relay can't read goes to presence: the gateway answers it, as today.
@@ -237,7 +276,7 @@ func route(id identity, first []byte) (kind, room string) {
 		Type string `json:"type"`
 		Room string `json:"room"`
 	}
-	if json.Unmarshal(first, &m) == nil && m.Type == "join" && m.Room != "" {
+	if json.Unmarshal(first, &m) == nil && m.Type == "join" && m.Room != "" && len(m.Room) <= maxRoomBytes {
 		return "join", id.tenant + "/" + m.Room
 	}
 	return "register", ""
@@ -258,7 +297,10 @@ func (r *Relay) connect(req *http.Request, token, room string, first []byte, bro
 		addr, err = r.cfg.Locator.Presence(ctx)
 	}
 	if err != nil {
-		return nil, "", fmt.Errorf("locate: %w", err)
+		return nil, "", fmt.Errorf("%w: %w", errNoGateway, err)
+	}
+	if !validAddr(addr) {
+		return nil, addr, fmt.Errorf("%w: not a plain host:port", errAddrRefused)
 	}
 
 	hdr := http.Header{"Authorization": {"Bearer " + token}}
@@ -327,6 +369,18 @@ func clientIP(remote string) string {
 	return ""
 }
 
+// validAddr reports whether addr is a plain host:port, so that "ws://" + addr
+// + "/rtc" names that address and nothing else: no path, query, fragment or
+// userinfo smuggled in through a Redis value.
+func validAddr(addr string) bool {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || host == "" || strings.ContainsAny(host, "/?#@ \t\r\n") {
+		return false
+	}
+	_, err = strconv.ParseUint(port, 10, 16)
+	return err == nil
+}
+
 // allowDial is the dialer's Control hook: it runs on the IP about to be
 // connected to, after any name resolution, so only gateway_cidrs are reached.
 func (r *Relay) allowDial(_, address string, _ syscall.RawConn) error {
@@ -340,12 +394,15 @@ func (r *Relay) allowDial(_, address string, _ syscall.RawConn) error {
 			return nil
 		}
 	}
-	return fmt.Errorf("%s is outside gateway_cidrs", ip)
+	return fmt.Errorf("%w: %s is outside gateway_cidrs", errAddrRefused, ip)
 }
 
 // pipe copies bytes both ways until either direction ends, then closes both
-// so the other copy ends too, and waits for it. No deadlines: the gateway
-// enforces liveness, and a call socket lives for hours.
+// so the other copy ends too, and waits for it. No read deadlines: a call
+// socket lives for hours and is idle for long stretches, and the gateway
+// enforces liveness. Writes to the browser do get one (writeWait), since a
+// browser that stops reading stalls the gateway's writes behind the api's
+// buffers, where the gateway cannot see it.
 func (r *Relay) pipe(browser, gw net.Conn) {
 	done := make(chan struct{})
 	go func() {
@@ -354,10 +411,28 @@ func (r *Relay) pipe(browser, gw net.Conn) {
 		_ = gw.Close()
 		close(done)
 	}()
-	_, _ = io.Copy(browser, gw)
+	r.copyToBrowser(browser, gw)
 	_ = browser.Close()
 	_ = gw.Close()
 	<-done
+}
+
+// copyToBrowser copies the gateway's bytes to the browser until either end
+// fails or a write to the browser takes longer than writeWait.
+func (r *Relay) copyToBrowser(browser, gw net.Conn) {
+	buf := make([]byte, 32<<10)
+	for {
+		n, err := gw.Read(buf)
+		if n > 0 {
+			_ = browser.SetWriteDeadline(time.Now().Add(r.writeWait))
+			if _, werr := browser.Write(buf[:n]); werr != nil {
+				return
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
 }
 
 // readFirst reads the socket's first message straight off the connection:
