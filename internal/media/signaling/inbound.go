@@ -74,9 +74,11 @@ func (s *Server) RunInbound(ctx context.Context) {
 		// The pull blocks for up to pullWait, so a drain can begin while it
 		// waits. A call that lands then goes straight back to the front of the
 		// queue for another gateway, rather than being bridged here and refused.
-		if s.draining.Load() {
+		// The same goes for a gateway whose last slot was taken meanwhile (a
+		// click-to-call or a campaign call): it has no port for this one.
+		if s.draining.Load() || !s.inboundSlot() {
 			if _, err := in.Queue.Requeue(ctx, in.Gateway, c.ID); err != nil {
-				s.log.Warn("inbound queue: requeue while draining failed; the sweeper will", "call", c.ID, "err", err)
+				s.log.Warn("inbound queue: giving a pulled call back failed; the sweeper will", "call", c.ID, "err", err)
 			}
 			continue
 		}
