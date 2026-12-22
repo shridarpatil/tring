@@ -518,6 +518,8 @@ func TestWrapUpEndWhileAwayPublishesOnline(t *testing.T) {
 	h.answerAs("alice", h.pres)
 	caller.Leave()
 	h.readUntil(h.pres, msgWrapUp)
+	// The api writes the cached flag (which rings and this read) before it pushes.
+	h.pstr.SetAvailability(context.Background(), h.tenant.String(), "alice", false)
 	go h.srv.PushAvailability(h.tenant.String(), "alice", false)
 	h.readUntil(h.pres, msgAvailability)
 

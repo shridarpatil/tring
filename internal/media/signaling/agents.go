@@ -76,53 +76,54 @@ func (s *Server) factLock(k string) *sync.Mutex {
 	return &s.factLocks[h.Sum32()%factLockStripes]
 }
 
-// setAgentOnCall tracks an agent's active call legs and reflects busy/available
-// in the shared presence store the dashboard reads. The count handles an agent
-// briefly on two legs (e.g. a transfer overlap) without flapping to available:
-// this gateway's on-call entry goes in with the first leg and out with the
-// last.
-func (s *Server) setAgentOnCall(tenant, sip string, on bool) {
-	if sip == "" {
-		return
+// legCountLocked returns how many call legs this gateway holds for the
+// agent: its entries in s.agentLegs, a leg whose end is still being decided
+// (releaseAgentLeg) included. It is the count the on-call fact follows. The
+// caller holds s.mu.
+func (s *Server) legCountLocked(tenant, sip string) int {
+	n := 0
+	for _, leg := range s.agentLegs {
+		if leg.tenant == tenant && leg.sip == sip {
+			n++
+		}
 	}
+	return n
+}
+
+// endAgentLeg drops an ended leg that starts no wrap-up and reflects what is
+// left in the shared presence store the dashboard and every ring read: while
+// the agent holds another leg here (e.g. a transfer overlap) they stay on a
+// call; with the last one gone this gateway's on-call entry comes out and they
+// are free again.
+func (s *Server) endAgentLeg(pid room.ParticipantID, tenant, sip string) {
 	k := tenant + "|" + sip
 	fl := s.factLock(k)
 	fl.Lock()
 	s.mu.Lock()
-	if on {
-		s.onCall[k]++
-	} else if s.onCall[k] > 0 {
-		s.onCall[k]--
-	}
-	n := s.onCall[k]
-	if n == 0 {
-		delete(s.onCall, k)
-	}
+	delete(s.agentLegs, pid)
+	n := s.legCountLocked(tenant, sip)
 	// A leg that never connected, ending while the agent still wraps up an
 	// earlier call (they joined a room to dial, then didn't), returns them to
 	// that wrap-up, not to available. Its wrap-up fact is already written.
 	wrapping := s.wrapUps[k] != nil
 	s.mu.Unlock()
-	facts := s.presenceFacts()
+	if sip == "" {
+		fl.Unlock()
+		return
+	}
 	if n > 0 {
-		if on && n == 1 {
-			s.writeFact(func(ctx context.Context) { facts.SetOnCall(ctx, tenant, sip, s.cfg.HolderID) })
-		}
 		fl.Unlock()
 		s.publishPresence(tenant, sip, presence.StatusOnCall, time.Time{})
 		return
 	}
+	facts := s.presenceFacts()
 	s.writeFact(func(ctx context.Context) { facts.ClearOnCall(ctx, tenant, sip, s.cfg.HolderID) })
 	fl.Unlock()
 	if wrapping {
 		s.publishPresence(tenant, sip, presence.StatusWrapUp, time.Time{})
 		return
 	}
-	var freed time.Time
-	if pres := s.cfg.Presence; pres != nil {
-		freed = pres.MarkFreed(context.Background(), tenant, sip)
-	}
-	s.publishPresence(tenant, sip, presence.StatusOnline, freed)
+	s.publishPresence(tenant, sip, presence.StatusOnline, s.markFreed(tenant, sip))
 }
 
 // RunPresenceRefresh re-asserts, every presence.RefreshInterval until ctx
@@ -159,9 +160,13 @@ func (s *Server) refreshFacts() {
 		w *wrapUp
 	}
 	s.mu.Lock()
-	onCall := make([]string, 0, len(s.onCall))
-	for k := range s.onCall {
-		onCall = append(onCall, k)
+	seen := make(map[string]bool, len(s.agentLegs))
+	onCall := make([]string, 0, len(s.agentLegs))
+	for _, leg := range s.agentLegs {
+		if k := leg.tenant + "|" + leg.sip; leg.sip != "" && !seen[k] {
+			seen[k] = true
+			onCall = append(onCall, k)
+		}
 	}
 	wraps := make([]wrapping, 0, len(s.wrapUps))
 	for k, w := range s.wrapUps {
@@ -175,7 +180,7 @@ func (s *Server) refreshFacts() {
 		fl := s.factLock(k)
 		fl.Lock()
 		s.mu.Lock()
-		still := s.onCall[k] > 0
+		still := s.legCountLocked(tenant, sip) > 0
 		s.mu.Unlock()
 		stalled := still && s.writeFact(func(ctx context.Context) { facts.SetOnCall(ctx, tenant, sip, s.cfg.HolderID) })
 		fl.Unlock()
@@ -204,8 +209,9 @@ func (s *Server) refreshFacts() {
 	}
 }
 
-// agentLeg identifies the agent whose on-call count a call participant holds,
-// and what its end needs to decide on a wrap-up.
+// agentLeg identifies the agent a call participant keeps on a call, and what
+// its end needs to decide on a wrap-up. s.agentLegs holds one per leg; the
+// on-call fact follows how many an agent has (legCountLocked).
 type agentLeg struct {
 	tenant, sip string
 	p           *room.Participant
@@ -220,27 +226,49 @@ type agentLeg struct {
 	callID      uuid.UUID
 	connected   bool
 	transferred bool
+	// ending is set once the participant left and releaseAgentLeg is deciding
+	// between wrap-up and available. The entry still counts until that lands
+	// (endAgentLeg or startWrapUp removes it), so another of the agent's legs
+	// ending meanwhile does not free them.
+	ending bool
 }
 
 // holdAgentLeg counts p as one of the agent's active call legs until
-// releaseAgentLeg runs on p's terminal leave. If p already left (the Left event
-// fired before this registration), it releases at once so the count can't leak.
+// releaseAgentLeg runs on p's terminal leave, and writes this gateway's
+// on-call entry with the agent's first leg here. If p already left (the Left
+// event fired before this registration), it is not counted at all.
+//
+// The entry goes in, and the count that decides the write is read, under the
+// agent's fact lock, so of two legs starting together exactly one sees itself
+// as the first.
 func (s *Server) holdAgentLeg(p *room.Participant, tenant, sip string, claim *routing.Claim, team string) {
-	s.setAgentOnCall(tenant, sip, true)
+	fl := s.factLock(tenant + "|" + sip)
+	fl.Lock()
 	s.mu.Lock()
 	gone := p.State() == room.StateLeft
+	n := 0
 	if !gone {
 		s.agentLegs[p.ID()] = agentLeg{tenant: tenant, sip: sip, p: p, claim: claim, team: team}
+		n = s.legCountLocked(tenant, sip)
 	}
 	s.mu.Unlock()
+	if n == 1 && sip != "" {
+		facts := s.presenceFacts()
+		s.writeFact(func(ctx context.Context) { facts.SetOnCall(ctx, tenant, sip, s.cfg.HolderID) })
+	}
+	fl.Unlock()
 	if gone {
-		s.setAgentOnCall(tenant, sip, false)
 		claim.Release()
-	} else if claim != nil {
+		return
+	}
+	if sip != "" {
+		s.publishPresence(tenant, sip, presence.StatusOnCall, time.Time{})
+	}
+	if claim != nil {
 		// The agent is already on this call. Losing the reservation (a failed
 		// Redis renewal) must not hang up a live conversation — it used to, and
 		// dropped answered and transferred calls. The agent stays busy through
-		// on_call presence and onCall, so routing still skips them.
+		// the on-call fact, so routing still skips them.
 		go func() {
 			select {
 			case <-claim.Lost():
@@ -251,34 +279,41 @@ func (s *Server) holdAgentLeg(p *room.Participant, tenant, sip string, claim *ro
 	}
 }
 
-// releaseAgentLeg drops a left participant's hold on its agent's on-call count.
+// releaseAgentLeg ends a left participant's hold on its agent's on-call count.
 // No-op for participants that never held one (callers, supervisors, reattaches).
 // The end of a connected call the agent kept puts them in wrap-up when their
 // team (or tenant) has one; otherwise they are available again.
 //
 // The decision reads the DB, so it runs off the call-end path: the caller
 // runs this from the room's leave event, ahead of hanging up the other party
-// and settling the CDR, which must not wait on it. Until it lands the agent
-// still counts as on the call, so no ring sees them free in between. A leg
-// that can't wrap up needs no lookup and is released at once.
+// and settling the CDR, which must not wait on it. Until it lands the leg
+// stays in s.agentLegs (marked ending) and the agent still counts as on the
+// call, so no ring sees them free in between. A leg that can't wrap up needs
+// no lookup and is released at once.
 func (s *Server) releaseAgentLeg(pid room.ParticipantID) {
 	s.mu.Lock()
 	leg, ok := s.agentLegs[pid]
-	delete(s.agentLegs, pid)
+	if ok && leg.ending {
+		ok = false // already being released
+	}
+	if ok {
+		leg.ending = true
+		s.agentLegs[pid] = leg
+	}
 	s.mu.Unlock()
 	if !ok {
 		return
 	}
 	if !s.mayWrapUp(leg) {
-		s.setAgentOnCall(leg.tenant, leg.sip, false)
+		s.endAgentLeg(pid, leg.tenant, leg.sip)
 		leg.claim.Release()
 		return
 	}
 	go func() {
 		if d, require := s.wrapUpSettings(leg); d > 0 {
-			s.startWrapUp(leg, d, require)
+			s.startWrapUp(pid, leg, d, require)
 		} else {
-			s.setAgentOnCall(leg.tenant, leg.sip, false)
+			s.endAgentLeg(pid, leg.tenant, leg.sip)
 		}
 		leg.claim.Release()
 	}()
@@ -333,12 +368,13 @@ func (s *Server) publishPresence(tenant, sip, status string, idleSince time.Time
 	s.cfg.Events.Publish(context.Background(), tenant, events.TypeAgentPresence, data)
 }
 
-// agentOnCall reports whether the agent has any active call leg (used by the
-// presence refresh so a 10s TTL re-assert doesn't clobber on_call → online).
+// agentOnCall reports whether this gateway holds a call leg for the agent
+// (what a reconnecting presence socket publishes, and wrap-up's "already on a
+// new call").
 func (s *Server) agentOnCall(tenant, sip string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.onCall[tenant+"|"+sip] > 0
+	return s.legCountLocked(tenant, sip) > 0
 }
 
 // handleAgentPresence runs an agent's presence socket: it registers the agent as
@@ -366,12 +402,6 @@ func (s *Server) handleAgentPresence(c *conn, tenant, sip string, standby bool) 
 		s.standbys[tenant+"|"+sip] = append(s.standbys[tenant+"|"+sip], c)
 	} else {
 		s.agents[tenant][sip] = c
-		// Away until sendAvailability has read the backend flag, so a ring in
-		// that gap can't reach an agent the backend set Away.
-		if s.away == nil {
-			s.away = map[string]bool{}
-		}
-		s.away[tenant+"|"+sip] = true
 		// The socket this one replaces stays open as a standby: if this one
 		// closes (the agent shut the newer tab), the standby takes the rings
 		// back instead of the agent silently going offline with a tab still open.
@@ -492,11 +522,9 @@ func (s *Server) handleAgentPresence(c *conn, tenant, sip string, standby bool) 
 				next = sb[len(sb)-1]
 				s.standbys[k] = sb[:len(sb)-1]
 				s.agents[tenant][sip] = next
-				s.away[k] = true // until greetAgent reads the backend flag
 				superseded = true
 			} else {
 				delete(s.agents[tenant], sip)
-				delete(s.away, k)
 			}
 		} else {
 			if sb := s.standbys[k]; len(sb) > 0 {
@@ -569,49 +597,39 @@ func (s *Server) greetAgent(c *conn, tenant, sip string, offerCall bool) {
 
 // sendAvailability tells a just-connected agent their backend Away/Break flag.
 // Only Away is worth a message (the SDK assumes available), and a failed lookup
-// leaves the agent showing Online rather than blocking the connect.
+// leaves the agent showing Online rather than blocking the connect. Ringing
+// does not wait for this: every ring reads the flag itself (ringable).
 //
-// The agent was registered as Away (handleAgentPresence), so no ring reaches
-// them before this lookup lands. A live push that arrives while it's in flight
-// is newer than what the lookup read, so the lookup then yields to it.
+// A live push that arrives while the lookup is in flight is newer than what
+// the lookup read, so the lookup then yields to it.
 func (s *Server) sendAvailability(c *conn, tenant, sip string) {
-	available, ok := s.lookupAvailability(tenant, sip)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	available, ok := s.lookupAvailability(ctx, tenant, sip)
+	cancel()
 	if !ok {
-		available = true // unknown: ringable, as before the Away flag reached the gateway
+		available = true // unknown: shown Online, as before the Away flag reached the gateway
 	}
 	c.availMu.Lock()
 	defer c.availMu.Unlock()
-	if c.availPushed || !s.setAway(c, tenant, sip, !available) {
+	if c.availPushed {
+		return
+	}
+	s.mu.Lock()
+	owner := s.agents[tenant][sip] == c
+	busy := s.legCountLocked(tenant, sip) > 0 || s.wrapUps[tenant+"|"+sip] != nil
+	s.mu.Unlock()
+	if !owner {
 		return
 	}
 	if !available {
 		_ = c.send(msg{Type: msgAvailability, Available: &available})
+		return
 	}
-}
-
-// lookupAvailability reads an agent's available_for_calls through the Redis
-// cache (the API rewrites it on update), so reconnects don't hit the DB.
-// ok=false when it can't be known.
-func (s *Server) lookupAvailability(tenant, sip string) (available, ok bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	if available, ok := s.cfg.Presence.CachedAvailability(ctx, tenant, sip); ok {
-		return available, true
+	// Connecting as available starts the idle clock. A busy agent's starts
+	// when the call (or its wrap-up) ends.
+	if !busy && s.cfg.Presence != nil {
+		s.publishPresence(tenant, sip, presence.StatusOnline, s.markFreed(tenant, sip))
 	}
-	if s.cfg.Availability == nil {
-		return false, false
-	}
-	tid, err := uuid.Parse(tenant)
-	if err != nil {
-		return false, false
-	}
-	available, err = s.cfg.Availability.AgentAvailable(ctx, tid, sip)
-	if err != nil {
-		s.log.Warn("agent availability lookup failed", "tenant", tenant, "sip", sip, "err", err)
-		return false, false
-	}
-	s.cfg.Presence.FillAvailability(ctx, tenant, sip, available)
-	return available, true
 }
 
 // kickAgent closes the agent's presence socket; handleAgentPresence's read
@@ -637,6 +655,11 @@ func (s *Server) kickAgent(tenant, sip string) {
 // PushAvailability forwards a backend availability change (the API's
 // agent.status event, POST /v1/agents/{id}/availability) to the agent's
 // presence socket on this gateway, if they're connected here.
+//
+// Back to available, a free agent's dashboard row is republished as online
+// with the idle clock the api restarted (it stamps MarkFreed before pushing),
+// read back with FreedAt. Whether they were Away before is the api's to know;
+// a repeated "available" republishes the same stamp.
 func (s *Server) PushAvailability(tenant, sip string, available bool) {
 	s.mu.Lock()
 	c := s.agents[tenant][sip]
@@ -647,43 +670,23 @@ func (s *Server) PushAvailability(tenant, sip string, available bool) {
 	c.availMu.Lock()
 	defer c.availMu.Unlock()
 	c.availPushed = true
-	if s.setAway(c, tenant, sip, !available) {
-		_ = c.send(msg{Type: msgAvailability, Available: &available})
-	}
-}
-
-// setAway records whether a connected agent is backend-marked Away, so the ring
-// candidates skip them (the team lookup already filters on available_for_calls;
-// ring-all and direct-agent targets come from the live socket registry instead).
-// It reports false, changing nothing, when c is no longer the agent's socket.
-//
-// Away -> available (back from a break, or connecting as available: agents
-// register as Away until their flag is read) restarts the idle clock.
-func (s *Server) setAway(c *conn, tenant, sip string, away bool) bool {
 	s.mu.Lock()
-	if s.agents[tenant][sip] != c {
-		s.mu.Unlock()
-		return false
-	}
-	k := tenant + "|" + sip
-	if away {
-		if s.away == nil {
-			s.away = map[string]bool{}
-		}
-		s.away[k] = true
-		s.mu.Unlock()
-		return true
-	}
-	wasAway := s.away[k]
-	delete(s.away, k)
-	busy := s.onCall[k] > 0 || s.wrapUps[k] != nil
+	owner := s.agents[tenant][sip] == c
 	s.mu.Unlock()
-	// A busy agent's clock starts when the call (or its wrap-up) ends.
-	if wasAway && !busy && s.cfg.Presence != nil {
-		freed := s.cfg.Presence.MarkFreed(context.Background(), tenant, sip)
-		s.publishPresence(tenant, sip, presence.StatusOnline, freed)
+	if !owner {
+		return
 	}
-	return true
+	_ = c.send(msg{Type: msgAvailability, Available: &available})
+	if !available || s.cfg.Presence == nil {
+		return
+	}
+	ctx, cancel := s.ringCtx(context.Background())
+	defer cancel()
+	if !s.factsFree(ctx, tenant, sip) {
+		return // on a call or wrapping up: the clock starts when that ends
+	}
+	freed, _ := s.cfg.Presence.FreedAt(ctx, tenant, sip)
+	s.publishPresence(tenant, sip, presence.StatusOnline, freed)
 }
 
 // handleDecline delivers an agent's rejection of a ringing call to that room's
@@ -726,32 +729,30 @@ func (s *Server) Prepare(ctx context.Context, roomID string, t ivrdrive.Target, 
 		declineCh: make(chan struct{}, 1),
 	}
 
-	// candidates excludes agents who declined this call (as well as busy,
-	// wrapping-up, Away and offline ones) so the router never re-rings a
-	// decliner and the queue/hold logic sees the true remaining pool.
+	// candidates offers the router the agents it may ring: ringable by the
+	// shared facts and the Away flag (so a busy, wrapping-up, Away or offline
+	// agent is never offered, whichever gateway knows it), not declined for
+	// this call (so the router never re-rings a decliner and the queue/hold
+	// logic sees the true remaining pool), and with a presence socket here,
+	// the only place this gateway can ring them.
 	candidates := func(ctx context.Context) []string {
 		var sips []string
-		if !ringAll && members != nil {
+		if ringAll {
+			s.mu.Lock()
+			for sip := range s.agents[tenant] {
+				sips = append(sips, sip)
+			}
+			s.mu.Unlock()
+		} else if members != nil {
 			sips = members(ctx) // before s.mu: it may hit the DB
 		}
+		free := s.ringable(ctx, tenant, sips) // before s.mu: it reads Redis
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		free := func(sip string) bool {
-			k := tenant + "|" + sip
-			return s.onCall[k] == 0 && s.wrapUps[k] == nil && !s.away[k] && !eff.declined[sip]
-		}
 		var out []string
-		if ringAll {
-			for sip := range s.agents[tenant] {
-				if free(sip) {
-					out = append(out, sip)
-				}
-			}
-		} else {
-			for _, sip := range sips {
-				if s.agents[tenant][sip] != nil && free(sip) {
-					out = append(out, sip)
-				}
+		for _, sip := range sips {
+			if free[sip] && !eff.declined[sip] && s.agents[tenant][sip] != nil {
+				out = append(out, sip)
 			}
 		}
 		return out
@@ -925,6 +926,10 @@ func (p *pionRing) Ring(ctx context.Context, ordered []string, perAttempt time.D
 			p.labels[sip] = p.s.callerLabelFor(p.tenant, sip, p.label, p.maskedLabel)
 		}
 	}
+	// Re-check the agents against the shared facts right before popping:
+	// the router's pick may be a moment old. Read before p.s.mu (it is
+	// Redis), used under it.
+	free := p.s.ringable(ctx, p.tenant, ordered)
 	// Announce the room before any popup goes out (and before p.s.mu: it is a
 	// Redis write), so an agent answering at once is relayed to this gateway.
 	p.s.holdRoom(p.roomID)
@@ -941,8 +946,7 @@ func (p *pionRing) Ring(ctx context.Context, ordered []string, perAttempt time.D
 
 	var poppedNow []string // agents actually rung this call — recorded on the timeline below
 	pop := func(sip string) {
-		k := p.tenant + "|" + sip
-		if p.s.onCall[k] > 0 || p.s.wrapUps[k] != nil || p.s.away[k] || ctx.Err() != nil {
+		if !free[sip] || ctx.Err() != nil {
 			return
 		}
 		if c := p.s.agents[p.tenant][sip]; c != nil {

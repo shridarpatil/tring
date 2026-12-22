@@ -81,8 +81,8 @@ func TestRefreshedAgentIsToldAndResumesCall(t *testing.T) {
 	if m := h.readUntil(pres, msgResumeCall); m.Room != "r1" || m.Phone || m.Auto {
 		t.Fatalf("resume-call %+v, want room r1, a web call, not the agent's own", m)
 	}
-	// Between the reload and the rejoin the agent must stay busy, so the ring
-	// candidate check (onCall) can't land another call on them.
+	// Between the reload and the rejoin the agent must stay busy (their leg
+	// keeps the on-call fact), so no ring lands another call on them.
 	if !h.srv.agentOnCall(h.tenant.String(), "alice") {
 		t.Fatal("refreshed agent read as free before rejoining their call")
 	}

@@ -90,12 +90,13 @@ func New(c *cache.Cache) *Store {
 // NewMem returns an enabled store that keeps everything in this process, for
 // a gateway without Redis and for tests. It runs the same logic as New.
 func NewMem() *Store {
-	return newMemAt(time.Now)
+	return NewMemAt(time.Now)
 }
 
-// newMemAt is NewMem on an injectable clock, shared by the store and its
-// backend so expiry and on-call scores agree.
-func newMemAt(now func() time.Time) *Store {
+// NewMemAt is NewMem on the clock now, so tests (here and in the gateway) can
+// let facts lapse without waiting. The store and its backend share the clock,
+// so key expiry and on-call scores agree.
+func NewMemAt(now func() time.Time) *Store {
 	return &Store{b: newMemBackend(now), now: now, onCallTTL: TTL}
 }
 

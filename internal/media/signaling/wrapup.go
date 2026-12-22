@@ -99,29 +99,26 @@ func (s *Server) wrapUpSettings(leg agentLeg) (time.Duration, bool) {
 	return time.Duration(secs) * time.Second, require
 }
 
-// startWrapUp releases an ended agent leg into wrap-up for d. Like
-// setAgentOnCall(false) it drops the leg from the on-call count, and a leg
-// that still leaves the agent on another call starts nothing: only the last
-// leg's call is wrapped up. The count drop and the wrap-up entry land under
-// one lock, so no ring sees the agent free in between. The shared facts keep
-// the same promise: the wrap-up fact is written before this gateway's
-// on-call entry is cleared.
-func (s *Server) startWrapUp(leg agentLeg, d time.Duration, require bool) {
+// startWrapUp releases ended agent leg pid into wrap-up for d. Like
+// endAgentLeg it drops the leg from s.agentLegs, and a leg that still leaves
+// the agent on another call here starts nothing: only the last leg's call is
+// wrapped up. The leg's removal and the wrap-up entry land under one lock, so
+// no local check sees the agent free in between; the shared facts, which every
+// ring reads, keep the same promise: the wrap-up fact is written before this
+// gateway's on-call entry is cleared.
+func (s *Server) startWrapUp(pid room.ParticipantID, leg agentLeg, d time.Duration, require bool) {
 	k := leg.tenant + "|" + leg.sip
 	w := &wrapUp{callID: leg.callID, endsAt: time.Now().Add(d), require: require}
 	fl := s.factLock(k)
 	fl.Lock()
 	s.mu.Lock()
-	if s.onCall[k] > 0 {
-		s.onCall[k]--
-	}
-	if s.onCall[k] > 0 {
+	delete(s.agentLegs, pid)
+	if s.legCountLocked(leg.tenant, leg.sip) > 0 {
 		s.mu.Unlock()
 		fl.Unlock()
 		s.publishPresence(leg.tenant, leg.sip, presence.StatusOnCall, time.Time{})
 		return
 	}
-	delete(s.onCall, k)
 	if s.wrapUps == nil {
 		s.wrapUps = map[string]*wrapUp{}
 	}
@@ -207,8 +204,7 @@ func (s *Server) finishWrapUp(tenant, sip string, callID uuid.UUID, w *wrapUp, t
 		cur.timer.Stop()
 	}
 	c := s.agents[tenant][sip]
-	away := s.away[k]
-	busy := s.onCall[k] > 0
+	busy := s.legCountLocked(tenant, sip) > 0
 	s.mu.Unlock()
 	// Cleared whether or not the agent is still connected: the fact is the
 	// call's, not the socket's.
@@ -229,10 +225,11 @@ func (s *Server) finishWrapUp(tenant, sip string, callID uuid.UUID, w *wrapUp, t
 	if !busy {
 		// Away is reported as it always is: online, which the dashboard and
 		// the API show as away from available_for_calls. Their idle clock
-		// restarts only when they come back (setAway), so no freed stamp.
+		// restarts only when they come back (the api stamps it then), so no
+		// freed stamp. A flag that can't be read in time counts as available.
 		var freed time.Time
-		if pres := s.cfg.Presence; pres != nil && !away {
-			freed = pres.MarkFreed(context.Background(), tenant, sip)
+		if !s.awayFlag(tenant, sip) {
+			freed = s.markFreed(tenant, sip)
 		}
 		s.publishPresence(tenant, sip, presence.StatusOnline, freed)
 	}

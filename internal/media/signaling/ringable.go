@@ -1,0 +1,143 @@
+package signaling
+
+import (
+	"context"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+// factReader is the presence reads a ring decision makes (*presence.Store).
+type factReader interface {
+	Ringable(ctx context.Context, tenant string, sips []string) (map[string]bool, bool)
+	CachedAvailabilityMany(ctx context.Context, tenant string, sips []string) (available, known map[string]bool, ok bool)
+}
+
+// presenceReads returns where ring decisions read the presence facts.
+func (s *Server) presenceReads() factReader {
+	if s.reads != nil {
+		return s.reads
+	}
+	return s.cfg.Presence // a nil *presence.Store answers nothing: nobody is rung
+}
+
+// ringReadTimeout bounds the shared reads behind one ring decision, the
+// database fallback for an uncached Away flag included. A ring is retried
+// every 250 ms while the caller waits, so an agent left out because the store
+// was slow is only skipped for that attempt; a ring path stalled on Redis
+// would hold the caller in silence.
+const ringReadTimeout = 500 * time.Millisecond
+
+// ringCtx bounds ctx by ringReadTimeout (or the shorter test value).
+func (s *Server) ringCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	d := s.ringTimeout
+	if d <= 0 {
+		d = ringReadTimeout
+	}
+	return context.WithTimeout(ctx, d)
+}
+
+// ringable reports which of sips can be rung right now, from the shared facts
+// and the Away flag. It reads Redis (and, for an agent whose Away flag is not
+// cached, the database): never call it with s.mu held. An agent it cannot
+// vouch for is left out.
+//
+// It does not look at this gateway's sockets, declines or reservations: the
+// caller checks those under s.mu with the result in hand.
+func (s *Server) ringable(ctx context.Context, tenant string, sips []string) map[string]bool {
+	out := make(map[string]bool, len(sips))
+	if len(sips) == 0 {
+		return out
+	}
+	ctx, cancel := s.ringCtx(ctx)
+	defer cancel()
+	reads := s.presenceReads()
+	free, ok := reads.Ringable(ctx, tenant, sips)
+	if !ok {
+		return out
+	}
+	cands := make([]string, 0, len(sips))
+	for _, sip := range sips {
+		if free[sip] {
+			cands = append(cands, sip)
+		}
+	}
+	if len(cands) == 0 {
+		return out
+	}
+	available, known, ok := reads.CachedAvailabilityMany(ctx, tenant, cands)
+	if !ok {
+		return out
+	}
+	for _, sip := range cands {
+		if known[sip] {
+			if available[sip] {
+				out[sip] = true
+			}
+			continue
+		}
+		// Not cached (expired, or never read): the database decides, within
+		// the same bound. Unknown means not rung.
+		if avail, ok := s.lookupAvailability(ctx, tenant, sip); ok && avail {
+			out[sip] = true
+		}
+	}
+	return out
+}
+
+// factsFree reports whether the facts alone (online, not on a call, not in
+// wrap-up) let sip take a call, ignoring the Away flag: an Away agent may still
+// place their own. A store that cannot answer in time means no.
+func (s *Server) factsFree(ctx context.Context, tenant, sip string) bool {
+	ctx, cancel := s.ringCtx(ctx)
+	defer cancel()
+	free, ok := s.presenceReads().Ringable(ctx, tenant, []string{sip})
+	return ok && free[sip]
+}
+
+// lookupAvailability reads an agent's available_for_calls through the Redis
+// cache (the API rewrites it on update), falling back to the database and
+// filling the cache. ok=false when it can't be known in ctx's time.
+//
+// A gateway with no database (no Availability resolver) has no Away flag to
+// read: every agent counts as available there, as the SDK shows them.
+func (s *Server) lookupAvailability(ctx context.Context, tenant, sip string) (available, ok bool) {
+	if available, ok := s.cfg.Presence.CachedAvailability(ctx, tenant, sip); ok {
+		return available, true
+	}
+	if s.cfg.Availability == nil {
+		return true, true
+	}
+	tid, err := uuid.Parse(tenant)
+	if err != nil {
+		return false, false
+	}
+	available, err = s.cfg.Availability.AgentAvailable(ctx, tid, sip)
+	if err != nil {
+		s.log.Warn("agent availability lookup failed", "tenant", tenant, "sip", sip, "err", err)
+		return false, false
+	}
+	s.cfg.Presence.FillAvailability(ctx, tenant, sip, available)
+	return available, true
+}
+
+// awayFlag reports whether the backend has the agent Away, read like a ring
+// reads it (bounded). For deciding the idle clock only: a flag that can't be
+// read counts as not Away.
+func (s *Server) awayFlag(tenant, sip string) bool {
+	ctx, cancel := s.ringCtx(context.Background())
+	defer cancel()
+	available, ok := s.lookupAvailability(ctx, tenant, sip)
+	return ok && !available
+}
+
+// markFreed stamps the agent's idle clock (presence.MarkFreed), bounded like a
+// fact write: it runs on call-end paths.
+func (s *Server) markFreed(tenant, sip string) (freed time.Time) {
+	pres := s.cfg.Presence
+	if pres == nil {
+		return time.Time{}
+	}
+	s.writeFact(func(ctx context.Context) { freed = pres.MarkFreed(ctx, tenant, sip) })
+	return freed
+}

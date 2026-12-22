@@ -515,9 +515,8 @@ func TestRejoinDoesNotRecountAgentLeg(t *testing.T) {
 	if j := nextMsg(t, ch, msgJoined); !j.MediaKept {
 		t.Fatalf("joined %+v, want media_kept", j)
 	}
-	k := cu.tenant.String() + "|alice"
 	cu.srv.mu.Lock()
-	n := cu.srv.onCall[k]
+	n := cu.srv.legCountLocked(cu.tenant.String(), "alice")
 	cu.srv.mu.Unlock()
 	if n != 1 {
 		t.Fatalf("on-call count %d after the resumed rejoin, want 1", n)

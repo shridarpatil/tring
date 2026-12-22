@@ -14,6 +14,7 @@ import (
 
 	"github.com/shridarpatil/tring/internal/cache"
 	"github.com/shridarpatil/tring/internal/events"
+	"github.com/shridarpatil/tring/internal/media/room"
 	"github.com/shridarpatil/tring/internal/presence"
 )
 
@@ -51,15 +52,27 @@ func testPresence(t *testing.T) *presence.Store {
 	return presence.New(c)
 }
 
-func TestSetAgentOnCallPublishesPresence(t *testing.T) {
+// testLeg gives sip a call leg on s in a fresh room, as answering a ring does.
+func testLeg(t *testing.T, s *Server, rooms *room.Manager, tenant, sip string) *room.Participant {
+	t.Helper()
+	p, err := rooms.Join(room.RoomID(tenant+"/call-"+uuid.NewString()), sip)
+	if err != nil {
+		t.Fatalf("join: %v", err)
+	}
+	s.holdAgentLeg(p, tenant, sip, nil, "")
+	return p
+}
+
+func TestAgentLegPublishesPresence(t *testing.T) {
 	sink := &captureSink{}
 	s := &Server{
-		cfg:    Config{Events: sink},
-		onCall: map[string]int{},
-		log:    slog.Default(),
+		cfg:       Config{Events: sink},
+		agentLegs: map[room.ParticipantID]agentLeg{},
+		log:       slog.Default(),
 	}
-	s.setAgentOnCall("tenant-1", "alice", true)
-	s.setAgentOnCall("tenant-1", "alice", false)
+	rooms := room.NewManager(room.Options{})
+	p := testLeg(t, s, rooms, "tenant-1", "alice")
+	s.releaseAgentLeg(p.ID())
 
 	if len(sink.types) != 2 {
 		t.Fatalf("got %d publishes, want 2: %+v", len(sink.types), sink.types)
@@ -77,26 +90,27 @@ func TestSetAgentOnCallPublishesPresence(t *testing.T) {
 // The longest_wait ring strategy orders agents by presence.FreedAt, so the
 // moment an agent's last call leg ends must be stamped — and only then, not
 // while a transfer overlap still holds a second leg.
-func TestSetAgentOnCallMarksFreed(t *testing.T) {
+func TestAgentLegEndMarksFreed(t *testing.T) {
 	pres := testPresence(t)
 	ctx := context.Background()
 	tenant := "test-" + uuid.NewString()
 	sink := &captureSink{}
 
 	s := &Server{
-		cfg:    Config{Presence: pres, Events: sink},
-		onCall: map[string]int{},
-		log:    slog.Default(),
+		cfg:       Config{Presence: pres, Events: sink},
+		agentLegs: map[room.ParticipantID]agentLeg{},
+		log:       slog.Default(),
 	}
-	s.setAgentOnCall(tenant, "alice", true)
-	s.setAgentOnCall(tenant, "alice", true) // transfer overlap: two legs
-	s.setAgentOnCall(tenant, "alice", false)
+	rooms := room.NewManager(room.Options{})
+	p1 := testLeg(t, s, rooms, tenant, "alice")
+	p2 := testLeg(t, s, rooms, tenant, "alice") // transfer overlap: two legs
+	s.releaseAgentLeg(p1.ID())
 	if _, ok := pres.FreedAt(ctx, tenant, "alice"); ok {
 		t.Fatal("freed-at stamped while the agent still holds a call leg")
 	}
 
 	before := time.Now()
-	s.setAgentOnCall(tenant, "alice", false)
+	s.releaseAgentLeg(p2.ID())
 	got, ok := pres.FreedAt(ctx, tenant, "alice")
 	if !ok {
 		t.Fatal("freed-at not stamped when the agent's last call ended")
@@ -111,11 +125,12 @@ func TestSetAgentOnCallMarksFreed(t *testing.T) {
 	}
 }
 
-// Coming back from Away — or connecting as available, which flips the
-// registered-as-Away placeholder — restarts the idle clock once. A repeated
-// "available" from the backend must not reset it.
+// Back from Away, the gateway republishes the agent as online with the idle
+// clock the api restarted (it stamps MarkFreed before it pushes), read back
+// from the store. The gateway stamps nothing itself, so a repeated
+// "available" does not reset the clock.
 func TestBecomingAvailableMarksFreed(t *testing.T) {
-	pres := testPresence(t)
+	pres := presence.NewMem()
 	ctx := context.Background()
 	tenant := "test-" + uuid.NewString()
 	sink := &captureSink{}
@@ -123,22 +138,37 @@ func TestBecomingAvailableMarksFreed(t *testing.T) {
 	t.Cleanup(func() { _ = clientConn.Close() })
 	c := &conn{Conn: serverConn}
 	s := &Server{
-		cfg:    Config{Presence: pres, Events: sink},
-		agents: map[string]map[string]*conn{tenant: {"alice": c}},
-		onCall: map[string]int{},
-		log:    slog.Default(),
+		cfg:       Config{Presence: pres, Events: sink},
+		agents:    map[string]map[string]*conn{tenant: {"alice": c}},
+		agentLegs: map[room.ParticipantID]agentLeg{},
+		log:       slog.Default(),
 	}
-	s.setAway(c, tenant, "alice", true)
+	pres.SetOnline(ctx, tenant, "alice", "gw")
+
+	go s.PushAvailability(tenant, "alice", false)
+	readMsg(t, clientConn)
 	if _, ok := pres.FreedAt(ctx, tenant, "alice"); ok {
 		t.Fatal("going Away stamped freed-at")
 	}
 
+	first := pres.MarkFreed(ctx, tenant, "alice") // the api, Away -> available
 	go s.PushAvailability(tenant, "alice", true)
 	readMsg(t, clientConn)
-	first, ok := pres.FreedAt(ctx, tenant, "alice")
-	if !ok {
-		t.Fatal("Away -> available did not stamp freed-at")
+	waitPublished := func(n int) {
+		t.Helper()
+		for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(time.Millisecond) {
+			sink.mu.Lock()
+			got := len(sink.idleSince)
+			sink.mu.Unlock()
+			if got >= n {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%d events published, want %d", got, n)
+			}
+		}
 	}
+	waitPublished(1)
 	sink.mu.Lock()
 	last := sink.idleSince[len(sink.idleSince)-1]
 	sink.mu.Unlock()
@@ -148,6 +178,7 @@ func TestBecomingAvailableMarksFreed(t *testing.T) {
 
 	go s.PushAvailability(tenant, "alice", true) // already available
 	readMsg(t, clientConn)
+	waitPublished(2)
 	if again, _ := pres.FreedAt(ctx, tenant, "alice"); !again.Equal(first) {
 		t.Fatalf("repeated available reset freed-at: %v -> %v", first, again)
 	}
@@ -163,12 +194,12 @@ func TestPresenceReconnectDuringCallStaysOnCall(t *testing.T) {
 	tenant := "test-" + uuid.NewString()
 	sink := &captureSink{}
 	s := &Server{
-		cfg:    Config{Presence: pres, Events: sink, Availability: fakeAvailability{true}},
-		agents: map[string]map[string]*conn{},
-		onCall: map[string]int{},
-		log:    slog.Default(),
+		cfg:       Config{Presence: pres, Events: sink, Availability: fakeAvailability{true}},
+		agents:    map[string]map[string]*conn{},
+		agentLegs: map[room.ParticipantID]agentLeg{},
+		log:       slog.Default(),
 	}
-	s.setAgentOnCall(tenant, "alice", true) // call leg up before the presence socket returns
+	testLeg(t, s, room.NewManager(room.Options{}), tenant, "alice") // call leg up before the presence socket returns
 	sink.mu.Lock()
 	sink.statuses = nil
 	sink.mu.Unlock()
@@ -202,10 +233,10 @@ func TestSupersededSocketCloseKeepsAgentOnline(t *testing.T) {
 	tenant := "test-" + uuid.NewString()
 	sink := &captureSink{}
 	s := &Server{
-		cfg:    Config{Presence: pres, Events: sink, Availability: fakeAvailability{true}},
-		agents: map[string]map[string]*conn{},
-		onCall: map[string]int{},
-		log:    slog.Default(),
+		cfg:       Config{Presence: pres, Events: sink, Availability: fakeAvailability{true}},
+		agents:    map[string]map[string]*conn{},
+		agentLegs: map[room.ParticipantID]agentLeg{},
+		log:       slog.Default(),
 	}
 	open := func() (net.Conn, chan struct{}) {
 		srv, cli := net.Pipe()
@@ -259,10 +290,10 @@ func TestSupersededSocketCloseAfterNewerMarksOffline(t *testing.T) {
 	tenant := "test-" + uuid.NewString()
 	sink := &captureSink{}
 	s := &Server{
-		cfg:    Config{Presence: pres, Events: sink, Availability: fakeAvailability{true}},
-		agents: map[string]map[string]*conn{},
-		onCall: map[string]int{},
-		log:    slog.Default(),
+		cfg:       Config{Presence: pres, Events: sink, Availability: fakeAvailability{true}},
+		agents:    map[string]map[string]*conn{},
+		agentLegs: map[room.ParticipantID]agentLeg{},
+		log:       slog.Default(),
 	}
 	open := func() (net.Conn, chan struct{}) {
 		srv, cli := net.Pipe()

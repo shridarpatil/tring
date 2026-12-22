@@ -23,11 +23,22 @@ func (f fakeAvailability) AgentAvailable(context.Context, uuid.UUID, string) (bo
 type gatedAvailability struct {
 	release   chan struct{}
 	available bool
+	called    chan struct{} // when set (buffered), signalled as each lookup starts waiting
 }
 
-func (g gatedAvailability) AgentAvailable(context.Context, uuid.UUID, string) (bool, error) {
-	<-g.release
-	return g.available, nil
+func (g gatedAvailability) AgentAvailable(ctx context.Context, _ uuid.UUID, _ string) (bool, error) {
+	if g.called != nil {
+		select {
+		case g.called <- struct{}{}:
+		default:
+		}
+	}
+	select {
+	case <-g.release:
+		return g.available, nil
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
 }
 
 // An agent the backend already marked Away is told so on connect; an available
@@ -81,23 +92,26 @@ func TestPushAvailability(t *testing.T) {
 // alike — and becomes one again once marked available.
 func TestRingCandidatesSkipAway(t *testing.T) {
 	s := newHandoffServer(t)
-	bob := &conn{}
-	s.agents["t"] = map[string]*conn{"alice": {}, "bob": bob}
-	s.setAway(bob, "t", "bob", true)
+	ctx := context.Background()
+	s.agents["t"] = map[string]*conn{"alice": {}, "bob": {}}
+	for _, sip := range []string{"alice", "bob"} {
+		s.cfg.Presence.SetOnline(ctx, "t", sip, s.cfg.HolderID)
+	}
+	s.cfg.Presence.SetAvailability(ctx, "t", "bob", false)
 
-	ringAll, _, cleanup := s.Prepare(context.Background(), "t/ring-all", ivrdrive.Target{}, true, nil, "", "")
+	ringAll, _, cleanup := s.Prepare(ctx, "t/ring-all", ivrdrive.Target{}, true, nil, "", "")
 	defer cleanup()
-	if got := ringAll(context.Background()); len(got) != 1 || got[0] != "alice" {
+	if got := ringAll(ctx); len(got) != 1 || got[0] != "alice" {
 		t.Fatalf("ring-all candidates = %v, want [alice]", got)
 	}
-	direct, _, cleanup2 := s.Prepare(context.Background(), "t/direct", ivrdrive.Target{AgentSIP: "bob"}, false, func(context.Context) []string { return []string{"bob"} }, "", "")
+	direct, _, cleanup2 := s.Prepare(ctx, "t/direct", ivrdrive.Target{AgentSIP: "bob"}, false, func(context.Context) []string { return []string{"bob"} }, "", "")
 	defer cleanup2()
-	if got := direct(context.Background()); len(got) != 0 {
+	if got := direct(ctx); len(got) != 0 {
 		t.Fatalf("direct candidates for an Away agent = %v, want none", got)
 	}
 
-	s.setAway(bob, "t", "bob", false)
-	if got := direct(context.Background()); len(got) != 1 || got[0] != "bob" {
+	s.cfg.Presence.SetAvailability(ctx, "t", "bob", true)
+	if got := direct(ctx); len(got) != 1 || got[0] != "bob" {
 		t.Fatalf("direct candidates after available = %v, want [bob]", got)
 	}
 }
@@ -164,11 +178,14 @@ func TestConnectRingableWithoutResolver(t *testing.T) {
 func TestPushDuringLookupWins(t *testing.T) {
 	for _, pushed := range []bool{false, true} {
 		tenant := uuid.NewString()
-		gate := gatedAvailability{release: make(chan struct{}), available: !pushed}
+		gate := gatedAvailability{release: make(chan struct{}), available: !pushed, called: make(chan struct{}, 1)}
 		s := newHandoffServer(t)
 		s.cfg.Availability = gate
 		client := connectAgent(t, s, tenant)
+		<-gate.called // the on-connect lookup missed the cache and waits on the database
 
+		// The api writes the cached flag before it pushes.
+		s.cfg.Presence.SetAvailability(context.Background(), tenant, "alice", pushed)
 		go s.PushAvailability(tenant, "alice", pushed)
 		if m := readMsg(t, client); m.Type != msgAvailability || m.Available == nil || *m.Available != pushed {
 			t.Fatalf("push message = %+v, want availability=%v", m, pushed)

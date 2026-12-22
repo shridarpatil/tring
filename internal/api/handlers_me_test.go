@@ -9,10 +9,12 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/shridarpatil/tring/internal/dbtest"
+	"github.com/shridarpatil/tring/internal/presence"
 )
 
 // seedCall inserts a call started at the SQL timestamp expression `at` and returns its id.
@@ -425,5 +427,51 @@ func TestGetMeIncludesTenant(t *testing.T) {
 	}
 	if me.Role != "agent" || me.Tenant.ID != f.TenantID.String() || me.Tenant.Name == "" {
 		t.Fatalf("me = %+v, want the agent with its tenant", me)
+	}
+}
+
+// Back from Away, a free agent's idle clock restarts where the change is made:
+// the api, which knows the old and the new flag. An agent on a call keeps
+// theirs for the call's end, and a repeated "available" does not reset it.
+func TestIdleClockRestartsWhenBackFromAway(t *testing.T) {
+	f := dbtest.Setup(t)
+	pres := presence.NewMem()
+	s := NewServer(Config{DB: f.DB, JWTSecret: "test-secret", Presence: pres})
+	ctx := context.Background()
+	tenant := f.TenantID.String()
+	toggle := func(id uuid.UUID, available bool) string {
+		t.Helper()
+		a, err := s.applyAgentAvailability(ctx, f.TenantID, id, available)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a.SipUsername
+	}
+	freed := func(sip string) (time.Time, bool) { return pres.FreedAt(ctx, tenant, sip) }
+
+	free := f.AddUser(t, "agent", "free@example.com")
+	sip := toggle(free, false)
+	pres.SetOnline(ctx, tenant, sip, "gw-test")
+	if _, ok := freed(sip); ok {
+		t.Fatal("going Away stamped the idle clock")
+	}
+	before := time.Now()
+	toggle(free, true)
+	first, ok := freed(sip)
+	if !ok || first.Before(before) {
+		t.Fatalf("Away -> available for a free agent: freed-at %v (%v), want a fresh stamp", first, ok)
+	}
+	toggle(free, true)
+	if again, _ := freed(sip); !again.Equal(first) {
+		t.Fatalf("available -> available reset the idle clock: %v -> %v", first, again)
+	}
+
+	busy := f.AddUser(t, "agent", "busy@example.com")
+	bsip := toggle(busy, false)
+	pres.SetOnline(ctx, tenant, bsip, "gw-test")
+	pres.SetOnCall(ctx, tenant, bsip, "gw-test")
+	toggle(busy, true)
+	if at, ok := freed(bsip); ok {
+		t.Fatalf("Away -> available on a call stamped the idle clock at %v", at)
 	}
 }

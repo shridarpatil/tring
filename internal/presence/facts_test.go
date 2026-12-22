@@ -48,7 +48,7 @@ func eachStore(t *testing.T, fn func(t *testing.T, e *factsEnv)) {
 	t.Helper()
 	t.Run("mem", func(t *testing.T) {
 		clk := &fakeClock{t: time.Unix(1_700_000_000, 0)}
-		s := newMemAt(clk.now)
+		s := NewMemAt(clk.now)
 		s.onCallTTL = testOnCallTTL
 		fn(t, &factsEnv{s: s, tenant: "t1", advance: clk.add, mem: s.b.(*memBackend)})
 	})
@@ -358,7 +358,7 @@ func TestForgetRemovesFacts(t *testing.T) {
 // expired entries must be dropped rather than pile up.
 func TestMemDropsExpired(t *testing.T) {
 	clk := &fakeClock{t: time.Unix(1_700_000_000, 0)}
-	s := newMemAt(clk.now)
+	s := NewMemAt(clk.now)
 	m := s.b.(*memBackend)
 	ctx := context.Background()
 	for i := 0; i < 100; i++ {

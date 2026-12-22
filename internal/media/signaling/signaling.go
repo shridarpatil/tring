@@ -90,9 +90,10 @@ type Config struct {
 	// mirroring the gateway. Required to accept visitor tokens — a visitor token
 	// with no store is rejected (fail-closed). nil → only agent tokens work.
 	Tokens TokenStore
-	// Presence publishes agent online/offline to the shared Redis store the API +
-	// admin console read (the same store the legacy /agent/ws wrote). nil/disabled
-	// → the dashboard won't show /rtc agents as online. Best-effort.
+	// Presence is the shared store of agent facts (online, on a call, in
+	// wrap-up, the cached Away flag) this gateway writes and every ring
+	// decision reads; the API + admin console read it too. nil/disabled → New
+	// uses an in-process store, as a gateway without Redis does.
 	Presence *presence.Store
 	// HolderID names this gateway in the presence facts it writes (its
 	// heartbeat ID, new on every start), so it only ever clears its own.
@@ -278,8 +279,6 @@ type Server struct {
 	campaignLegs map[room.RoomID]room.ParticipantID
 	pstnCalls    map[room.RoomID]room.CallID                          // live phone legs by room (pstn.go)
 	outboundLegs map[room.RoomID]room.ParticipantID                   // agent-initiated outbound legs by room (outbound.go)
-	onCall       map[string]int                                       // "tenant|sip" → active call legs (drives on_call presence)
-	away         map[string]bool                                      // "tenant|sip" → connected but backend-marked Away: never a ring candidate (agents.go)
 	callers      map[room.RoomID]room.ParticipantID                   // the IVR caller per room (flow-pinned joiner) — see handoff.go
 	handoffs     map[room.RoomID]*handoff                             // rooms waiting for a transfer handoff to end (handoff.go)
 	holds        map[room.RoomID]func()                               // rooms with agent-initiated hold music playing → stop func (holdmusic.go)
@@ -291,10 +290,10 @@ type Server struct {
 	inviteClaims map[room.RoomID]map[string]*routing.Claim            // retained by the answering participant before an invite is withdrawn
 	invites      map[room.RoomID]map[string]bool                      // agents rung into a live call (pionRing.Ring) — the only agents allowed to join it
 	inviteTeams  map[room.RoomID]map[string]string                    // the team whose ring invited each agent (pionRing.Ring) — for its wrap-up settings
-	agentLegs    map[room.ParticipantID]agentLeg                      // agent call legs counted in onCall, released when the participant leaves
+	agentLegs    map[room.ParticipantID]agentLeg                      // agent call legs (the on-call fact follows their count), released when the participant leaves
 	dialing      map[room.RoomID]bool                                 // rooms with an agent-initiated outbound call in progress (outbound.go)
 	agentDials   map[string]int                                       // "tenant|sip" → that agent's outbound calls in progress
-	wrapUps      map[string]*wrapUp                                   // "tenant|sip" → agent in after-call wrap-up: never a ring candidate (wrapup.go)
+	wrapUps      map[string]*wrapUp                                   // "tenant|sip" → agent in after-call wrap-up run by this gateway: its timer and form (wrapup.go); rings read the shared fact
 	pulled       pulls                                                // queued calls pulled, awaiting their INVITE (inbound.go)
 
 	draining  atomic.Bool  // shutting down: no new calls (drain.go)
@@ -324,6 +323,12 @@ type Server struct {
 	// factTimeout bounds each fact write (factWriteTimeout; shortened by
 	// tests).
 	factTimeout time.Duration
+	// reads is where ring decisions read the presence facts: nil means
+	// cfg.Presence; tests put a failing or slow store here (presenceReads).
+	reads factReader
+	// ringTimeout bounds the reads behind one ring decision (ringReadTimeout;
+	// shortened by tests).
+	ringTimeout time.Duration
 	// onlineClearHook, when set, runs on a closing presence socket just
 	// before it decides whether to clear the online fact (tests only).
 	onlineClearHook func()
@@ -337,6 +342,12 @@ func New(cfg Config) *Server {
 	}
 	if cfg.HolderID == "" {
 		cfg.HolderID = uuid.NewString()
+	}
+	// Rings read the facts and fail closed, so a gateway always has a store
+	// (cmd/tring wires Redis or an in-process one): without one nobody would
+	// ever be rung.
+	if !cfg.Presence.Enabled() {
+		cfg.Presence = presence.NewMem()
 	}
 	s := &Server{
 		cfg:          cfg,
@@ -354,8 +365,6 @@ func New(cfg Config) *Server {
 		pstnCalls:    make(map[room.RoomID]room.CallID),
 		campaignLegs: make(map[room.RoomID]room.ParticipantID),
 		outboundLegs: make(map[room.RoomID]room.ParticipantID),
-		onCall:       make(map[string]int),
-		away:         make(map[string]bool),
 		callers:      make(map[room.RoomID]room.ParticipantID),
 		handoffs:     make(map[room.RoomID]*handoff),
 		holds:        make(map[room.RoomID]func()),

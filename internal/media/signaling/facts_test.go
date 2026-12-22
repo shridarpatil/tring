@@ -99,7 +99,6 @@ func newFactsEnv(t *testing.T) *factsEnv {
 			Availability: fakeAvailability{true},
 		},
 		agents:    map[string]map[string]*conn{},
-		onCall:    map[string]int{},
 		agentLegs: map[room.ParticipantID]agentLeg{},
 		log:       slog.Default(),
 		facts:     rec,
@@ -187,11 +186,17 @@ func (e *factsEnv) close(ps *presenceSocket) {
 // join gives alice a call leg in a fresh room, as answering a ring does.
 func (e *factsEnv) join() *room.Participant {
 	e.t.Helper()
-	p, err := e.rooms.Join(room.RoomID(e.tenant+"/call-"+uuid.NewString()), "alice")
+	return e.joinAs("alice")
+}
+
+// joinAs gives sip a call leg in a fresh room.
+func (e *factsEnv) joinAs(sip string) *room.Participant {
+	e.t.Helper()
+	p, err := e.rooms.Join(room.RoomID(e.tenant+"/call-"+uuid.NewString()), sip)
 	if err != nil {
 		e.t.Fatalf("join: %v", err)
 	}
-	e.s.holdAgentLeg(p, e.tenant, "alice", nil, "")
+	e.s.holdAgentLeg(p, e.tenant, sip, nil, "")
 	return p
 }
 
@@ -320,9 +325,9 @@ func TestWrapUpTimeoutClearsIt(t *testing.T) {
 	e := newFactsEnv(t)
 	ps := e.register()
 	e.waitStatus(presence.StatusOnline)
-	e.s.setAgentOnCall(e.tenant, "alice", true)
+	p := e.join()
 	id := uuid.New()
-	e.s.startWrapUp(agentLeg{tenant: e.tenant, sip: "alice", callID: id}, 50*time.Millisecond, false)
+	e.s.startWrapUp(p.ID(), agentLeg{tenant: e.tenant, sip: "alice", callID: id}, 50*time.Millisecond, false)
 	e.waitFor(ps, msgWrapUpEnd)
 	if !e.store.Available(context.Background(), e.tenant, "alice") {
 		t.Fatalf("agent not ringable after the wrap-up timed out (status %q)", e.status())
@@ -508,13 +513,13 @@ func TestStalledFactWriteIsBounded(t *testing.T) {
 	go func() {
 		t0 := time.Now()
 		close(started)
-		e.s.setAgentOnCall(e.tenant, "alice", true)
+		e.joinAs("alice")
 		aliceDone <- time.Since(t0)
 	}()
 	<-started
 	time.Sleep(10 * time.Millisecond) // let alice's write start stalling
 	t0 := time.Now()
-	e.s.setAgentOnCall(e.tenant, bob, true)
+	e.joinAs(bob)
 	if d := time.Since(t0); d > 50*time.Millisecond {
 		t.Fatalf("bob's leg start took %v during alice's stall", d)
 	}
@@ -540,7 +545,7 @@ func TestRefreshStopsOnStalledStore(t *testing.T) {
 	e.s.facts = sf
 	e.s.factTimeout = 50 * time.Millisecond
 	for i := range 20 {
-		e.s.setAgentOnCall(e.tenant, "agent"+string(rune('a'+i)), true)
+		e.joinAs("agent" + string(rune('a'+i)))
 	}
 	sf.set("*", true)
 	t0 := time.Now()
