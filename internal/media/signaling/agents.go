@@ -597,8 +597,9 @@ func (s *Server) greetAgent(c *conn, tenant, sip string, offerCall bool) {
 
 // sendAvailability tells a just-connected agent their backend Away/Break flag.
 // Only Away is worth a message (the SDK assumes available), and a failed lookup
-// leaves the agent showing Online rather than blocking the connect. Ringing
-// does not wait for this: every ring reads the flag itself (ringable).
+// (or a gateway with no database to look in) leaves the agent showing Online
+// rather than blocking the connect. Ringing does not wait for this: every ring
+// reads the flag itself (ringable), and one that can't skips the agent.
 //
 // A live push that arrives while the lookup is in flight is newer than what
 // the lookup read, so the lookup then yields to it.
@@ -616,7 +617,7 @@ func (s *Server) sendAvailability(c *conn, tenant, sip string) {
 	}
 	s.mu.Lock()
 	owner := s.agents[tenant][sip] == c
-	busy := s.legCountLocked(tenant, sip) > 0 || s.wrapUps[tenant+"|"+sip] != nil
+	busy := s.busyHereLocked(tenant, sip)
 	s.mu.Unlock()
 	if !owner {
 		return
@@ -751,7 +752,7 @@ func (s *Server) Prepare(ctx context.Context, roomID string, t ivrdrive.Target, 
 		defer s.mu.Unlock()
 		var out []string
 		for _, sip := range sips {
-			if free[sip] && !eff.declined[sip] && s.agents[tenant][sip] != nil {
+			if free[sip] && !eff.declined[sip] && s.agents[tenant][sip] != nil && !s.busyHereLocked(tenant, sip) {
 				out = append(out, sip)
 			}
 		}
@@ -946,7 +947,7 @@ func (p *pionRing) Ring(ctx context.Context, ordered []string, perAttempt time.D
 
 	var poppedNow []string // agents actually rung this call — recorded on the timeline below
 	pop := func(sip string) {
-		if !free[sip] || ctx.Err() != nil {
+		if !free[sip] || p.s.busyHereLocked(p.tenant, sip) || ctx.Err() != nil {
 			return
 		}
 		if c := p.s.agents[p.tenant][sip]; c != nil {

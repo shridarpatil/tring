@@ -270,8 +270,14 @@ func (s *Server) applyAgentAvailability(ctx context.Context, tenantID, agentID u
 	s.presence.SetAvailability(ctx, tenant, a.SipUsername, a.AvailableForCalls)
 	// A busy agent's clock starts when their call (or wrap-up) ends, which the
 	// gateway stamps then.
-	if !was && a.AvailableForCalls {
-		if free, ok := s.presence.Ringable(ctx, tenant, []string{a.SipUsername}); ok && free[a.SipUsername] {
+	if !was && a.AvailableForCalls && s.presence.Enabled() {
+		free, ok := s.presence.Ringable(ctx, tenant, []string{a.SipUsername})
+		switch {
+		case !ok:
+			// The idle clock keeps its old stamp; the dashboard's idle time for
+			// this agent is off until their next call ends.
+			s.log.Warn("agent back from away: presence unreadable, idle clock not restarted", "tenant", tenant, "agent_id", a.ID)
+		case free[a.SipUsername]:
 			s.presence.MarkFreed(ctx, tenant, a.SipUsername)
 		}
 	}

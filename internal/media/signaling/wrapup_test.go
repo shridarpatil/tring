@@ -129,7 +129,7 @@ func newWrapHarness(t *testing.T, wl *wrapCallLog, members map[string][]string, 
 	trunks := fakeTrunkResolver{trunks: []trunkselect.Trunk{{E164: "+912240000000", Name: "t_0a1b2c3d4e5f"}}}
 	h.srv = New(Config{
 		SFU: sf, Originator: h.o, Trunks: trunks, Calls: wl, JWTSecret: []byte(testControlSecret),
-		Presence: pstr, Events: sink, Teams: queueTeams{members: members},
+		Presence: pstr, Events: sink, Teams: queueTeams{members: members}, Availability: fakeAvailability{true},
 	})
 	ts := httptest.NewServer(h.srv.Handler())
 	t.Cleanup(ts.Close)

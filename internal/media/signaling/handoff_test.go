@@ -15,7 +15,7 @@ func newHandoffServer(t *testing.T) *Server {
 	if err != nil {
 		t.Fatalf("sfu.New: %v", err)
 	}
-	return New(Config{SFU: s})
+	return New(Config{SFU: s, Availability: fakeAvailability{true}})
 }
 
 // waitHandoff blocks until a handoff is registered for the room (or fails).

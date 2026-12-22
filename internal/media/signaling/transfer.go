@@ -391,7 +391,7 @@ func (s *Server) targetReachable(ctx context.Context, tenant, sip, team string) 
 		free := s.ringable(ctx, tenant, []string{sip})[sip] // before s.mu: it reads Redis
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		return free && s.agents[tenant][sip] != nil
+		return free && s.agents[tenant][sip] != nil && !s.busyHereLocked(tenant, sip)
 	}
 	// Team: nil resolver → the queue rings any online agent.
 	if s.cfg.Teams == nil {

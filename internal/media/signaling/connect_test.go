@@ -154,7 +154,7 @@ func newConnectServer(t *testing.T, o *connectOriginator, cl CallLog) *Server {
 		t.Fatalf("sfu.New: %v", err)
 	}
 	trunks := fakeTrunkResolver{trunks: []trunkselect.Trunk{{E164: "+912240000000", Name: "t_0a1b2c3d4e5f"}}}
-	return New(Config{SFU: s, Originator: o, Trunks: trunks, Calls: cl, JWTSecret: []byte(testControlSecret)})
+	return New(Config{SFU: s, Originator: o, Trunks: trunks, Calls: cl, JWTSecret: []byte(testControlSecret), Availability: fakeAvailability{true}})
 }
 
 func waitEnd(t *testing.T, cl *connectCallLog) string {

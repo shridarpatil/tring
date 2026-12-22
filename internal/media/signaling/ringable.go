@@ -78,11 +78,19 @@ func (s *Server) ringable(ctx context.Context, tenant string, sips []string) map
 		}
 		// Not cached (expired, or never read): the database decides, within
 		// the same bound. Unknown means not rung.
-		if avail, ok := s.lookupAvailability(ctx, tenant, sip); ok && avail {
+		if avail, ok := s.dbAvailability(ctx, tenant, sip); ok && avail {
 			out[sip] = true
 		}
 	}
 	return out
+}
+
+// busyHereLocked reports whether this gateway itself has the agent busy: a
+// call leg or a wrap-up it runs. Rings check it on top of the shared facts, so
+// a fact write that failed (heals within a refresh) can't let a ring reach an
+// agent this gateway knows is busy. The caller holds s.mu.
+func (s *Server) busyHereLocked(tenant, sip string) bool {
+	return s.legCountLocked(tenant, sip) > 0 || s.wrapUps[tenant+"|"+sip] != nil
 }
 
 // factsFree reports whether the facts alone (online, not on a call, not in
@@ -98,15 +106,21 @@ func (s *Server) factsFree(ctx context.Context, tenant, sip string) bool {
 // lookupAvailability reads an agent's available_for_calls through the Redis
 // cache (the API rewrites it on update), falling back to the database and
 // filling the cache. ok=false when it can't be known in ctx's time.
-//
-// A gateway with no database (no Availability resolver) has no Away flag to
-// read: every agent counts as available there, as the SDK shows them.
 func (s *Server) lookupAvailability(ctx context.Context, tenant, sip string) (available, ok bool) {
 	if available, ok := s.cfg.Presence.CachedAvailability(ctx, tenant, sip); ok {
 		return available, true
 	}
+	return s.dbAvailability(ctx, tenant, sip)
+}
+
+// dbAvailability reads available_for_calls from the database, for an agent
+// whose flag is known not to be cached, and fills the cache. ok=false when it
+// can't be known in ctx's time — including on a gateway with no database (no
+// Availability resolver): a missing flag is never taken as available, or an
+// Away agent would be rung once their cached flag expired.
+func (s *Server) dbAvailability(ctx context.Context, tenant, sip string) (available, ok bool) {
 	if s.cfg.Availability == nil {
-		return true, true
+		return false, false
 	}
 	tid, err := uuid.Parse(tenant)
 	if err != nil {
@@ -117,7 +131,11 @@ func (s *Server) lookupAvailability(ctx context.Context, tenant, sip string) (av
 		s.log.Warn("agent availability lookup failed", "tenant", tenant, "sip", sip, "err", err)
 		return false, false
 	}
-	s.cfg.Presence.FillAvailability(ctx, tenant, sip, available)
+	// A fresh deadline: an answer that came late in ctx's budget must still be
+	// cached, or the next ring queries the database again.
+	fctx, cancel := context.WithTimeout(context.Background(), ringReadTimeout)
+	defer cancel()
+	s.cfg.Presence.FillAvailability(fctx, tenant, sip, available)
 	return available, true
 }
 

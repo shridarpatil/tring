@@ -106,7 +106,7 @@ func newOutboundServer(t *testing.T, orig Originator, trunks TrunkResolver) *Ser
 	if err != nil {
 		t.Fatalf("sfu.New: %v", err)
 	}
-	return New(Config{SFU: s, Originator: orig, Trunks: trunks})
+	return New(Config{SFU: s, Originator: orig, Trunks: trunks, Availability: fakeAvailability{true}})
 }
 
 // waitOutboundLeg polls until roomID has a registered outbound leg, returning

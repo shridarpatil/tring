@@ -186,7 +186,7 @@ func newGraceServer(t *testing.T, grace time.Duration) *Server {
 	if err != nil {
 		t.Fatalf("sfu.New: %v", err)
 	}
-	return New(Config{SFU: sf, JWTSecret: []byte(testControlSecret), Grace: grace})
+	return New(Config{SFU: sf, JWTSecret: []byte(testControlSecret), Grace: grace, Availability: fakeAvailability{true}})
 }
 
 // tryRead reads one message, returning the error instead of failing (for

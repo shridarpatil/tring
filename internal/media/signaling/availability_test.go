@@ -95,7 +95,7 @@ func TestRingCandidatesSkipAway(t *testing.T) {
 	ctx := context.Background()
 	s.agents["t"] = map[string]*conn{"alice": {}, "bob": {}}
 	for _, sip := range []string{"alice", "bob"} {
-		s.cfg.Presence.SetOnline(ctx, "t", sip, s.cfg.HolderID)
+		markOnline(s, "t", sip)
 	}
 	s.cfg.Presence.SetAvailability(ctx, "t", "bob", false)
 
@@ -163,13 +163,33 @@ func TestConnectNotRingableUntilLookup(t *testing.T) {
 	waitCandidates(t, s, tenant, 1)
 }
 
-// Without any way to read the flag, a connecting agent falls back to ringable
-// instead of staying Away forever.
+// A gateway with no way to read the flag from the database (its database
+// connect failed) still honours a cached flag, but never takes a missing one
+// as available: an Away agent would be rung once their cached flag expired.
+// The agent is told nothing on connect (the SDK shows them Online).
 func TestConnectRingableWithoutResolver(t *testing.T) {
-	tenant := uuid.NewString()
-	s := newHandoffServer(t)
-	connectAgent(t, s, tenant)
-	waitCandidates(t, s, tenant, 1)
+	ctx := context.Background()
+	for _, cached := range []bool{true, false} {
+		tenant := uuid.NewString()
+		s := newHandoffServer(t)
+		s.cfg.Availability = nil
+		if cached {
+			s.cfg.Presence.SetAvailability(ctx, tenant, "alice", true)
+		}
+		client := connectAgent(t, s, tenant)
+		waitOnline(t, s, tenant, "alice")
+		_ = client.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+		if _, err := client.Read(make([]byte, 1)); err == nil {
+			t.Fatalf("cached=%v: the agent was sent a message after ready", cached)
+		}
+		if !cached {
+			if got := ringAllCandidates(t, s, tenant); len(got) != 0 {
+				t.Fatalf("nothing cached, no resolver: candidates = %v, want none", got)
+			}
+			continue
+		}
+		waitCandidates(t, s, tenant, 1)
+	}
 }
 
 // A push that lands while the on-connect lookup is in flight is newer than what
