@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/shridarpatil/tring/internal/events"
 	"github.com/shridarpatil/tring/internal/media/room"
 	"github.com/shridarpatil/tring/internal/presence"
 )
@@ -167,13 +168,12 @@ func (s *Server) startWrapUp(pid room.ParticipantID, leg agentLeg, d time.Durati
 	w.timer = time.AfterFunc(time.Until(w.endsAt), func() {
 		s.finishWrapUp(leg.tenant, leg.sip, w.callID, w, true)
 	})
-	c := s.agents[leg.tenant][leg.sip]
 	s.mu.Unlock()
 
 	s.publishPresence(leg.tenant, leg.sip, presence.StatusWrapUp, time.Time{})
-	if c != nil {
-		_ = c.send(wrapUpMsg(w))
-	}
+	// The form goes to wherever the agent's socket is. With none anywhere it is
+	// lost, and the next socket to connect is shown it from the facts.
+	s.toAgent(leg.tenant, leg.sip, events.KindWrapUp, wrapUpMsg(w), time.Time{})
 }
 
 // endWrapUp ends sip's wrap-up of callID: saved (the API's wrap-up-done) or,
@@ -185,9 +185,9 @@ func (s *Server) endWrapUp(tenant, sip string, callID uuid.UUID, timedOut bool) 
 
 // finishWrapUp ends the agent's wrap-up if it is still for callID (and, when
 // w is set, still that exact wrap-up: a timer must not end a newer one). The
-// agent goes back to available — unless their socket is gone (offline: no
-// event) or they are already on a new call. The wrap-up fact is cleared either
-// way.
+// agent goes back to available — unless they are offline (no presence socket
+// anywhere: no event) or already on a new call. The wrap-up fact is cleared
+// either way.
 func (s *Server) finishWrapUp(tenant, sip string, callID uuid.UUID, w *wrapUp, timedOut bool) bool {
 	k := tenant + "|" + sip
 	fl := s.factLock(k)
@@ -203,7 +203,6 @@ func (s *Server) finishWrapUp(tenant, sip string, callID uuid.UUID, w *wrapUp, t
 	if cur.timer != nil {
 		cur.timer.Stop()
 	}
-	c := s.agents[tenant][sip]
 	busy := s.legCountLocked(tenant, sip) > 0
 	s.mu.Unlock()
 	// Cleared whether or not the agent is still connected: the fact is the
@@ -225,10 +224,7 @@ func (s *Server) finishWrapUp(tenant, sip string, callID uuid.UUID, w *wrapUp, t
 		tid, _ := uuid.Parse(tenant)
 		s.timeoutWrapUpRow(tid, callID)
 	}
-	if c == nil {
-		return true
-	}
-	if !busy {
+	if !busy && s.agentOnline(context.Background(), tenant, sip) {
 		// Away is reported as it always is: online, which the dashboard and
 		// the API show as away from available_for_calls. Their idle clock
 		// restarts only when they come back (the api stamps it then), so no
@@ -239,7 +235,9 @@ func (s *Server) finishWrapUp(tenant, sip string, callID uuid.UUID, w *wrapUp, t
 		}
 		s.publishPresence(tenant, sip, presence.StatusOnline, freed)
 	}
-	_ = c.send(msg{Type: msgWrapUpEnd, CallID: callID.String()})
+	// Published even when the agent looks offline: their socket may be
+	// reconnecting, and a form left open would only end at its own deadline.
+	s.toAgent(tenant, sip, events.KindWrapUpEnd, msg{Type: msgWrapUpEnd, CallID: callID.String()}, time.Time{})
 	return true
 }
 

@@ -1001,14 +1001,14 @@ func TestTransferTargetDeclineReturnsCallAtOnce(t *testing.T) {
 	}()
 	waitIncoming(t, target)
 
-	s.handleDecline(tenant.String(), "carol", "decline") // not the target
+	s.DeclineFromBus(tenant.String(), declineData("carol", "decline")) // not the target
 	select {
 	case <-done:
 		t.Fatal("a decline from an agent the transfer doesn't ring ended it")
 	case <-time.After(100 * time.Millisecond):
 	}
 
-	s.handleDecline(tenant.String(), "bob", "decline")
+	s.DeclineFromBus(tenant.String(), declineData("bob", "decline"))
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):

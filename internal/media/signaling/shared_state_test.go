@@ -290,6 +290,10 @@ func (failingReads) CachedAvailabilityMany(context.Context, string, []string) (m
 	return nil, nil, false
 }
 
+func (failingReads) OnlineAgents(context.Context, string) ([]string, bool) { return nil, false }
+
+func (failingReads) IsOnline(context.Context, string, string) bool { return false }
+
 func TestStoreUnavailableRingsNobody(t *testing.T) {
 	t.Parallel()
 	e := twoServers(t)

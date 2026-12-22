@@ -23,6 +23,9 @@ func (failingRenewals) Reserved(context.Context, string) bool                   
 // An agent already on a call keeps it when their reservation is lost: a failed
 // renewal used to hang up answered (and transferred) calls.
 func TestClaimLostKeepsAnsweredCall(t *testing.T) {
+	// Parallel: it waits out a real 10 s renewal tick, which would otherwise
+	// be an eighth of the package's race-time budget on its own.
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("waits out one claim renewal tick (~10s)")
 	}

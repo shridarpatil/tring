@@ -223,6 +223,7 @@ func startGateway(d *deps) (*gatewayRole, error) {
 		Campaigns:        campaignStore, // CDRs + recordings (one path for web + phone)
 		Cache:            redisCache,    // publish web team-queue depth for the dashboard
 		Events:           d.pub,
+		Bus:              d.agentBus(),   // rings, cancels and wrap-up forms for agents' presence sockets
 		Supervisors:      supervisors,    // supervisor session audit (nil DB → nil, no audit)
 		HTTP:             ivrHTTP,        // SSRF-guarded client for IVR http_callback nodes
 		Webhooks:         webhooks,       // IVR node webhooks (nil without a DB)
@@ -260,6 +261,13 @@ func startGateway(d *deps) (*gatewayRole, error) {
 	g.hub.On(events.TypeTeamMembers, func(tenant string, _ json.RawMessage) {
 		sig.TeamMembersChanged(tenant)
 	})
+	// Messages for agents' presence sockets, from whichever gateway runs the
+	// call (this one included), and their declines back. On the Hub with
+	// Redis, on the in-process bus without (a nil one ignores the call).
+	g.hub.On(events.TypeAgentDeliver, sig.DeliverAgent)
+	g.hub.On(events.TypeAgentDecline, sig.DeclineFromBus)
+	d.local.On(events.TypeAgentDeliver, sig.DeliverAgent)
+	d.local.On(events.TypeAgentDecline, sig.DeclineFromBus)
 	go g.hub.Run(context.Background())
 
 	// FreeSWITCH SIP plug (internal/fsplug) — inbound PSTN calls over

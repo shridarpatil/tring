@@ -33,6 +33,9 @@ type deps struct {
 	cache         *cache.Cache      // nil when Redis is unreachable
 	rdb           *redis.Client     // the inbound queue and gateway heartbeat; nil when cache is
 	pub           *events.Publisher // nil when Redis is unreachable
+	// local is the in-process bus a process running the gateway uses for
+	// agent messages when it has no Redis publisher (agentBus); nil otherwise.
+	local *events.Local
 	// presence is the process's one agent presence store: the gateway role
 	// writes the facts, the api role reads them.
 	presence *presence.Store
@@ -102,8 +105,24 @@ func newDeps(k *koanf.Koanf, o options) (*deps, error) {
 	if err != nil {
 		logger.Warn("redis unavailable, event publishing disabled", "err", err)
 	}
+	// Without Redis, rings and their cancels still travel the same path: an
+	// in-process bus the gateway both publishes on and subscribes to. Only
+	// the gateway role uses it; the api needs no agent messages yet.
+	if d.pub == nil && !o.apiOnly {
+		d.local = events.NewLocal()
+	}
 
 	return d, nil
+}
+
+// agentBus is where the gateway publishes messages for agents' presence
+// sockets: the Redis publisher (the gateway's Hub subscribes), or, without
+// one, the in-process bus.
+func (d *deps) agentBus() events.Sink {
+	if d.local != nil {
+		return d.local
+	}
+	return d.pub
 }
 
 // recordingStores builds a role's per-tenant S3 resolver for call recordings
@@ -119,6 +138,7 @@ func (d *deps) recordingStores(database *db.DB) *blobstore.Resolver {
 }
 
 func (d *deps) close() {
+	d.local.Close()
 	d.pub.Close()
 	d.cache.Close()
 	if d.rdb != nil {

@@ -13,6 +13,7 @@ import (
 	"github.com/gobwas/ws/wsutil"
 	"github.com/google/uuid"
 
+	"github.com/shridarpatil/tring/internal/events"
 	"github.com/shridarpatil/tring/internal/media/room"
 	"github.com/shridarpatil/tring/internal/presence"
 )
@@ -107,6 +108,10 @@ func newFactsEnv(t *testing.T) *factsEnv {
 		log:       slog.Default(),
 		facts:     rec,
 	}
+	bus := events.NewLocal()
+	t.Cleanup(bus.Close)
+	wire(bus, s)
+	s.cfg.Bus = bus
 	return &factsEnv{t: t, s: s, store: store, rec: rec, wl: wl, rooms: room.NewManager(room.Options{}), tenant: uuid.NewString()}
 }
 
