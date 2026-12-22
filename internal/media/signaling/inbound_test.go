@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -143,7 +144,6 @@ func TestFullGatewayDoesNotPull(t *testing.T) {
 		s.pstnCalls[r] = room.CallID(r)
 	}
 	s.mu.Unlock()
-	time.Sleep(300 * time.Millisecond) // let a pull already blocking return
 	q.Enqueue(ctx, parkedCall("fs-uuid-1"))
 	if b, ok, _ := q.NextBridge(ctx, 3*time.Second); ok {
 		t.Fatalf("full gateway pulled %+v", b)
@@ -157,6 +157,52 @@ func TestFullGatewayDoesNotPull(t *testing.T) {
 	if b, ok, _ := q.NextBridge(ctx, 5*time.Second); !ok || b.Call != "fs-uuid-1" {
 		t.Fatalf("call not pulled once a slot freed: %+v %v", b, ok)
 	}
+}
+
+// A pull blocks for up to pullWait, so the gateway can fill while it waits. A
+// call that lands in that pull goes back to the front of the queue instead of
+// being bridged to a gateway with no port for it.
+func TestGatewayFilledDuringPullGivesCallBack(t *testing.T) {
+	q := pullQueue(t)
+	ctx := context.Background()
+	s, _ := pullServer(t, q, time.Minute)
+	waitPullBlocked(t)
+	s.mu.Lock()
+	for _, r := range []room.RoomID{"r1", "r2", "r3", "r4"} { // Max is 4
+		s.pstnCalls[r] = room.CallID(r)
+	}
+	s.mu.Unlock()
+	q.Enqueue(ctx, parkedCall("fs-uuid-1"))
+	if b, ok, _ := q.NextBridge(ctx, 3*time.Second); ok {
+		t.Fatalf("gateway that filled during its pull bridged %+v", b)
+	}
+	// Given back, not lost: it is pulled once a slot frees.
+	s.mu.Lock()
+	delete(s.pstnCalls, "r1")
+	s.mu.Unlock()
+	if b, ok, _ := q.NextBridge(ctx, 5*time.Second); !ok || b.Call != "fs-uuid-1" {
+		t.Fatalf("call not pulled once a slot freed: %+v %v", b, ok)
+	}
+}
+
+// waitPullBlocked returns once a connection on the test Redis is blocked in
+// the queue's pull, so the test acts while the gateway's pull is in flight.
+func waitPullBlocked(t *testing.T) {
+	t.Helper()
+	rdb := redis.NewClient(&redis.Options{Addr: os.Getenv("TRING_TEST_REDIS"), Password: os.Getenv("TRING_TEST_REDIS_PASSWORD"), DB: 13})
+	defer rdb.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		list, err := rdb.ClientList(context.Background()).Result()
+		if err != nil {
+			t.Fatalf("client list: %v", err)
+		}
+		if strings.Contains(list, "cmd=blmove") {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("the gateway's pull never blocked on the queue")
 }
 
 // A caller who hangs up after the gateway pulled the call, before its INVITE
