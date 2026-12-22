@@ -2,6 +2,7 @@ package signaling
 
 import (
 	"context"
+	"hash/fnv"
 	"slices"
 	"strings"
 	"sync"
@@ -18,18 +19,55 @@ import (
 	"github.com/shridarpatil/tring/internal/routing"
 )
 
-// handleAgentPresence runs an agent's presence socket: it registers the agent as
-// available, then blocks reading (keepalive / close) while it can receive
-// `incoming` pushes from a transfer ring. The agent answers by opening a normal
-// `join` on another socket. Deregisters on disconnect.
+// factWriter is the presence facts this server writes (*presence.Store). Each
+// write is best-effort: a failed one heals at the next refresh.
+type factWriter interface {
+	SetOnline(ctx context.Context, tenant, sip, holder string)
+	ClearOnline(ctx context.Context, tenant, sip, holder string)
+	SetOnCall(ctx context.Context, tenant, sip, holder string)
+	ClearOnCall(ctx context.Context, tenant, sip, holder string)
+	SetWrapUp(ctx context.Context, tenant, sip, callID string, ttl time.Duration)
+	ClearWrapUp(ctx context.Context, tenant, sip, callID string)
+}
+
+// presenceFacts returns where the presence facts are written.
+func (s *Server) presenceFacts() factWriter {
+	if s.facts != nil {
+		return s.facts
+	}
+	return s.cfg.Presence // a nil *presence.Store writes nothing
+}
+
+// factLockStripes is how many locks the agents' fact writes are spread over.
+const factLockStripes = 64
+
+// wrapUpFactSlack keeps the shared wrap-up fact a little past the local
+// timer, so the timer's own clear (not the key's expiry) ends it.
+const wrapUpFactSlack = 10 * time.Second
+
+// factLock returns the lock agent k's on-call and wrap-up fact writes hold
+// from reading the local state that decides them until the write lands. Without
+// it a refresh that read "on a call" could land its write after the call's
+// clear, bringing a finished call (or wrap-up) back for a whole TTL. Taken
+// before s.mu, never under it; striped, so agents rarely wait on each other.
+func (s *Server) factLock(k string) *sync.Mutex {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(k))
+	return &s.factLocks[h.Sum32()%factLockStripes]
+}
+
 // setAgentOnCall tracks an agent's active call legs and reflects busy/available
 // in the shared presence store the dashboard reads. The count handles an agent
-// briefly on two legs (e.g. a transfer overlap) without flapping to available.
+// briefly on two legs (e.g. a transfer overlap) without flapping to available:
+// this gateway's on-call entry goes in with the first leg and out with the
+// last.
 func (s *Server) setAgentOnCall(tenant, sip string, on bool) {
 	if sip == "" {
 		return
 	}
 	k := tenant + "|" + sip
+	fl := s.factLock(k)
+	fl.Lock()
 	s.mu.Lock()
 	if on {
 		s.onCall[k]++
@@ -42,34 +80,98 @@ func (s *Server) setAgentOnCall(tenant, sip string, on bool) {
 	}
 	// A leg that never connected, ending while the agent still wraps up an
 	// earlier call (they joined a room to dial, then didn't), returns them to
-	// that wrap-up, not to available.
+	// that wrap-up, not to available. Its wrap-up fact is already written.
 	wrapping := s.wrapUps[k] != nil
 	s.mu.Unlock()
+	facts := s.presenceFacts()
 	if n > 0 {
-		s.setAgentOnCallPresence(tenant, sip)
+		if on && n == 1 {
+			facts.SetOnCall(context.Background(), tenant, sip, s.cfg.HolderID)
+		}
+		fl.Unlock()
+		s.publishPresence(tenant, sip, presence.StatusOnCall, time.Time{})
 		return
 	}
+	facts.ClearOnCall(context.Background(), tenant, sip, s.cfg.HolderID)
+	fl.Unlock()
 	if wrapping {
-		if pres := s.cfg.Presence; pres != nil {
-			pres.MarkWrapUp(context.Background(), tenant, sip)
-		}
 		s.publishPresence(tenant, sip, presence.StatusWrapUp, time.Time{})
 		return
 	}
 	var freed time.Time
 	if pres := s.cfg.Presence; pres != nil {
-		pres.MarkOnline(context.Background(), tenant, sip)
 		freed = pres.MarkFreed(context.Background(), tenant, sip)
 	}
 	s.publishPresence(tenant, sip, presence.StatusOnline, freed)
 }
 
-// setAgentOnCallPresence (re)publishes an agent as busy on a call.
-func (s *Server) setAgentOnCallPresence(tenant, sip string) {
-	if pres := s.cfg.Presence; pres != nil {
-		pres.MarkOnCall(context.Background(), tenant, sip)
+// RunPresenceRefresh re-asserts, every presence.RefreshInterval until ctx
+// ends, the facts this gateway owns: its on-call entry for every agent it
+// holds a leg for, and every wrap-up it is running. Each fact write is
+// best-effort, so one that failed heals within an interval; and the on-call
+// entry lapses without it.
+func (s *Server) RunPresenceRefresh(ctx context.Context) {
+	every := s.presenceRefresh
+	if every <= 0 {
+		every = presence.RefreshInterval
 	}
-	s.publishPresence(tenant, sip, presence.StatusOnCall, time.Time{})
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			s.refreshFacts()
+		}
+	}
+}
+
+// refreshFacts is one RunPresenceRefresh pass. It snapshots under s.mu and
+// writes after unlocking, re-checking each agent under its fact lock so a
+// call or wrap-up that ended since the snapshot is not written back.
+func (s *Server) refreshFacts() {
+	type wrapping struct {
+		k string
+		w *wrapUp
+	}
+	s.mu.Lock()
+	onCall := make([]string, 0, len(s.onCall))
+	for k := range s.onCall {
+		onCall = append(onCall, k)
+	}
+	wraps := make([]wrapping, 0, len(s.wrapUps))
+	for k, w := range s.wrapUps {
+		wraps = append(wraps, wrapping{k, w})
+	}
+	s.mu.Unlock()
+
+	ctx, facts := context.Background(), s.presenceFacts()
+	for _, k := range onCall {
+		tenant, sip, _ := strings.Cut(k, "|") // tenant is a UUID: the first | splits
+		fl := s.factLock(k)
+		fl.Lock()
+		s.mu.Lock()
+		still := s.onCall[k] > 0
+		s.mu.Unlock()
+		if still {
+			facts.SetOnCall(ctx, tenant, sip, s.cfg.HolderID)
+		}
+		fl.Unlock()
+	}
+	for _, x := range wraps {
+		tenant, sip, _ := strings.Cut(x.k, "|")
+		fl := s.factLock(x.k)
+		fl.Lock()
+		s.mu.Lock()
+		current := s.wrapUps[x.k] == x.w
+		s.mu.Unlock()
+		// A wrap-up past its end is the timer's to finish, not to extend.
+		if left := time.Until(x.w.endsAt); current && left > 0 {
+			facts.SetWrapUp(ctx, tenant, sip, x.w.callID.String(), left+wrapUpFactSlack)
+		}
+		fl.Unlock()
+	}
 }
 
 // agentLeg identifies the agent whose on-call count a call participant holds,
@@ -209,6 +311,11 @@ func (s *Server) agentOnCall(tenant, sip string) bool {
 	return s.onCall[tenant+"|"+sip] > 0
 }
 
+// handleAgentPresence runs an agent's presence socket: it registers the agent as
+// available, then blocks reading (keepalive / close) while it can receive
+// `incoming` pushes from a transfer ring. The agent answers by opening a normal
+// `join` on another socket. Deregisters on disconnect.
+//
 // handleAgentPresence's standby flag marks a reconnect that must not take the
 // rings: an SDK re-registering after a socket drop asks to join behind the
 // current owner, so a tab that merely lost its socket doesn't steal the rings
@@ -268,26 +375,27 @@ func (s *Server) handleAgentPresence(c *conn, tenant, sip string, standby bool) 
 	// this one must not mark them offline. Deferred funcs run LIFO, so the
 	// registry defer below sets it before the presence defer reads it.
 	var superseded bool
-	// Publish to the shared Redis presence store the API + admin console read, and
-	// refresh its TTL while the socket is up (mirrors the legacy /agent/ws).
+	// Publish to the shared presence store the API + admin console read, and
+	// refresh its TTL while the socket is up. Only the online fact is this
+	// socket's: on-call and wrap-up belong to the calls, whose writers keep
+	// them across a presence reconnect.
 	if pres := s.cfg.Presence; pres != nil {
+		facts := s.presenceFacts()
 		if !behind {
+			facts.SetOnline(context.Background(), tenant, sip, s.cfg.HolderID)
 			// A presence socket can reconnect mid-call (network blip, token
-			// refresh): stay on_call, or team routing rings a busy agent.
-			// Likewise a wrap-up outlives the socket: stay wrap_up.
+			// refresh) or mid-wrap-up: the dashboard keeps showing that.
 			if s.agentOnCall(tenant, sip) {
-				pres.MarkOnCall(context.Background(), tenant, sip)
 				s.publishPresence(tenant, sip, presence.StatusOnCall, time.Time{})
 			} else if _, ok := s.agentWrapUp(tenant, sip); ok {
-				pres.MarkWrapUp(context.Background(), tenant, sip)
 				s.publishPresence(tenant, sip, presence.StatusWrapUp, time.Time{})
 			} else {
-				pres.MarkOnline(context.Background(), tenant, sip)
 				s.publishPresence(tenant, sip, presence.StatusOnline, time.Time{})
 			}
 		}
-		stopRefresh := make(chan struct{})
+		stopRefresh, refreshDone := make(chan struct{}), make(chan struct{})
 		go func() {
+			defer close(refreshDone)
 			t := time.NewTicker(presence.RefreshInterval)
 			defer t.Stop()
 			for {
@@ -301,27 +409,21 @@ func (s *Server) handleAgentPresence(c *conn, tenant, sip string, standby bool) 
 					s.mu.Lock()
 					owner := s.agents[tenant][sip] == c
 					s.mu.Unlock()
-					if !owner {
-						continue
-					}
-					// Preserve on_call and wrap_up across TTL re-asserts — don't
-					// flip a busy agent back to available every 10s.
-					if s.agentOnCall(tenant, sip) {
-						pres.MarkOnCall(context.Background(), tenant, sip)
-					} else if _, ok := s.agentWrapUp(tenant, sip); ok {
-						pres.MarkWrapUp(context.Background(), tenant, sip)
-					} else {
-						pres.MarkOnline(context.Background(), tenant, sip)
+					if owner {
+						facts.SetOnline(context.Background(), tenant, sip, s.cfg.HolderID)
 					}
 				}
 			}
 		}()
 		defer func() {
 			close(stopRefresh)
+			// A refresh mid-write must land before the clear, or it would
+			// bring the agent back online for a whole TTL.
+			<-refreshDone
 			if superseded {
 				return
 			}
-			pres.Offline(context.Background(), tenant, sip)
+			facts.ClearOnline(context.Background(), tenant, sip, s.cfg.HolderID)
 			s.publishPresence(tenant, sip, presence.StatusOffline, time.Time{})
 		}()
 	}

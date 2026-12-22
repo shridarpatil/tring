@@ -94,6 +94,10 @@ type Config struct {
 	// admin console read (the same store the legacy /agent/ws wrote). nil/disabled
 	// → the dashboard won't show /rtc agents as online. Best-effort.
 	Presence *presence.Store
+	// HolderID names this gateway in the presence facts it writes (its
+	// heartbeat ID, new on every start), so it only ever clears its own.
+	// Empty: New generates one.
+	HolderID string
 	// Calls records CDRs + recordings for media-plane calls (one path for web +
 	// phone). nil → no CDRs (dev / plain rooms).
 	Calls CallLog
@@ -307,6 +311,16 @@ type Server struct {
 	// team-resolution → RouteConfig → routing.Router.Run, delegating back to
 	// Server.Prepare for the pion-specific transport pieces.
 	agentRouter *brain.AgentRouter
+
+	// facts is where the presence facts go: nil means cfg.Presence; tests put
+	// a recorder here (presenceFacts).
+	facts factWriter
+	// presenceRefresh is how often RunPresenceRefresh re-asserts the facts
+	// this gateway owns (presence.RefreshInterval; shortened by tests).
+	presenceRefresh time.Duration
+	// factLocks serialise, per agent, reading the local on-call count or
+	// wrap-up and writing the fact it decides (agents.go factLock).
+	factLocks [factLockStripes]sync.Mutex
 }
 
 // New builds a signaling Server. The room Manager's emitter routes membership
@@ -314,6 +328,9 @@ type Server struct {
 func New(cfg Config) *Server {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
+	}
+	if cfg.HolderID == "" {
+		cfg.HolderID = uuid.NewString()
 	}
 	s := &Server{
 		cfg:          cfg,
@@ -357,6 +374,7 @@ func New(cfg Config) *Server {
 		queue, reserve = routing.NewMemQueue(), routing.NewMemReservations()
 	}
 	s.reservations = reserve
+	s.presenceRefresh = presence.RefreshInterval
 	s.router = routing.NewRouter(queue, reserve, routing.NewMemRR(), cfg.Presence, cfg.Cache, cfg.Events, s.log)
 	// Queue stints come from the call log when it records them (*callcdr.Log).
 	// A nil Calls leaves stints as an untyped nil; (*callcdr.Log) methods are

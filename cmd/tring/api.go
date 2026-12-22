@@ -168,6 +168,7 @@ func startAPI(d *deps, o options) (*apiRole, error) {
 		RecordingsDir:     k.String("recordings_dir"),
 		Blob:              d.recordingStores(database),
 		Cache:             d.cache,
+		Presence:          d.presence,
 		Hub:               a.hub,
 		Events:            d.pub,
 		Webhooks:          notifier,

@@ -137,7 +137,7 @@ func main() {
 		fmt.Println(version)
 		return
 	}
-	d, err := newDeps(k, o.gatewayOnly)
+	d, err := newDeps(k, o)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

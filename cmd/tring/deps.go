@@ -16,6 +16,7 @@ import (
 	"github.com/shridarpatil/tring/internal/dial"
 	"github.com/shridarpatil/tring/internal/events"
 	"github.com/shridarpatil/tring/internal/logging"
+	"github.com/shridarpatil/tring/internal/presence"
 	"github.com/shridarpatil/tring/internal/queries"
 	"github.com/shridarpatil/tring/internal/safehttp"
 	"github.com/shridarpatil/tring/internal/secretbox"
@@ -32,9 +33,13 @@ type deps struct {
 	cache         *cache.Cache      // nil when Redis is unreachable
 	rdb           *redis.Client     // the inbound queue and gateway heartbeat; nil when cache is
 	pub           *events.Publisher // nil when Redis is unreachable
+	// presence is the process's one agent presence store: the gateway role
+	// writes the facts, the api role reads them.
+	presence *presence.Store
 }
 
-func newDeps(k *koanf.Koanf, gatewayOnly bool) (*deps, error) {
+func newDeps(k *koanf.Koanf, o options) (*deps, error) {
+	gatewayOnly := o.gatewayOnly
 	logger := logging.New(k.String("log_format"), k.String("log_level"))
 	slog.SetDefault(logger) // so startup helpers (bootstrap) log through it too
 	d := &deps{k: k, log: logger}
@@ -77,6 +82,18 @@ func newDeps(k *koanf.Koanf, gatewayOnly bool) (*deps, error) {
 		// The inbound queue needs blocking pops and scripts, which the cache
 		// wrapper doesn't expose: a client of its own on the same Redis.
 		d.rdb = redis.NewClient(cache.Options(k.String("redis_addr"), k.String("redis_password")))
+	}
+
+	// Without Redis, a process running the gateway keeps the presence facts in
+	// memory, shared by both roles so this process's api still sees them; an
+	// api-only process has no gateway to read from and stays disabled.
+	switch {
+	case d.cache != nil:
+		d.presence = presence.New(d.cache)
+	case !o.apiOnly:
+		d.presence = presence.NewMem()
+	default:
+		d.presence = presence.New(nil)
 	}
 
 	// Dashboard live-update publisher. Best-effort: nil when Redis is off, and

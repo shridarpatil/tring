@@ -39,11 +39,11 @@ func TestAgentsListIdleSince(t *testing.T) {
 	}
 	pres := presence.New(c)
 	for _, sip := range []string{"idle-a", "busy-b", "away-c"} {
-		t.Cleanup(func() { pres.Offline(ctx, tenant, sip) })
-		pres.MarkOnline(ctx, tenant, sip)
+		t.Cleanup(func() { pres.Forget(ctx, tenant, sip) })
+		pres.SetOnline(ctx, tenant, sip, "gw-test")
 		pres.MarkFreed(ctx, tenant, sip)
 	}
-	pres.MarkOnCall(ctx, tenant, "busy-b")
+	pres.SetOnCall(ctx, tenant, "busy-b", "gw-test")
 	freed, _ := pres.FreedAt(ctx, tenant, "idle-a")
 
 	agents, err := s.agentsList(ctx, &Tenant{ID: f.TenantID})
