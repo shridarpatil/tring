@@ -71,7 +71,7 @@ At start-up, `init` checks microphone permission and immediately stops the tempo
 
 | Option | Type | Default | Meaning |
 |---|---|---|---|
-| `gatewayUrl` | `string` | (required) | Gateway base URL, for example `https://gw.tring.example.com`. The SDK changes `http(s)` to `ws(s)` and connects to `/rtc`. |
+| `gatewayUrl` | `string` | (required) | The `/rtc` base URL, which is your Tring api's public URL, for example `https://tring.example.com`. The api relays the socket to a gateway. The SDK changes `http(s)` to `ws(s)` and connects to `/rtc`. |
 | `getToken` | `() => Promise<string>` | | Returns a fresh agent JWT. It's called on every connect and reconnect, and again for each accepted call. **Preferred**, and it wins over `token`. |
 | `token` | `string` | | A static agent JWT from `GET /v1/agents/{id}/token`. It expires after 5 minutes, after which reconnects and new calls fail. |
 | `autoAnswer` | `boolean` | `true` | Answer ringing calls automatically. Set it to `false` to show your own Accept/Decline UI. |
@@ -79,7 +79,7 @@ At start-up, `init` checks microphone permission and immediately stops the tempo
 
 ```js
 const tring = await Tring.init({
-  gatewayUrl: "https://gw.tring.example.com",
+  gatewayUrl: "https://tring.example.com",
   autoAnswer: false,
   getToken: async () => {
     // Your endpoint: verifies the agent session, calls GET /v1/agents/{id}/token
@@ -259,7 +259,7 @@ new TringGuest(opts: GuestInitOpts)
 |---|---|---|
 | `credentialsUrl` | `string` | Your endpoint that returns a [`GuestCredentialsResponse`](#guestcredentialsresponse). It's fetched with GET and `credentials: "include"` on **every** `call()`. |
 | `fetchCredentials` | `() => Promise<GuestCredentialsResponse>` | Returns credentials yourself, for example with a POST that carries a CAPTCHA response. It wins over `credentialsUrl`. |
-| `gatewayUrl` | `string` | Gateway base URL, if you don't fetch credentials. Fetched credentials win. |
+| `gatewayUrl` | `string` | The `/rtc` base URL (the api's public URL), if you don't fetch credentials. Fetched credentials win. |
 | `flowId` | `string` | Flow UUID, if you don't fetch credentials. For a visitor token, the gateway uses the flow pinned in the token instead. |
 | `token` | `string` | Call token, if you don't fetch credentials. It's single use and valid for 2 minutes, so prefer fetching. |
 | `iceServers` | `RTCIceServer[]` | Extra STUN/TURN servers. Fetched `ice_servers` win. |
@@ -390,7 +390,7 @@ new RtcCall(opts: RtcCallOpts)
 
 | Option | Type | Default | Meaning |
 |---|---|---|---|
-| `gatewayUrl` | `string` | (required) | Gateway base URL |
+| `gatewayUrl` | `string` | (required) | The `/rtc` base URL (the api's public URL) |
 | `room` | `string` | (required) | Room id to join. The gateway keeps rooms separate per tenant. |
 | `token` | `string` | (required) | A visitor call token or an agent JWT |
 | `getToken` | `() => Promise<string>` | | Fresh token for each connect (agents). It wins over `token`. |
@@ -436,12 +436,12 @@ await call.join();
 
 #### When the connection drops
 
-A call has two connections: the signalling socket (`/rtc`) and the media connection that carries the audio. When only the socket drops (a Wi-Fi blip, a proxy restart in front of the gateway), the media connection stays up and the audio continues:
+A call has two connections: the signalling socket (`/rtc`) and the media connection that carries the audio. When only the socket drops (a Wi-Fi blip, a proxy restart in front of `/rtc`), the media connection stays up and the audio continues:
 
 1. The call emits `reconnecting`. Microphone, audio, video and screen sharing are left as they are. (The agent widget's badge follows the agent's presence connection, not the call: it shows **Reconnecting…** when that connection drops too, as it does when a proxy in front of `/rtc` restarts.)
 2. The SDK opens a new socket and rejoins the call with its session token, retrying after 0.5 s, 1 s, 2 s and then every 4 s, with a fresh token from `getToken` each time.
 3. The gateway, which holds the call for 30 s after a drop, hands the new socket the media connection it kept. Nothing is renegotiated and the call goes on. If either side's media connection is no longer up (the browser's or the gateway's), the media is not kept: the SDK builds a new media connection from the gateway's offer, as it does for a new call, and video and screen sharing stop.
-4. If it cannot rejoin within 28 s, or the gateway says the call is gone (for example after a gateway restart), the call ends with reason `"disconnected"` or the gateway's reason. If the rejoin lands the SDK in a new, empty room instead (the call ended while the socket was down), it leaves that room and the call ends with reason `"call ended"`.
+4. If it cannot rejoin within 28 s, or the gateway says the call is gone (for example after a gateway restart), the call ends with reason `"disconnected"` or the gateway's reason. An api restart is a socket drop too: it closes every `/rtc` socket, and the SDK rejoins through the restarted api. If the rejoin lands the SDK in a new, empty room instead (the call ended while the socket was down), it leaves that room and the call ends with reason `"call ended"`.
 
 `reconnectAttempts: 0` turns this off: the call ends as soon as its socket drops.
 
@@ -457,7 +457,7 @@ new RtcAgent(opts: RtcAgentOpts)
 
 | Option | Type | Meaning |
 |---|---|---|
-| `gatewayUrl` | `string` | (required) Gateway base URL |
+| `gatewayUrl` | `string` | (required) The `/rtc` base URL (the api's public URL) |
 | `name` | `string` | (required) Display name used when joining calls |
 | `token` / `getToken` | `string` / `() => Promise<string>` | Agent JWT, or a function that fetches a fresh one (preferred) |
 | `iceServers` | `RTCIceServer[]` | Passed to each call |
@@ -513,7 +513,7 @@ The SDK has no custom error classes. Every failure is a plain `Error`: it's pass
 
 ## The /rtc protocol
 
-Both clients use one WebSocket to `{gatewayUrl}/rtc?token=<jwt>` (`ws://` or `wss://`, from the gateway URL's scheme) for signaling. Audio and video go over WebRTC (DTLS-SRTP, Opus) directly to the gateway. FreeSWITCH stays private.
+Both clients use one WebSocket to `{gatewayUrl}/rtc?token=<jwt>` (`ws://` or `wss://`, from the URL's scheme) for signaling; the api relays it to a gateway. Audio and video go over WebRTC (DTLS-SRTP, Opus) directly to the gateway. FreeSWITCH stays private.
 
 - **The first message sets the connection's role.** `register` makes it an agent's presence connection: the gateway replies `ready` and later sends `incoming` / `incoming-cancel`. `join` (with a `room`) makes it a call connection.
 - **The gateway makes the WebRTC offer.** The client answers with `answer` and exchanges `ice` candidates as they're found, in both directions.

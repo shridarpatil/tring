@@ -81,10 +81,11 @@ var defaults = map[string]any{
 	// Off = Indian mobile numbers only. Off by default: anyone holding an API
 	// key or agent login can place calls, and the carrier bills the operator.
 	"dial_allow_international": false,
-	// WebRTC media gateway (ADR-001): browser-facing HTTP signaling + media.
-	// gateway_public_url is the browser-reachable base URL of the gateway the
-	// API hands to visitors in a mint response (override per environment).
-	"gateway_public_url": "http://localhost:8087",
+	// gateway_public_url is the browser-reachable base URL of /rtc, which the
+	// api serves and relays to the gateway holding each call; the api hands it
+	// to browsers in token and mint responses (override per environment). The
+	// gateway's own gateway_addr is private: only the api reaches it.
+	"gateway_public_url": "http://localhost:8085",
 	// console_public_url is the browser-reachable base URL of the api/console;
 	// the SSO callback is {console_public_url}/v1/console/sso/callback and must
 	// match the redirect URI registered at the IdP.
@@ -101,9 +102,18 @@ var defaults = map[string]any{
 	// gateway_control_addr is the gateway's loopback-only listener for the
 	// API's control calls (POST /control/connect, two-number connect), and
 	// gateway_control_url is where the API reaches it. Kept off gateway_addr,
-	// which browsers reach.
+	// which serves /rtc to the api's relay.
 	"gateway_control_addr": "127.0.0.1:8089",
 	"gateway_control_url":  "http://127.0.0.1:8089",
+
+	// gateway_rtc_advertise is the private host:port where the api reaches this
+	// gateway's /rtc to relay a socket to it. Empty (the default): the gateway
+	// works it out, the port of gateway_addr on the address it reaches Redis
+	// from, so every gateway announces its own without per-box config. Set it
+	// only when that is not an address the api can reach (a bridge network,
+	// NAT). Must be inside the api's gateway_cidrs, or the api refuses to
+	// relay there.
+	"gateway_rtc_advertise": "",
 
 	// gateway_pprof_addr serves Go runtime profiles (/debug/pprof/) for
 	// profiling the gateway under load. Empty = off. Loopback only (enforced):
@@ -112,7 +122,8 @@ var defaults = map[string]any{
 
 	// media_grace_seconds is the room reconnect window: how long a dropped
 	// participant's slot is held for a page-refresh. The pion media-plane
-	// signaling WebSocket (/rtc) is served by the gateway role on gateway_addr.
+	// signaling WebSocket (/rtc) is served by the gateway role on gateway_addr,
+	// privately: browsers reach /rtc through the api, which relays to it.
 	"media_grace_seconds": 30,
 	// gateway_drain_seconds: on SIGTERM the gateway stops taking new calls and
 	// waits this long for live ones to end before exiting. docker-compose's

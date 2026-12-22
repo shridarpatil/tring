@@ -91,13 +91,15 @@ and a lost folder loses nothing.
 | Event | Result today | Acceptable? |
 |---|---|---|
 | Transient WS drop, page alive (gateway up, e.g. a proxy restart in front of `/rtc`) | the media connection is kept and the audio continues; the SDK rejoins with its session token + `resume_media` for up to 28 s (inside the 30 s grace), then the call ends. An older SDK closes its media and rejoins with a fresh one (up to 3 attempts; audio gap while it reconnects) | ✅ handled |
+| API restart | every `/rtc` socket drops (the api holds the relayed sockets); live calls continue, since the gateway keeps their media, and an SDK with reconnect-with-media-kept rejoins them (see [When the connection drops](/tring/sdk/javascript-api/#when-the-connection-drops)); an older SDK closes its media and rebuilds it, with an audio gap, and the call may end | ✅ handled (newer SDK) |
 | Gateway restart/crash | all its calls drop (media is in-process); the SDK's rejoin is refused (`call ended`) or times out at 28 s, and the call ends; **CDRs stuck `answered`**; presence self-heals (TTL) | ⚠️ orphaned CDRs |
 | Orchestrator restart | FS-path calls drop; **masking pool lost** (active masked calls misroute) | ❌ masking loss |
 | Deploy (`docker compose up`) | hard kill mid-call | ❌ no drain |
-| Add a 2nd gateway | calls/agents split across processes with no affinity → broken | ❌ no routing story |
+| Add a 2nd gateway | the api relays each call's `/rtc` sockets to the gateway holding the call, but an agent is rung only by the gateway their presence socket is on, so this release does not yet make more than one gateway work | ❌ not yet supported |
 | Gateway down, inbound phone call arrives | caller keeps ringing in FreeSWITCH (parked); answered when a gateway is back, else ends at `TRING_PARK_SECONDS` and is recorded as missed | ✅ handled (inbound queue) |
 | Gateway dies holding a call it pulled but had not answered | its heartbeat expires (15 s); the api puts the call back at the front of the queue | ✅ handled |
 | Redis or api down | inbound phone calls ring unanswered to the park limit (no fallback); a caller who hangs up while Redis is down leaves no missed-call record | ⚠️ accepted |
+| Redis unreachable from the api (Redis configured) | the api cannot find a gateway for a new `/rtc` socket (a new call, answering a ring, a rejoin), so it closes it with 1013 and the SDK retries; sockets already relayed are not affected | ⚠️ accepted |
 
 ## 5. The posture (decisions)
 

@@ -10,6 +10,10 @@ func TestLoadDefaults(t *testing.T) {
 	if got := k.String("gateway_addr"); got != ":8087" {
 		t.Errorf("gateway_addr default = %q, want :8087", got)
 	}
+	// Browsers reach /rtc on the api, which relays it; not the gateway.
+	if got := k.String("gateway_public_url"); got != "http://localhost:8085" {
+		t.Errorf("gateway_public_url default = %q, want the api's http://localhost:8085", got)
+	}
 }
 
 func TestLoadEnvOverridesDefault(t *testing.T) {

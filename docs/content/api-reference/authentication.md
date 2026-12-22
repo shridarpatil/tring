@@ -118,7 +118,7 @@ curl -sS "$TRING_URL/v1/agents/agent-1042/token" \
   -H "Authorization: Bearer $TRING_API_KEY"
 ```
 
-The response carries the token, the gateway URL and the ICE servers, so the widget can connect with nothing else configured. The agent widget's `data-token-url` points at **your** endpoint that does this call after checking who the agent is. See the [agent widget](/tring/sdk/agent-widget/).
+The response carries the token, the `/rtc` URL (`gateway_url`) and the ICE servers, so the widget can connect with nothing else configured. The agent widget's `data-token-url` points at **your** endpoint that does this call after checking who the agent is. See the [agent widget](/tring/sdk/agent-widget/).
 
 An agent token is valid for 5 minutes and is accepted by:
 

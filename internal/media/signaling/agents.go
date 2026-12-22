@@ -770,6 +770,9 @@ func (p *pionRing) Ring(ctx context.Context, ordered []string, perAttempt time.D
 			p.labels[sip] = p.s.callerLabelFor(p.tenant, sip, p.label, p.maskedLabel)
 		}
 	}
+	// Announce the room before any popup goes out (and before p.s.mu: it is a
+	// Redis write), so an agent answering at once is relayed to this gateway.
+	p.s.holdRoom(p.roomID)
 	p.s.mu.Lock()
 	inSet := make(map[string]bool, len(ordered))
 	for _, sip := range ordered {

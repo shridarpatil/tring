@@ -32,7 +32,7 @@ func TestBeatAnnouncesThenCleansUp(t *testing.T) {
 	ctx, stop := context.WithCancel(context.Background())
 	want := Info{ID: NewID(), Calls: 3, Max: 100, Draining: true}
 	done := make(chan struct{})
-	go func() { Run(ctx, rdb, func() Info { return want }); close(done) }()
+	go func() { Run(ctx, rdb, func() Info { return want }, func() []string { return nil }); close(done) }()
 
 	deadline := time.Now().Add(3 * time.Second)
 	var live []Info

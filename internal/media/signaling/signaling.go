@@ -136,7 +136,11 @@ type Config struct {
 	// (tenants.mask_numbers_*; internal/flowstore implements it). nil → never
 	// masked.
 	NumberMask NumberMaskResolver
-	Logger     *slog.Logger
+	// Rooms is told each room this gateway rings an agent into, before the
+	// ring is sent, so the api can relay the answer here. nil: nothing is
+	// announced.
+	Rooms  RoomHolder
+	Logger *slog.Logger
 }
 
 // NumberMaskResolver reports whether the agent behind sip sees masked numbers.

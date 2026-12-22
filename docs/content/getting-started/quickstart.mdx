@@ -57,7 +57,7 @@ Tring runs as a set of Docker containers. You need **Docker** with the **Compose
 3. For hot-reload while developing, run the Go services on the host against the same Postgres, Redis and FreeSWITCH:
 
    ```bash
-   make run        # REST API + admin console on :8085, media plane + brain on :8087
+   make run        # REST API + admin console + /rtc on :8085, media plane + brain on :8087 (private)
    ```
 
    `make help` lists all targets. After changing Go code or `freeswitch/conf/*`, run `make images` so `docker compose up` picks up the changes.
@@ -75,7 +75,7 @@ Avoid piping the installer straight into `sh` (`curl … | sh`). Download it and
 
 | Container | Port | What it does |
 |---|---|---|
-| `tring` | `8085`, `8087` | The api role on `8085`: REST API, admin console (`/admin/`), SDK bundles (`/sdk/`). The gateway role on `8087`: media plane and brain (IVR, routing, recording, call records) |
+| `tring` | `8085`, `8087` | The api role on `8085`: REST API, admin console (`/admin/`), SDK bundles (`/sdk/`). The api also serves `/rtc` and relays it to the gateway. The gateway role on `8087` (private, only the api reaches it): media plane and brain (IVR, routing, recording, call records) |
 | `tring-fs` | `5060` SIP, `8021` ESL | FreeSWITCH, the edge to phone trunks. **Keep it private.** |
 | `tring-db` | `5434` | Postgres |
 | `tring-redis` | `6379` | Agent presence and single-use call tokens |
@@ -113,13 +113,13 @@ Follow the logs with `docker compose logs -f`. Stop everything with `docker comp
 For anything beyond localhost, the network settings are what people get wrong. Set at least these in `.env` (section 5 of `.env.example` explains each):
 
 ```bash
-TRING_GATEWAY_PUBLIC_URL=https://gw.example.com   # browser-reachable, must reach /rtc
+TRING_GATEWAY_PUBLIC_URL=https://tring.example.com   # the api's public URL: the api serves /rtc and relays it to the gateway
 TRING_PUBLIC_IP=203.0.113.10                      # public / Elastic IP of the gateway
 TRING_REDIS_ADDR=127.0.0.1:6379                   # required when gateway auth is on
 ```
 
 <Aside type="danger">
-Never expose FreeSWITCH's ESL port (`8021`), Postgres or Redis to the internet. Put TLS in front of the API and gateway, and only open the ports your trunk provider needs, from their IP ranges.
+Never expose FreeSWITCH's ESL port (`8021`), Postgres or Redis to the internet. Put TLS in front of the API: it serves `/rtc` and relays it to the gateway, so the gateway needs no public hostname and only its media UDP ports are public. Only open the ports your trunk provider needs, from their IP ranges.
 </Aside>
 
 ## Next steps
