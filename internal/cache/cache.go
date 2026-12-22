@@ -20,6 +20,7 @@ package cache
 import (
 	"context"
 	"errors"
+	"strconv"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -249,6 +250,75 @@ func (c *Cache) LLen(ctx context.Context, key string) int {
 		return 0
 	}
 	return int(n)
+}
+
+// ─── Sorted-set ops (scored leases) ─────────────────────────────────
+//
+// A sorted set whose scores are expiry times lets several owners each hold an
+// entry under one key, each entry lapsing on its own. Like CompareDelete these
+// return their error (a nil cache included) so the caller decides what a write
+// it could not make means.
+
+// ZAdd adds or rescores member at key, drops every member scored at or below
+// pruneMax (lapsed entries), and expires the whole key in ttl so a set nobody
+// writes any more disappears. One transaction.
+func (c *Cache) ZAdd(ctx context.Context, key, member string, score, pruneMax int64, ttl time.Duration) error {
+	if c == nil {
+		return errors.New("cache: redis not configured")
+	}
+	pipe := c.rdb.TxPipeline()
+	pipe.ZRemRangeByScore(ctx, key, "-inf", strconv.FormatInt(pruneMax, 10))
+	pipe.ZAdd(ctx, key, redis.Z{Score: float64(score), Member: member})
+	pipe.PExpire(ctx, key, ttl)
+	_, err := pipe.Exec(ctx)
+	return err
+}
+
+// ZRem removes member from the set at key and drops every member scored at or
+// below pruneMax. Other members are untouched. One transaction.
+func (c *Cache) ZRem(ctx context.Context, key, member string, pruneMax int64) error {
+	if c == nil {
+		return errors.New("cache: redis not configured")
+	}
+	pipe := c.rdb.TxPipeline()
+	pipe.ZRem(ctx, key, member)
+	pipe.ZRemRangeByScore(ctx, key, "-inf", strconv.FormatInt(pruneMax, 10))
+	_, err := pipe.Exec(ctx)
+	return err
+}
+
+// Probe answers, in one pipelined round trip, which of keys exist and which of
+// zsets hold a member scored strictly above min. ok is false on a nil cache or
+// any Redis error: the caller then knows nothing, rather than reading a
+// failure as "absent".
+func (c *Cache) Probe(ctx context.Context, keys, zsets []string, min int64) (exists, above []bool, ok bool) {
+	if c == nil {
+		return nil, nil, false
+	}
+	exists, above = make([]bool, len(keys)), make([]bool, len(zsets))
+	if len(keys) == 0 && len(zsets) == 0 {
+		return exists, above, true
+	}
+	pipe := c.rdb.Pipeline()
+	ex := make([]*redis.IntCmd, len(keys))
+	for i, k := range keys {
+		ex[i] = pipe.Exists(ctx, k)
+	}
+	zc := make([]*redis.IntCmd, len(zsets))
+	lo := "(" + strconv.FormatInt(min, 10)
+	for i, k := range zsets {
+		zc[i] = pipe.ZCount(ctx, k, lo, "+inf")
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		return nil, nil, false
+	}
+	for i, cmd := range ex {
+		exists[i] = cmd.Val() > 0
+	}
+	for i, cmd := range zc {
+		above[i] = cmd.Val() > 0
+	}
+	return exists, above, true
 }
 
 // Close releases the Redis connection pool. Safe on a nil cache.

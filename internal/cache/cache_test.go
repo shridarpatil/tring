@@ -96,3 +96,64 @@ func TestGetDelNilCache(t *testing.T) {
 		t.Errorf("GetDel on nil cache = ok %v, err %v; want error", ok, err)
 	}
 }
+
+// The sorted-set writes report a nil cache as an error and the batched read as
+// ok=false, so presence callers can fail closed instead of reading "absent".
+func TestSortedSetNilCache(t *testing.T) {
+	var c *Cache
+	ctx := context.Background()
+	if err := c.ZAdd(ctx, "z", "m", 2, 1, time.Minute); err == nil {
+		t.Error("ZAdd on nil cache returned nil error")
+	}
+	if err := c.ZRem(ctx, "z", "m", 1); err == nil {
+		t.Error("ZRem on nil cache returned nil error")
+	}
+	if _, _, ok := c.Probe(ctx, []string{"k"}, []string{"z"}, 1); ok {
+		t.Error("Probe on nil cache returned ok=true")
+	}
+}
+
+// ZAdd prunes lapsed members and sets the key's TTL; ZRem removes only its
+// member; Probe reads existence and live members in one pipeline.
+func TestSortedSetLeases(t *testing.T) {
+	c := testRedis(t)
+	ctx := context.Background()
+	const z, k, missing = "test:zset:leases", "test:zset:plain", "test:zset:missing"
+	t.Cleanup(func() { _ = c.Delete(ctx, z); _ = c.Delete(ctx, k) })
+	_ = c.Delete(ctx, z)
+
+	if err := c.ZAdd(ctx, z, "old", 100, 0, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ZAdd(ctx, z, "a", 300, 150, time.Minute); err != nil { // prunes "old"
+		t.Fatal(err)
+	}
+	if err := c.ZAdd(ctx, z, "b", 200, 150, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if n := c.rdb.ZCard(ctx, z).Val(); n != 2 {
+		t.Errorf("ZCard = %d, want 2 (lapsed member pruned)", n)
+	}
+	if ttl := c.rdb.PTTL(ctx, z).Val(); ttl <= 0 || ttl > time.Minute {
+		t.Errorf("PTTL = %v, want within a minute", ttl)
+	}
+	c.Set(ctx, k, []byte("v"), time.Minute)
+
+	ex, ab, ok := c.Probe(ctx, []string{k, missing}, []string{z, missing}, 250)
+	if !ok || !ex[0] || ex[1] || !ab[0] || ab[1] {
+		t.Fatalf("Probe(min 250) = %v %v %v, want [true false] [true false] true", ex, ab, ok)
+	}
+	if _, ab, _ := c.Probe(ctx, nil, []string{z}, 300); ab[0] {
+		t.Error("Probe min is exclusive: a member scored exactly 300 must not count")
+	}
+
+	if err := c.ZRem(ctx, z, "a", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, ab, _ := c.Probe(ctx, nil, []string{z}, 150); !ab[0] {
+		t.Error("ZRem of a removed b too")
+	}
+	if _, ab, _ := c.Probe(ctx, nil, []string{z}, 250); ab[0] {
+		t.Error("ZRem did not remove a")
+	}
+}

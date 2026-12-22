@@ -76,7 +76,7 @@ func TestAvailabilityStaleFillLoses(t *testing.T) {
 
 	// API write first, then the stale fill: the fill is dropped.
 	tenant := "test-" + uuid.NewString()
-	t.Cleanup(func() { _ = s.c.Delete(ctx, availabilityKey(tenant, "1001")) })
+	t.Cleanup(func() { _ = s.b.del(ctx, availabilityKey(tenant, "1001")) })
 	s.SetAvailability(ctx, tenant, "1001", false)
 	s.FillAvailability(ctx, tenant, "1001", true)
 	if v, ok := s.CachedAvailability(ctx, tenant, "1001"); !ok || v {
@@ -85,7 +85,7 @@ func TestAvailabilityStaleFillLoses(t *testing.T) {
 
 	// Stale fill first, then the API write: the write wins.
 	tenant2 := "test-" + uuid.NewString()
-	t.Cleanup(func() { _ = s.c.Delete(ctx, availabilityKey(tenant2, "1001")) })
+	t.Cleanup(func() { _ = s.b.del(ctx, availabilityKey(tenant2, "1001")) })
 	s.FillAvailability(ctx, tenant2, "1001", true)
 	s.SetAvailability(ctx, tenant2, "1001", false)
 	if v, ok := s.CachedAvailability(ctx, tenant2, "1001"); !ok || v {
@@ -94,7 +94,7 @@ func TestAvailabilityStaleFillLoses(t *testing.T) {
 
 	// A plain miss is filled, so the next connect skips the DB.
 	tenant3 := "test-" + uuid.NewString()
-	t.Cleanup(func() { _ = s.c.Delete(ctx, availabilityKey(tenant3, "1001")) })
+	t.Cleanup(func() { _ = s.b.del(ctx, availabilityKey(tenant3, "1001")) })
 	s.FillAvailability(ctx, tenant3, "1001", false)
 	if v, ok := s.CachedAvailability(ctx, tenant3, "1001"); !ok || v {
 		t.Fatalf("fill on a miss: got (%v, %v), want away", v, ok)
