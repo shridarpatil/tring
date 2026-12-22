@@ -22,7 +22,7 @@ From this release the gateway decides whether to ring an agent from three Redis 
 1. Restart the api and the gateway together, outside call hours (`docker compose pull && docker compose up -d`).
 2. For up to 30 s after the restart the console can show agents offline, until their sockets reconnect and write the new keys. An agent is rung again as soon as their socket reconnects.
 3. The old `presence:agent:*` keys are no longer read and expire by themselves.
-4. A wrap-up now survives a gateway restart (the agent stays in wrap-up for the remaining time plus 10 s).
+4. With Redis, a wrap-up now survives a gateway restart: the agent stays in wrap-up for the remaining time plus 10 s, click-to-call for them answers "agent busy" meanwhile, and they have no form to save that would end it early.
 5. If Redis is unreachable, nobody is rung until it is back.
 
 This release does not yet make a second gateway usable: a ring is delivered only by the gateway holding the agent's presence socket.
