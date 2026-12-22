@@ -75,6 +75,9 @@ func (s *Server) toAgents(tenant string, outs []agentOut) {
 			continue
 		}
 		d := events.AgentDeliver{SIP: o.sip, Kind: o.kind, Msg: raw}
+		// expires_ms is this host's wall clock, read on the socket holder's:
+		// gateway hosts must keep time within a few seconds of each other. A
+		// skew larger than the ring time withdraws a popup early (or late).
 		if !o.expires.IsZero() {
 			d.ExpiresMS = o.expires.UnixMilli()
 		}
@@ -227,7 +230,10 @@ func (s *Server) stopOutboxLocked(c *conn) {
 
 // runOutbox writes ob's messages to c in order. It also keeps every ring it
 // delivered until a cancel for that room goes out: when a ring's expiry passes
-// first (its cancel was lost), it withdraws the popup itself, once.
+// first (its cancel was lost), it withdraws the popup itself, once. The expiry
+// is the ringing gateway's wall clock compared with this host's: hosts must
+// keep time within a few seconds of each other, and a skew larger than the
+// ring time withdraws a popup early.
 func runOutbox(c *conn, ob *agentOutbox) {
 	rings := map[string]time.Time{} // room → when this socket withdraws its ring itself
 	for {

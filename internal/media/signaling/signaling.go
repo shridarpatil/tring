@@ -601,9 +601,6 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c.pid = p.ID()
-	if !freshJoin {
-		s.legBack(p.ID(), true) // the agent is back: no other page may resume it
-	}
 
 	role := roleAgent
 	if princ.isVisitor {
@@ -785,7 +782,15 @@ func (s *Server) readLoop(c *conn, p *room.Participant, tenant uuid.UUID, isAgen
 		s.mu.Unlock()
 		_ = c.Close()
 		if current {
+			// A slot already reconnecting (a reattached page closed before its
+			// media came back) gets no new state event from Drop, so its
+			// resume fact is re-asserted here: the next reload, on whichever
+			// process, must still be offered the call.
+			held := p.State() == room.StateReconnecting
 			p.Drop() // live socket lost → reconnecting; grace expiry (or bye) finalizes teardown
+			if held {
+				s.legDropped(p.ID())
+			}
 		}
 	}()
 	for {
@@ -948,7 +953,7 @@ func (s *Server) routeEvent(e room.Event) {
 		case room.StateReconnecting:
 			s.legDropped(e.Participant)
 		case room.StateConnected:
-			s.legBack(e.Participant, false)
+			s.legBack(e.Participant)
 		}
 	}
 	if e.Type == room.EventParticipantLeft {

@@ -457,7 +457,8 @@ func (s *Server) droppedAgentLeg(tenant, sip string) *room.Participant {
 }
 
 // legDropped writes the resume fact for an agent leg that entered the
-// reconnect grace window, so a reloaded page is offered the call whichever
+// reconnect grace window (or whose reattached socket closed before its media
+// came back, which opens no new window: readLoop), so a reloaded page is offered the call whichever
 // process holds its new presence socket. The fact lives for the grace time
 // (a leg the window ends leaves, and its clear may fail: the fact must not
 // outlive the slot by more than that) and is not refreshed. The state is
@@ -492,12 +493,13 @@ func (s *Server) legDropped(pid room.ParticipantID) {
 	})
 }
 
-// legBack clears the resume fact of an agent leg that a new socket reattached
-// (reattached) or whose media reconnected: the agent is back in the call, and
-// another page must not be sent to it. On a connected event the leg must
-// still be connected under the fact lock: a drop right after it wrote the
-// fact for the new window.
-func (s *Server) legBack(pid room.ParticipantID, reattached bool) {
+// legBack clears the resume fact of an agent leg whose media reconnected: the
+// agent is back in the call, and another page must not be sent to it. Not on
+// a mere reattach: until the media is up the new page may still be lost (a
+// second reload), and the slot must stay offered to whichever page comes
+// next. The leg must still be connected under the fact lock: a drop right
+// after the connect wrote the fact for the new window.
+func (s *Server) legBack(pid room.ParticipantID) {
 	s.mu.Lock()
 	leg, ok := s.agentLegs[pid]
 	s.mu.Unlock()
@@ -509,7 +511,7 @@ func (s *Server) legBack(pid room.ParticipantID, reattached bool) {
 	defer fl.Unlock()
 	s.mu.Lock()
 	leg, ok = s.agentLegs[pid]
-	clear := ok && leg.resumable && (reattached || leg.p.State() == room.StateConnected)
+	clear := ok && leg.resumable && leg.p.State() == room.StateConnected
 	if clear {
 		leg.resumable = false
 		s.agentLegs[pid] = leg
@@ -1233,6 +1235,8 @@ func (p *pionRing) Ring(ctx context.Context, ordered []string, perAttempt time.D
 	// The popups go out after the lock: a publish may wait on Redis. A cancel
 	// for any of these (the deferred cancelSips, a decline) is published later
 	// on this ring's path, so it follows its ring on the bus.
+	// Wall clock, compared on the socket holder's host (clocks must agree to
+	// within a few seconds; see runOutbox).
 	expires := time.Now().Add(perAttempt + ringExpirySlack)
 	outs := make([]agentOut, 0, len(poppedNow))
 	for _, sip := range poppedNow {

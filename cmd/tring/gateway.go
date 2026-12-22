@@ -241,7 +241,14 @@ func startGateway(d *deps) (*gatewayRole, error) {
 	// registrations must finish before its Run.
 	g.hub, err = events.NewHub(k.String("redis_addr"), k.String("redis_password"), logger)
 	if err != nil {
-		logger.Warn("redis unavailable, live agent availability disabled", "err", err)
+		logger.Warn("redis unavailable for the gateway's event subscriber", "err", err)
+	}
+	// Rings travel the bus and are decided from the presence store: both must
+	// be Redis, or both in-process. A half-connected Redis would let this
+	// gateway pick agents it can never ring.
+	if err := checkGatewayBus(d.cache != nil, d.pub != nil, g.hub != nil); err != nil {
+		g.hub.Close()
+		return nil, err
 	}
 	g.hub.On(events.TypeAgentStatus, func(tenant string, data json.RawMessage) {
 		var e struct {

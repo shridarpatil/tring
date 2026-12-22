@@ -717,22 +717,65 @@ func TestResumeFactFollowsTheLeg(t *testing.T) {
 		return h, rec
 	}
 
-	// Drop → the fact; rejoin → cleared.
+	tenant := func(h *callHarness) string { return h.tenant.String() }
+	present := func(h *callHarness, when string) {
+		t.Helper()
+		if r, ok := h.srv.cfg.Presence.ResumeFor(context.Background(), tenant(h), "alice"); !ok || r.Room != "r1" {
+			t.Fatalf("resume fact %+v %v %s, want r1", r, ok, when)
+		}
+	}
+	absent := func(h *callHarness, when string) {
+		t.Helper()
+		if _, ok := h.srv.cfg.Presence.ResumeFor(context.Background(), tenant(h), "alice"); ok {
+			t.Fatalf("resume fact left %s", when)
+		}
+	}
+	lastOps := func(rec *resumeWrites, n int, want ...string) {
+		t.Helper()
+		ops := rec.wait(t, n)
+		if len(ops) != n || strings.Join(ops[n-len(want):], ",") != strings.Join(want, ",") {
+			t.Fatalf("resume writes %v, want %d ending %v", ops, n, want)
+		}
+	}
+
 	h, rec := harness(time.Minute)
+	slot := func() *room.Participant {
+		r, ok := h.srv.rooms.Get(room.RoomID(tenant(h) + "/r1"))
+		if !ok || len(r.Participants()) != 1 {
+			t.Fatal("alice's slot in r1 is gone")
+		}
+		return r.Participants()[0]
+	}
+	// Drop → the fact.
 	dropCall(h)
-	rec.wait(t, 1)
-	if r, ok := h.srv.cfg.Presence.ResumeFor(context.Background(), h.tenant.String(), "alice"); !ok || r.Room != "r1" {
-		t.Fatalf("resume fact %+v %v after the drop, want r1", r, ok)
-	}
-	c := h.dial()
-	h.send(c, msg{Type: msgJoin, Room: "r1"})
-	h.readUntil(c, msgJoined)
-	if ops := rec.wait(t, 2); ops[0] != "set:r1" || ops[1] != "clear:r1" {
-		t.Fatalf("resume writes %v, want set then clear", ops)
-	}
-	if _, ok := h.srv.cfg.Presence.ResumeFor(context.Background(), h.tenant.String(), "alice"); ok {
-		t.Fatal("resume fact left after the rejoin")
-	}
+	lastOps(rec, 1, "set:r1")
+	present(h, "after the drop")
+
+	// A reloaded page reattaches, then is itself reloaded before its media
+	// came back: the slot is still held with no live socket, so the fact
+	// stays (re-asserted when that socket closes) for the next page.
+	c1 := h.dial()
+	h.send(c1, msg{Type: msgJoin, Room: "r1"})
+	h.readUntil(c1, msgJoined)
+	present(h, "after a reattach whose media is not up")
+	_ = c1.Close()
+	lastOps(rec, 2, "set:r1", "set:r1")
+	present(h, "after the reattached socket closed")
+
+	// A rejoin whose media connects → cleared.
+	c2 := h.dial()
+	h.send(c2, msg{Type: msgJoin, Room: "r1"})
+	h.readUntil(c2, msgJoined)
+	slot().MarkConnected() // what the peer's OnConnected does
+	lastOps(rec, 3, "clear:r1")
+	absent(h, "after the media came back")
+
+	// Dropped again, then the leg ends → cleared.
+	_ = c2.Close()
+	lastOps(rec, 4, "set:r1")
+	slot().Leave()
+	lastOps(rec, 5, "clear:r1")
+	absent(h, "after the leg ended")
 
 	// Drop → the fact; the grace window ends → cleared.
 	h, rec = harness(200 * time.Millisecond)

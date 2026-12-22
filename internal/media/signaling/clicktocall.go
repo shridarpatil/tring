@@ -251,6 +251,8 @@ func (s *Server) ringCallAgent(ctx context.Context, roomID room.RoomID, name, te
 		return "", false
 	}
 	timeout := callAgentTimeout
+	// The expiry is this host's wall clock, compared on the socket holder's
+	// (clocks must agree to within a few seconds; see runOutbox).
 	s.toAgent(tenant, sip, events.KindRing,
 		msg{Type: msgIncoming, Room: name, From: s.callerLabelFor(tenant, sip, label, ""), Auto: true, Phone: true},
 		time.Now().Add(timeout+ringExpirySlack))
