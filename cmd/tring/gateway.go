@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
@@ -23,6 +24,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 
 	"github.com/shridarpatil/tring/internal/audiostore"
 	"github.com/shridarpatil/tring/internal/callcdr"
@@ -182,7 +185,15 @@ func startGateway(d *deps) (*gatewayRole, error) {
 		}
 	}
 
+	// Rooms this gateway rings agents into are recorded in Redis at once, so
+	// the api relays an answer here before the next heartbeat lists the room.
+	var rooms signaling.RoomHolder
+	if d.rdb != nil {
+		rooms = roomHolder{rdb: d.rdb, id: gatewayID, log: logger}
+	}
+
 	sig := signaling.New(signaling.Config{
+		Rooms:            rooms,
 		Inbound:          inbound,
 		SFU:              mediaSFU,
 		JWTSecret:        []byte(k.String("jwt_secret")),
@@ -294,8 +305,8 @@ func startGateway(d *deps) (*gatewayRole, error) {
 		g.queueDone.Go(func() {
 			gwbeat.Run(qctx, d.rdb, func() gwbeat.Info {
 				calls, draining := sig.Load()
-				return gwbeat.Info{ID: gatewayID, Calls: calls, Max: phoneMax, Draining: draining}
-			}, func() []string { return nil })
+				return gwbeat.Info{ID: gatewayID, Calls: calls, Max: phoneMax, Draining: draining, RTC: k.String("gateway_rtc_advertise")}
+			}, sig.HeldRooms)
 		})
 	}
 	if inbound != nil {
@@ -432,5 +443,27 @@ func (g *gatewayRole) shutdown(ctx context.Context) {
 		if err := g.hooks.Wait(hooksCtx); err != nil {
 			g.d.log.Warn("webhook deliveries still in flight at exit", "err", err)
 		}
+	}
+}
+
+// roomHolder records a room this gateway is about to ring an agent into
+// (signaling.RoomHolder). It runs on the ring path, so a slow Redis costs the
+// ring at most holdRoomTimeout; a failed write is only logged, since the next
+// heartbeat lists the room anyway.
+type roomHolder struct {
+	rdb *redis.Client
+	id  string
+	log *slog.Logger
+}
+
+// holdRoomTimeout bounds the Redis write a ring waits on.
+const holdRoomTimeout = 500 * time.Millisecond
+
+// Hold records room as held by this gateway.
+func (h roomHolder) Hold(room string) {
+	ctx, cancel := context.WithTimeout(context.Background(), holdRoomTimeout)
+	defer cancel()
+	if err := gwbeat.HoldRoom(ctx, h.rdb, h.id, room); err != nil {
+		h.log.Warn("could not record held room", "room", room, "err", err)
 	}
 }

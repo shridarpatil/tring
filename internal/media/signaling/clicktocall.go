@@ -242,6 +242,9 @@ func (s *Server) ringCallAgent(ctx context.Context, roomID room.RoomID, name, te
 		}
 		s.mu.Unlock()
 	}()
+	// Announce the room before the auto-answer ring (off s.mu: a Redis write):
+	// the widget answers at once, and the api must relay that join here.
+	s.holdRoom(roomID)
 	if ctx.Err() != nil || c == nil || c.send(msg{Type: msgIncoming, Room: name, From: s.callerLabelFor(tenant, sip, label, ""), Auto: true, Phone: true}) != nil {
 		return "", false
 	}
