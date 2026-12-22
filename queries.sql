@@ -24,9 +24,16 @@ FROM users
 WHERE id = $1 AND tenant_id = $2;
 
 -- name: set-agent-availability
-UPDATE users SET available_for_calls = $1
-WHERE id = $2 AND tenant_id = $3
-RETURNING id, tenant_id, sip_username, COALESCE(display_name, ''), available_for_calls, created_at, role;
+-- Also returns the flag as it was, so the api restarts the agent's idle clock
+-- only on Away -> available. The row lock orders concurrent toggles.
+WITH prev AS (
+    SELECT id, available_for_calls FROM users WHERE id = $2 AND tenant_id = $3 FOR UPDATE
+)
+UPDATE users u SET available_for_calls = $1
+FROM prev
+WHERE u.id = prev.id AND u.tenant_id = $3
+RETURNING u.id, u.tenant_id, u.sip_username, COALESCE(u.display_name, ''), u.available_for_calls, u.created_at, u.role,
+    prev.available_for_calls;
 
 -- name: get-agent-availability
 -- The gateway reads this when an agent's presence socket connects, so the SDK

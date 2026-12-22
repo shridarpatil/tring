@@ -81,8 +81,8 @@ func TestRefreshedAgentIsToldAndResumesCall(t *testing.T) {
 	if m := h.readUntil(pres, msgResumeCall); m.Room != "r1" || m.Phone || m.Auto {
 		t.Fatalf("resume-call %+v, want room r1, a web call, not the agent's own", m)
 	}
-	// Between the reload and the rejoin the agent must stay busy, so the ring
-	// candidate check (onCall) can't land another call on them.
+	// Between the reload and the rejoin the agent must stay busy (their leg
+	// keeps the on-call fact), so no ring lands another call on them.
 	if !h.srv.agentOnCall(h.tenant.String(), "alice") {
 		t.Fatal("refreshed agent read as free before rejoining their call")
 	}
@@ -186,7 +186,7 @@ func newGraceServer(t *testing.T, grace time.Duration) *Server {
 	if err != nil {
 		t.Fatalf("sfu.New: %v", err)
 	}
-	return New(Config{SFU: sf, JWTSecret: []byte(testControlSecret), Grace: grace})
+	return New(Config{SFU: sf, JWTSecret: []byte(testControlSecret), Grace: grace, Availability: fakeAvailability{true}})
 }
 
 // tryRead reads one message, returning the error instead of failing (for

@@ -134,9 +134,10 @@ func TestFilterAvailableBatchedMatchesSingleReads(t *testing.T) {
 	pres := presence.New(c)
 	res := NewRedisReservations(c)
 	for _, sip := range []string{"a", "b", "c", "d"} {
-		pres.MarkOnline(ctx, tenant, sip)
+		pres.SetOnline(ctx, tenant, sip, "gw-test")
+		t.Cleanup(func() { pres.Forget(ctx, tenant, sip) })
 	}
-	pres.MarkOnCall(ctx, tenant, "b")
+	pres.SetOnCall(ctx, tenant, "b", "gw-test")
 	claim := Acquire(ctx, res, tenant, "c")
 	if claim == nil {
 		t.Fatal("could not reserve c")

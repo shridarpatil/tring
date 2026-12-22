@@ -240,7 +240,7 @@ func TestUsersRenameSipOnCallPresence(t *testing.T) {
 	id := createAgentUser(t, h, admin, "ivy")
 	ctx := context.Background()
 	pres := presence.New(c)
-	pres.MarkOnCall(ctx, f.TenantID.String(), "ivy")
+	pres.SetOnCall(ctx, f.TenantID.String(), "ivy", "gw-test")
 	t.Cleanup(func() { pres.Forget(ctx, f.TenantID.String(), "ivy") })
 	if rec := doReq(t, h, "PATCH", "/v1/users/"+id.String(), admin, `{"sip_username":"ivy2"}`); rec.Code != http.StatusConflict {
 		t.Fatalf("on_call presence = %d %s, want 409", rec.Code, rec.Body)
@@ -259,7 +259,7 @@ func TestUsersDeleteCleansUp(t *testing.T) {
 	ctx := context.Background()
 	tenant := f.TenantID.String()
 	pres := presence.New(c)
-	pres.MarkOnline(ctx, tenant, "jill")
+	pres.SetOnline(ctx, tenant, "jill", "gw-test")
 	pres.MarkFreed(ctx, tenant, "jill")
 	pres.SetAvailability(ctx, tenant, "jill", true)
 	c.Set(ctx, callcdr.AgentCacheKey(f.TenantID, "jill"), []byte(`{}`), 0)
@@ -298,11 +298,11 @@ func TestUsersRenameSipMovesPresence(t *testing.T) {
 	}
 	tenant := f.TenantID.String()
 	pres := presence.New(c)
-	pres.MarkOnline(ctx, tenant, "gina")
+	pres.SetOnline(ctx, tenant, "gina", "gw-test")
 	pres.MarkFreed(ctx, tenant, "gina")
 	pres.SetAvailability(ctx, tenant, "gina", false)
 	c.Set(ctx, callcdr.AgentCacheKey(f.TenantID, "gina"), []byte(`{}`), 0)
-	t.Cleanup(func() { pres.Offline(ctx, tenant, "gina2") })
+	t.Cleanup(func() { pres.Forget(ctx, tenant, "gina2") })
 
 	if rec := doReq(t, h, "PATCH", "/v1/users/"+id.String(), admin, `{"sip_username":"gina2"}`); rec.Code != http.StatusOK {
 		t.Fatalf("rename: %d %s", rec.Code, rec.Body)

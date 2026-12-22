@@ -39,7 +39,6 @@ import (
 	"github.com/shridarpatil/tring/internal/media/sfu"
 	"github.com/shridarpatil/tring/internal/media/signaling"
 	"github.com/shridarpatil/tring/internal/outboundtrunks"
-	"github.com/shridarpatil/tring/internal/presence"
 	"github.com/shridarpatil/tring/internal/queries"
 	"github.com/shridarpatil/tring/internal/safehttp"
 	"github.com/shridarpatil/tring/internal/webhook"
@@ -217,8 +216,9 @@ func startGateway(d *deps) (*gatewayRole, error) {
 		TransferTimeouts: transferTimeouts,
 		AudioDir:         k.String("audio_dir"),
 		Sounds:           sounds,
-		Tokens:           redisCache,               // single-use burn for visitor /rtc tokens (anti-replay)
-		Presence:         presence.New(redisCache), // publish agent online/offline for the dashboard
+		Tokens:           redisCache, // single-use burn for visitor /rtc tokens (anti-replay)
+		Presence:         d.presence, // publish agent online/offline for the dashboard
+		HolderID:         gatewayID,  // names this gateway's presence facts
 		Calls:            calls,
 		Campaigns:        campaignStore, // CDRs + recordings (one path for web + phone)
 		Cache:            redisCache,    // publish web team-queue depth for the dashboard
@@ -304,9 +304,11 @@ func startGateway(d *deps) (*gatewayRole, error) {
 	// The heartbeat tells the api this gateway is alive; the queue loops pull
 	// parked calls and write the records of calls that ended before pickup.
 	// All three run until shutdown: a draining gateway pulls nothing new but
-	// still beats and still records missed calls.
+	// still beats and still records missed calls. The presence refresh too: it
+	// keeps the agents on draining calls busy.
 	qctx, stopQueue := context.WithCancel(context.Background())
 	g.stopQueue = stopQueue
+	g.queueDone.Go(func() { sig.RunPresenceRefresh(qctx) })
 	if d.rdb != nil {
 		g.queueDone.Go(func() {
 			gwbeat.Run(qctx, d.rdb, func() gwbeat.Info {

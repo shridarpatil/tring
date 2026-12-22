@@ -15,6 +15,18 @@ The `tring-gateway` container drains on restart: it stops taking new calls and l
 
 The `tring` container (REST API and console) holds no calls. To restart or upgrade only it, leaving live calls alone, run `docker compose up -d tring`.
 
+## One-time: agent state moves to three keys in Redis
+
+From this release the gateway decides whether to ring an agent from three Redis facts (online, on a call, in wrap-up) instead of its own memory. See [agent state in Redis](/tring/architecture/state-and-ha/#agent-state-in-redis).
+
+1. Restart the api and the gateway together, outside call hours (`docker compose pull && docker compose up -d`).
+2. For up to 30 s after the restart the console can show agents offline, until their sockets reconnect and write the new keys. An agent is rung again as soon as their socket reconnects.
+3. The old `presence:agent:*` keys are no longer read and expire by themselves.
+4. With Redis, a wrap-up now survives a gateway restart: the agent stays in wrap-up for the remaining time plus 10 s, click-to-call for them answers "agent busy" meanwhile, and they have no form to save that would end it early.
+5. If Redis is unreachable, nobody is rung until it is back.
+
+This release does not yet make a second gateway usable: a ring is delivered only by the gateway holding the agent's presence socket.
+
 ## One-time: the api serves `/rtc`
 
 From this release browsers connect to `/rtc` on the api (`:8085`), and the api relays each socket to a gateway. They no longer connect to the gateway's port `8087`. Media is unchanged: it still goes straight from the browser to the gateway's UDP ports. See [the call path](/tring/architecture/overview/).

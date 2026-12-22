@@ -16,14 +16,18 @@ import (
 // wrapUp is an agent's timed after-call work: the answered call that ended,
 // when the timer runs out, and whether its disposition is mandatory. While an
 // agent has one they are connected but never a ring candidate. Keyed by agent
-// ("tenant|sip"), not socket, so a page refresh keeps it. In-process like live
-// calls: a gateway restart drops it and the agent reconnects online.
+// ("tenant|sip"), not socket, so a page refresh keeps it. The entry is
+// in-process like live calls, but its shared wrap-up fact is not: after a
+// gateway restart the agent reconnects with no form to fill, yet the fact
+// (only its writer may clear it) keeps them unringable for the wrap-up's
+// remaining time + 10 s. The trade-off is deliberate: an agent briefly
+// unringable after a crash beats one rung mid-wrap-up.
 type wrapUp struct {
 	callID  uuid.UUID
 	endsAt  time.Time
 	require bool
 	timer   *time.Timer // nil until startWrapUp has done its writes
-	// shown is held while startWrapUp marks presence and sends the form, so
+	// shown is held while startWrapUp publishes the wrap-up and sends the form, so
 	// a finish racing it orders its wrap-up-end after them.
 	shown sync.Mutex
 }
@@ -95,24 +99,26 @@ func (s *Server) wrapUpSettings(leg agentLeg) (time.Duration, bool) {
 	return time.Duration(secs) * time.Second, require
 }
 
-// startWrapUp releases an ended agent leg into wrap-up for d. Like
-// setAgentOnCall(false) it drops the leg from the on-call count, and a leg
-// that still leaves the agent on another call starts nothing: only the last
-// leg's call is wrapped up. The count drop and the wrap-up entry land under
-// one lock, so no ring sees the agent free in between.
-func (s *Server) startWrapUp(leg agentLeg, d time.Duration, require bool) {
+// startWrapUp releases ended agent leg pid into wrap-up for d. Like
+// endAgentLeg it drops the leg from s.agentLegs, and a leg that still leaves
+// the agent on another call here starts nothing: only the last leg's call is
+// wrapped up. The leg's removal and the wrap-up entry land under one lock, so
+// no local check sees the agent free in between; the shared facts, which every
+// ring reads, keep the same promise: the wrap-up fact is written before this
+// gateway's on-call entry is cleared.
+func (s *Server) startWrapUp(pid room.ParticipantID, leg agentLeg, d time.Duration, require bool) {
 	k := leg.tenant + "|" + leg.sip
 	w := &wrapUp{callID: leg.callID, endsAt: time.Now().Add(d), require: require}
+	fl := s.factLock(k)
+	fl.Lock()
 	s.mu.Lock()
-	if s.onCall[k] > 0 {
-		s.onCall[k]--
-	}
-	if s.onCall[k] > 0 {
+	delete(s.agentLegs, pid)
+	if s.legCountLocked(leg.tenant, leg.sip) > 0 {
 		s.mu.Unlock()
-		s.setAgentOnCallPresence(leg.tenant, leg.sip)
+		fl.Unlock()
+		s.publishPresence(leg.tenant, leg.sip, presence.StatusOnCall, time.Time{})
 		return
 	}
-	delete(s.onCall, k)
 	if s.wrapUps == nil {
 		s.wrapUps = map[string]*wrapUp{}
 	}
@@ -122,6 +128,12 @@ func (s *Server) startWrapUp(leg agentLeg, d time.Duration, require bool) {
 	}
 	s.wrapUps[k] = w
 	s.mu.Unlock()
+	facts := s.presenceFacts()
+	s.writeFact(func(ctx context.Context) {
+		facts.SetWrapUp(ctx, leg.tenant, leg.sip, w.callID.String(), d+wrapUpFactSlack)
+	})
+	s.clearOnCall(leg.tenant, leg.sip)
+	fl.Unlock()
 
 	tid, _ := uuid.Parse(leg.tenant) // valid: wrapUpSettings parsed it
 	if prev != nil {
@@ -140,8 +152,8 @@ func (s *Server) startWrapUp(leg agentLeg, d time.Duration, require bool) {
 	}
 
 	// Only now is the wrap-up shown. A dial or click-to-call during the
-	// write above already ended it (and sent wrap-up-end): marking presence
-	// or sending the form now would reopen it over the new call. Holding
+	// write above already ended it (and sent wrap-up-end): publishing it or
+	// sending the form now would reopen it over the new call. Holding
 	// w.shown across the sends makes a finish that lands after this check
 	// wait, so its wrap-up-end always follows the wrap-up. The timer is armed
 	// here too, so it can't time out a row BeginWrapUp hasn't written.
@@ -158,9 +170,6 @@ func (s *Server) startWrapUp(leg agentLeg, d time.Duration, require bool) {
 	c := s.agents[leg.tenant][leg.sip]
 	s.mu.Unlock()
 
-	if pres := s.cfg.Presence; pres != nil {
-		pres.MarkWrapUp(context.Background(), leg.tenant, leg.sip)
-	}
 	s.publishPresence(leg.tenant, leg.sip, presence.StatusWrapUp, time.Time{})
 	if c != nil {
 		_ = c.send(wrapUpMsg(w))
@@ -176,14 +185,18 @@ func (s *Server) endWrapUp(tenant, sip string, callID uuid.UUID, timedOut bool) 
 
 // finishWrapUp ends the agent's wrap-up if it is still for callID (and, when
 // w is set, still that exact wrap-up: a timer must not end a newer one). The
-// agent goes back to available — unless their socket is gone (offline: leave
-// presence alone) or they are already on a new call.
+// agent goes back to available — unless their socket is gone (offline: no
+// event) or they are already on a new call. The wrap-up fact is cleared either
+// way.
 func (s *Server) finishWrapUp(tenant, sip string, callID uuid.UUID, w *wrapUp, timedOut bool) bool {
 	k := tenant + "|" + sip
+	fl := s.factLock(k)
+	fl.Lock()
 	s.mu.Lock()
 	cur := s.wrapUps[k]
 	if cur == nil || cur.callID != callID || (w != nil && cur != w) {
 		s.mu.Unlock()
+		fl.Unlock()
 		return false
 	}
 	delete(s.wrapUps, k)
@@ -191,11 +204,20 @@ func (s *Server) finishWrapUp(tenant, sip string, callID uuid.UUID, w *wrapUp, t
 		cur.timer.Stop()
 	}
 	c := s.agents[tenant][sip]
-	away := s.away[k]
-	busy := s.onCall[k] > 0
+	busy := s.legCountLocked(tenant, sip) > 0
 	s.mu.Unlock()
+	// Cleared whether or not the agent is still connected: the fact is the
+	// call's, not the socket's. A clear that does not land is retried by the
+	// refresh; without that, an early save would leave the agent unringable,
+	// with no form to end it, until the fact expires at the timer's end + slack.
+	facts := s.presenceFacts()
+	landed, _ := s.clearFact(func(ctx context.Context) error { return facts.ClearWrapUp(ctx, tenant, sip, callID.String()) })
+	// The key's TTL counts from its last write, which may have landed up to a
+	// write timeout after endsAt was fixed: retry that much longer.
+	s.noteClear(pendingClear{agent: k, callID: callID}, landed, cur.endsAt.Add(wrapUpFactSlack+factWriteTimeout))
+	fl.Unlock()
 	// Wait out startWrapUp showing this wrap-up, if it is mid-way: its
-	// wrap_up presence and form must land before this ends them.
+	// wrap_up event and form must land before this ends them.
 	cur.shown.Lock()
 	cur.shown.Unlock() //nolint:staticcheck // a barrier, not a critical section
 
@@ -209,13 +231,11 @@ func (s *Server) finishWrapUp(tenant, sip string, callID uuid.UUID, w *wrapUp, t
 	if !busy {
 		// Away is reported as it always is: online, which the dashboard and
 		// the API show as away from available_for_calls. Their idle clock
-		// restarts only when they come back (setAway), so no freed stamp.
+		// restarts only when they come back (the api stamps it then), so no
+		// freed stamp. A flag that can't be read in time counts as available.
 		var freed time.Time
-		if pres := s.cfg.Presence; pres != nil {
-			pres.MarkOnline(context.Background(), tenant, sip)
-			if !away {
-				freed = pres.MarkFreed(context.Background(), tenant, sip)
-			}
+		if !s.awayFlag(tenant, sip) {
+			freed = s.markFreed(tenant, sip)
 		}
 		s.publishPresence(tenant, sip, presence.StatusOnline, freed)
 	}

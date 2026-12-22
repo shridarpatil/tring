@@ -8,10 +8,30 @@
 // online badge and the orchestrator reads it to ring only connected agents on
 // an IVR transfer.
 //
-// Backed by the generic internal/cache (Redis). A nil *Store — or one built on
-// a nil cache (Redis disabled) — reports Enabled() == false so callers fall
-// back to their pre-cutover behaviour instead of treating every agent as
-// offline.
+// Whether an agent can be rung rests on three facts, each written and cleared
+// only by the process that knows it first-hand (facts.go):
+//
+//   - online (presence:online:<tenant>:<sip>, value = holder ID): the process
+//     holding the agent's presence socket. The newest socket takes it over;
+//     a clear only removes the holder's own value.
+//   - on a call (presence:oncall:<tenant>:<sip>, a sorted set): one member per
+//     gateway holding a leg for the agent, scored with that entry's expiry
+//     time. Each gateway adds, refreshes and removes only its own member, so
+//     legs on two gateways never hide each other and a crashed gateway's entry
+//     lapses on its own.
+//   - in wrap-up (presence:wrapup:<tenant>:<sip>, value = call ID): the gateway
+//     that ended the call, cleared only for that call.
+//
+// Ringable = online ∧ not on a call ∧ not in wrap-up, and the single status
+// (Status, Facts) is derived from the three rather than stored: on_call
+// whenever a live on-call entry exists (even with no online fact), else
+// offline without the online fact, else wrap_up, else online.
+//
+// Backed by the generic internal/cache (Redis), or by an in-process store
+// (NewMem) with the same semantics for a gateway without Redis. A nil *Store —
+// or one built on a nil cache (Redis disabled) — reports Enabled() == false so
+// callers fall back to their pre-cutover behaviour instead of treating every
+// agent as offline.
 package presence
 
 import (
@@ -46,25 +66,46 @@ const (
 	StatusWrapUp  = "wrap_up" // connected, filling the post-call wrap-up form — don't ring
 )
 
-// Store reads/writes agent presence markers in Redis.
+// Store reads/writes agent presence markers in Redis or, from NewMem, in this
+// process.
 type Store struct {
-	c *cache.Cache
+	b backend // nil = disabled
+
+	// now is the clock that scores on-call entries and judges them lapsed.
+	now func() time.Time
+	// onCallTTL is how long an on-call entry lives without a refresh: TTL,
+	// shortened only by tests.
+	onCallTTL time.Duration
 }
 
 // New wraps a cache. A nil cache yields a disabled store (Enabled() == false).
 func New(c *cache.Cache) *Store {
-	return &Store{c: c}
+	s := &Store{now: time.Now, onCallTTL: TTL}
+	if c != nil {
+		s.b = cacheBackend{c: c}
+	}
+	return s
 }
 
-// Enabled reports whether presence tracking is active (Redis configured).
-// When false, callers must NOT treat agents as offline — fall back to the
-// pre-gateway behaviour (e.g. ring all agents / show "unknown").
+// NewMem returns an enabled store that keeps everything in this process, for
+// a gateway without Redis and for tests. It runs the same logic as New.
+func NewMem() *Store {
+	return NewMemAt(time.Now)
+}
+
+// NewMemAt is NewMem on the clock now, so tests (here and in the gateway) can
+// let facts lapse without waiting. The store and its backend share the clock,
+// so key expiry and on-call scores agree.
+func NewMemAt(now func() time.Time) *Store {
+	return &Store{b: newMemBackend(now), now: now, onCallTTL: TTL}
+}
+
+// Enabled reports whether presence tracking is active (Redis configured, or
+// the in-process store). When false, callers must NOT treat agents as offline
+// — fall back to the pre-gateway behaviour (e.g. ring all agents / show
+// "unknown").
 func (s *Store) Enabled() bool {
-	return s != nil && s.c != nil
-}
-
-func key(tenant, sip string) string {
-	return "presence:agent:" + tenant + ":" + sip
+	return s != nil && s.b != nil
 }
 
 func freedKey(tenant, sip string) string {
@@ -81,7 +122,7 @@ func (s *Store) CachedAvailability(ctx context.Context, tenant, sip string) (ava
 	if !s.Enabled() {
 		return false, false
 	}
-	v, ok := s.c.Get(ctx, availabilityKey(tenant, sip))
+	v, ok := s.b.get(ctx, availabilityKey(tenant, sip))
 	if !ok {
 		return false, false
 	}
@@ -99,7 +140,7 @@ func (s *Store) SetAvailability(ctx context.Context, tenant, sip string, availab
 	if !s.Enabled() {
 		return
 	}
-	s.c.Set(ctx, availabilityKey(tenant, sip), availabilityValue(available), AvailabilityTTL)
+	s.b.set(ctx, availabilityKey(tenant, sip), availabilityValue(available), AvailabilityTTL)
 }
 
 // FillAvailability caches available_for_calls read from the DB on a miss, unless
@@ -108,7 +149,7 @@ func (s *Store) FillAvailability(ctx context.Context, tenant, sip string, availa
 	if !s.Enabled() {
 		return
 	}
-	_, _ = s.c.SetNX(ctx, availabilityKey(tenant, sip), availabilityValue(available), AvailabilityTTL)
+	_, _ = s.b.setNX(ctx, availabilityKey(tenant, sip), availabilityValue(available), AvailabilityTTL)
 }
 
 func availabilityValue(available bool) []byte {
@@ -128,7 +169,7 @@ func (s *Store) MarkFreed(ctx context.Context, tenant, sip string) time.Time {
 		return time.Time{}
 	}
 	now := time.Now()
-	s.c.Set(ctx, freedKey(tenant, sip), []byte(strconv.FormatInt(now.UnixNano(), 10)), FreedTTL)
+	s.b.set(ctx, freedKey(tenant, sip), []byte(strconv.FormatInt(now.UnixNano(), 10)), FreedTTL)
 	return now
 }
 
@@ -139,7 +180,7 @@ func (s *Store) FreedAt(ctx context.Context, tenant, sip string) (time.Time, boo
 	if !s.Enabled() {
 		return time.Time{}, false
 	}
-	v, ok := s.c.Get(ctx, freedKey(tenant, sip))
+	v, ok := s.b.get(ctx, freedKey(tenant, sip))
 	if !ok {
 		return time.Time{}, false
 	}
@@ -150,112 +191,48 @@ func (s *Store) FreedAt(ctx context.Context, tenant, sip string) (time.Time, boo
 	return time.Unix(0, ns), true
 }
 
-// MarkOnline (re)asserts that an agent is online and AVAILABLE, refreshing TTL.
-func (s *Store) MarkOnline(ctx context.Context, tenant, sip string) {
-	if !s.Enabled() {
-		return
-	}
-	s.c.Set(ctx, key(tenant, sip), []byte(StatusOnline), TTL)
-}
-
-// MarkOnCall (re)asserts that an agent is online but BUSY on a call, refreshing
-// TTL. Available() is false for such agents, so the orchestrator's ring-all
-// skips them — no second call is sent to an agent already on one.
-func (s *Store) MarkOnCall(ctx context.Context, tenant, sip string) {
-	if !s.Enabled() {
-		return
-	}
-	s.c.Set(ctx, key(tenant, sip), []byte(StatusOnCall), TTL)
-}
-
-// MarkWrapUp (re)asserts that an agent is online but in WRAP-UP: the call has
-// ended and they are filling its disposition form, refreshing TTL. They are
-// connected but not ringable, so Available() is false until they return to
-// MarkOnline.
-func (s *Store) MarkWrapUp(ctx context.Context, tenant, sip string) {
-	if !s.Enabled() {
-		return
-	}
-	s.c.Set(ctx, key(tenant, sip), []byte(StatusWrapUp), TTL)
-}
-
-// Offline clears an agent's marker (best-effort).
-func (s *Store) Offline(ctx context.Context, tenant, sip string) {
-	if !s.Enabled() {
-		return
-	}
-	_ = s.c.Delete(ctx, key(tenant, sip))
-}
-
-// Forget drops every key held for an agent's SIP username (online marker,
-// freed-at stamp, cached availability) once that name no longer exists — a
-// rename — so nothing reads a ghost agent under it. Best-effort.
+// Forget drops every key held for an agent's SIP username (the online,
+// on-call and wrap-up facts, freed-at stamp, cached availability) once
+// that name no longer exists — a rename — so nothing reads a ghost agent under
+// it. Best-effort.
 func (s *Store) Forget(ctx context.Context, tenant, sip string) {
 	if !s.Enabled() {
 		return
 	}
-	for _, k := range []string{key(tenant, sip), freedKey(tenant, sip), availabilityKey(tenant, sip)} {
-		_ = s.c.Delete(ctx, k)
+	for _, k := range []string{
+		onlineKey(tenant, sip), onCallKey(tenant, sip), wrapUpKey(tenant, sip),
+		freedKey(tenant, sip), availabilityKey(tenant, sip),
+	} {
+		_ = s.b.del(ctx, k)
 	}
 }
 
-// Status returns "online", "on_call", "wrap_up", or "offline". Only meaningful
-// when Enabled().
+// Status returns "online", "on_call", "wrap_up", or "offline", derived from
+// the agent's facts (Facts). Only meaningful when Enabled().
 func (s *Store) Status(ctx context.Context, tenant, sip string) string {
-	if !s.Enabled() {
-		return StatusOffline
-	}
-	v, ok := s.c.Get(ctx, key(tenant, sip))
-	if !ok {
-		return StatusOffline
-	}
-	switch string(v) {
-	case StatusOnCall:
-		return StatusOnCall
-	case StatusWrapUp:
-		return StatusWrapUp
-	}
-	return StatusOnline
+	return s.Facts(ctx, tenant, sip)
 }
 
-// Available reports whether an agent is a valid ring target: connected and not
-// on a call. Only meaningful when Enabled().
+// Available reports whether an agent is a valid ring target: online, not on a
+// call and not in wrap-up (Ringable). A store that cannot answer reads as not
+// available. Only meaningful when Enabled().
 func (s *Store) Available(ctx context.Context, tenant, sip string) bool {
-	if !s.Enabled() {
-		return false
-	}
-	v, ok := s.c.Get(ctx, key(tenant, sip))
-	return ok && string(v) != StatusOnCall && string(v) != StatusWrapUp
+	ringable, ok := s.Ringable(ctx, tenant, []string{sip})
+	return ok && ringable[sip]
 }
 
 // AvailableMany reports Available for each of sips in one round trip, or
-// ok=false when Redis can't answer (the caller then asks one by one).
+// ok=false when the store can't answer (the caller then asks one by one).
 func (s *Store) AvailableMany(ctx context.Context, tenant string, sips []string) (map[string]bool, bool) {
-	if !s.Enabled() {
-		return nil, false
-	}
-	keys := make([]string, len(sips))
-	for i, sip := range sips {
-		keys[i] = key(tenant, sip)
-	}
-	vals, ok := s.c.MGet(ctx, keys...)
-	if !ok {
-		return nil, false
-	}
-	out := make(map[string]bool, len(sips))
-	for i, sip := range sips {
-		v := vals[i]
-		out[sip] = v != nil && string(v) != StatusOnCall && string(v) != StatusWrapUp
-	}
-	return out, true
+	return s.Ringable(ctx, tenant, sips)
 }
 
-// IsOnline reports whether an agent currently has a live marker (online or on a
-// call). Only meaningful when Enabled().
+// IsOnline reports whether an agent's presence socket is held anywhere, busy
+// or not. Only meaningful when Enabled().
 func (s *Store) IsOnline(ctx context.Context, tenant, sip string) bool {
 	if !s.Enabled() {
 		return false
 	}
-	_, ok := s.c.Get(ctx, key(tenant, sip))
+	_, ok := s.b.get(ctx, onlineKey(tenant, sip))
 	return ok
 }

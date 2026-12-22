@@ -24,20 +24,8 @@ func agentCampaignHarness(t *testing.T, members []string, results ...connectLeg)
 	h.srv.cfg.Trunks = trunks
 	m := &campaignMemory{done: make(chan string, 1), a: campaign.Attempt{ID: uuid.New(), CampaignID: uuid.New(), Phone: "+919876543210", Payload: campaign.Payload{Config: campaign.Config{Type: "agent", Team: "sales", AgentWaitSeconds: 2, CallerID: "+912240000000", RingSeconds: 5, MaxSeconds: 10}, Prepared: campaign.Prepared{Team: "sales"}}}}
 	h.srv.cfg.Campaigns = m
-	// Presence registers Away until its availability read completes.
-	deadline := time.Now().Add(time.Second)
-	for {
-		h.srv.mu.Lock()
-		away := h.srv.away[h.tenant.String()+"|alice"]
-		h.srv.mu.Unlock()
-		if !away {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("agent never became available")
-		}
-		time.Sleep(time.Millisecond)
-	}
+	// The presence socket's online fact lands just after ready.
+	waitRingable(t, h.srv, h.tenant.String(), "alice")
 	return h, m
 }
 
@@ -115,18 +103,17 @@ func TestAgentCampaignExcludesOtherTeamsAndBusyAgents(t *testing.T) {
 	for _, mode := range []string{"other_team", "busy", "away"} {
 		t.Run(mode, func(t *testing.T) {
 			h, m := agentCampaignHarness(t, []string{"alice"})
-			h.srv.mu.Lock()
+			ctx, tenant := context.Background(), h.tenant.String()
 			switch mode {
-			case "busy":
-				h.srv.onCall[h.tenant.String()+"|alice"] = 1
+			case "busy": // on a call on another gateway
+				h.srv.cfg.Presence.SetOnCall(ctx, tenant, "alice", "gw-other")
 			case "away":
-				h.srv.away[h.tenant.String()+"|alice"] = true
+				h.srv.cfg.Presence.SetAvailability(ctx, tenant, "alice", false)
 			case "other_team":
 				teams := shortTeams{members: map[string][]string{"sales": {"bob"}}}
 				h.srv.cfg.Teams = teams
 				h.srv.agentRouter = brain.NewAgentRouter(teams, h.srv.router, h.srv, nil, h.srv.log)
 			}
-			h.srv.mu.Unlock()
 			startAgentCampaign(h, m)
 			if got := campaignResult(t, m); got != "no_answer:agent_not_answered" {
 				t.Fatal(got)

@@ -132,6 +132,7 @@ func TestTransferKeepsAgentUntilAnswered(t *testing.T) {
 	target := &fakeConn{}
 	s.mu.Lock()
 	s.agents[tenant.String()] = map[string]*conn{"bob": target.conn("bob-pid")}
+	markOnline(s, tenant.String(), "bob")
 	s.mu.Unlock()
 
 	fc := &fakeConn{}
@@ -224,6 +225,7 @@ func TestAnsweredTransferPassesIVRHandoffToTarget(t *testing.T) {
 	s.mu.Lock()
 	s.handoffs[rid] = &handoff{caller: caller.ID(), resume: resume}
 	s.agents[tenant.String()] = map[string]*conn{"bob": target.conn("bob-pid")}
+	markOnline(s, tenant.String(), "bob")
 	s.mu.Unlock()
 
 	fc := &fakeConn{}
@@ -401,6 +403,7 @@ func TestFailedTransferPlaysNoAnswerMessage(t *testing.T) {
 	target := &fakeConn{}
 	s.mu.Lock()
 	s.agents[tenant.String()] = map[string]*conn{"carol": target.conn("carol-pid")}
+	markOnline(s, tenant.String(), "carol")
 	s.mu.Unlock()
 
 	fc := &fakeConn{}
@@ -457,6 +460,7 @@ func TestTransferNoAnswerReturnsCallToAgent(t *testing.T) {
 	s.mu.Lock()
 	s.handoffs[rid] = h
 	s.agents[tenant.String()] = map[string]*conn{"carol": target.conn("carol-pid")}
+	markOnline(s, tenant.String(), "carol")
 	s.conns[agent.ID()] = fc.conn(agent.ID())
 	s.mu.Unlock()
 
@@ -523,6 +527,7 @@ func TestCallerHangupDuringFallbackTransferEndsCall(t *testing.T) {
 	fc := &fakeConn{}
 	s.mu.Lock()
 	s.agents[tenant.String()] = map[string]*conn{"bob": target.conn("bob-pid")}
+	markOnline(s, tenant.String(), "bob")
 	s.conns[agent.ID()] = fc.conn(agent.ID())
 	s.mu.Unlock()
 
@@ -571,6 +576,7 @@ func TestTransferTimeoutReturnsCallToAgent(t *testing.T) {
 	fc := &fakeConn{}
 	s.mu.Lock()
 	s.agents[tenant.String()] = map[string]*conn{"bob": target.conn("bob-pid")}
+	markOnline(s, tenant.String(), "bob")
 	s.conns[agent.ID()] = fc.conn(agent.ID())
 	s.mu.Unlock()
 
@@ -694,6 +700,7 @@ func TestFailedPhoneTransferHangsUpCaller(t *testing.T) {
 	target := &fakeConn{}
 	s.mu.Lock()
 	s.agents[tenant.String()] = map[string]*conn{"carol": target.conn("carol-pid")}
+	markOnline(s, tenant.String(), "carol")
 	s.mu.Unlock()
 
 	fc := &fakeConn{}
@@ -803,6 +810,7 @@ func TestFailedOutboundTransferHangsUpCustomer(t *testing.T) {
 	target := &fakeConn{}
 	s.mu.Lock()
 	s.agents[tenant.String()] = map[string]*conn{"carol": target.conn("carol-pid")}
+	markOnline(s, tenant.String(), "carol")
 	s.mu.Unlock()
 
 	fc := &fakeConn{}
@@ -900,6 +908,7 @@ func TestTeamTransferQueuesCaller(t *testing.T) {
 	target := &fakeConn{}
 	s.mu.Lock()
 	s.agents[tenant.String()] = map[string]*conn{"carol": target.conn("carol-pid")}
+	markOnline(s, tenant.String(), "carol")
 	s.mu.Unlock()
 	waitIncoming(t, target)
 	if _, err := s.rooms.Join(rid, "carol"); err != nil {
@@ -981,6 +990,7 @@ func TestTransferTargetDeclineReturnsCallAtOnce(t *testing.T) {
 	fc := &fakeConn{}
 	s.mu.Lock()
 	s.agents[tenant.String()] = map[string]*conn{"bob": target.conn("bob-pid")}
+	markOnline(s, tenant.String(), "bob")
 	s.conns[agent.ID()] = fc.conn(agent.ID())
 	s.mu.Unlock()
 
@@ -1039,6 +1049,7 @@ func TestAnsweredPhoneTransferKeepsTargetOnCall(t *testing.T) {
 	ringing := &fakeConn{}
 	s.mu.Lock()
 	s.agents[tenant.String()] = map[string]*conn{"bob": ringing.conn("bob-pid")}
+	markOnline(s, tenant.String(), "bob")
 	s.mu.Unlock()
 
 	fc := &fakeConn{}

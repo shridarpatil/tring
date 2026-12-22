@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -23,9 +24,9 @@ func TestDisabledStoreIsSafe(t *testing.T) {
 	if nilStore.IsOnline(ctx, "t1", "1001") {
 		t.Error("nil *Store must not report online")
 	}
-	// MarkOnline/Offline on a nil store must be no-ops, not panics.
-	nilStore.MarkOnline(ctx, "t1", "1001")
-	nilStore.Offline(ctx, "t1", "1001")
+	// SetOnline/ClearOnline on a nil store must be no-ops, not panics.
+	nilStore.SetOnline(ctx, "t1", "1001", "gw-a")
+	nilStore.ClearOnline(ctx, "t1", "1001", "gw-a")
 	// The availability cache misses (so callers read the DB) and never panics.
 	if _, ok := nilStore.CachedAvailability(ctx, "t1", "1001"); ok {
 		t.Error("nil *Store must miss the availability cache")
@@ -40,15 +41,6 @@ func TestDisabledStoreIsSafe(t *testing.T) {
 	}
 	if s.IsOnline(ctx, "t1", "1001") {
 		t.Error("disabled store must not report online")
-	}
-}
-
-func TestKeyIsTenantScoped(t *testing.T) {
-	if key("t1", "1001") == key("t2", "1001") {
-		t.Error("presence key must be tenant-scoped (same sip, different tenant)")
-	}
-	if key("t1", "1001") != "presence:agent:t1:1001" {
-		t.Errorf("unexpected key format: %q", key("t1", "1001"))
 	}
 }
 
@@ -76,7 +68,7 @@ func TestAvailabilityStaleFillLoses(t *testing.T) {
 
 	// API write first, then the stale fill: the fill is dropped.
 	tenant := "test-" + uuid.NewString()
-	t.Cleanup(func() { _ = s.c.Delete(ctx, availabilityKey(tenant, "1001")) })
+	t.Cleanup(func() { _ = s.b.del(ctx, availabilityKey(tenant, "1001")) })
 	s.SetAvailability(ctx, tenant, "1001", false)
 	s.FillAvailability(ctx, tenant, "1001", true)
 	if v, ok := s.CachedAvailability(ctx, tenant, "1001"); !ok || v {
@@ -85,7 +77,7 @@ func TestAvailabilityStaleFillLoses(t *testing.T) {
 
 	// Stale fill first, then the API write: the write wins.
 	tenant2 := "test-" + uuid.NewString()
-	t.Cleanup(func() { _ = s.c.Delete(ctx, availabilityKey(tenant2, "1001")) })
+	t.Cleanup(func() { _ = s.b.del(ctx, availabilityKey(tenant2, "1001")) })
 	s.FillAvailability(ctx, tenant2, "1001", true)
 	s.SetAvailability(ctx, tenant2, "1001", false)
 	if v, ok := s.CachedAvailability(ctx, tenant2, "1001"); !ok || v {
@@ -94,7 +86,7 @@ func TestAvailabilityStaleFillLoses(t *testing.T) {
 
 	// A plain miss is filled, so the next connect skips the DB.
 	tenant3 := "test-" + uuid.NewString()
-	t.Cleanup(func() { _ = s.c.Delete(ctx, availabilityKey(tenant3, "1001")) })
+	t.Cleanup(func() { _ = s.b.del(ctx, availabilityKey(tenant3, "1001")) })
 	s.FillAvailability(ctx, tenant3, "1001", false)
 	if v, ok := s.CachedAvailability(ctx, tenant3, "1001"); !ok || v {
 		t.Fatalf("fill on a miss: got (%v, %v), want away", v, ok)
@@ -102,53 +94,55 @@ func TestAvailabilityStaleFillLoses(t *testing.T) {
 }
 
 // A wrap-up agent is connected but must not be rung: Available is false while
-// Status and IsOnline still report the live marker.
+// Status and IsOnline still report them connected.
 func TestWrapUpNotAvailable(t *testing.T) {
-	s := New(testRedis(t))
-	ctx := context.Background()
+	eachStore(t, func(t *testing.T, e *factsEnv) {
+		ctx := context.Background()
+		t.Cleanup(func() { forgetAll(e, []string{"1001"}) })
 
-	tenant := "test-" + uuid.NewString()
-	t.Cleanup(func() { s.Offline(ctx, tenant, "1001") })
+		e.s.SetOnline(ctx, e.tenant, "1001", "gw-a")
+		e.s.SetWrapUp(ctx, e.tenant, "1001", "call-1", time.Minute)
+		if e.s.Available(ctx, e.tenant, "1001") {
+			t.Error("wrap_up agent must not be Available")
+		}
+		if got := e.s.Status(ctx, e.tenant, "1001"); got != StatusWrapUp {
+			t.Errorf("Status = %q, want wrap_up", got)
+		}
+		if !e.s.IsOnline(ctx, e.tenant, "1001") {
+			t.Error("wrap_up agent is connected, IsOnline should be true")
+		}
 
-	s.MarkWrapUp(ctx, tenant, "1001")
-	if s.Available(ctx, tenant, "1001") {
-		t.Error("wrap_up agent must not be Available")
-	}
-	if got := s.Status(ctx, tenant, "1001"); got != "wrap_up" {
-		t.Errorf("Status = %q, want wrap_up", got)
-	}
-	if !s.IsOnline(ctx, tenant, "1001") {
-		t.Error("wrap_up agent is connected, IsOnline should be true")
-	}
-
-	s.MarkOnline(ctx, tenant, "1001")
-	if !s.Available(ctx, tenant, "1001") {
-		t.Error("after MarkOnline the agent should be Available")
-	}
+		e.s.ClearWrapUp(ctx, e.tenant, "1001", "call-1")
+		if !e.s.Available(ctx, e.tenant, "1001") {
+			t.Error("after the wrap-up ends the agent should be Available")
+		}
+	})
 }
 
 // One round trip reads a team's presence, with the same answers as reading
 // agent by agent.
 func TestAvailableManyMatchesSingleReads(t *testing.T) {
-	c := testRedis(t)
-	s := New(c)
-	ctx := context.Background()
-	tenant := uuid.NewString()
-	s.MarkOnline(ctx, tenant, "free")
-	s.MarkOnCall(ctx, tenant, "busy")
-	s.MarkWrapUp(ctx, tenant, "wrapping")
-	sips := []string{"free", "busy", "wrapping", "offline"}
-
-	many, ok := s.AvailableMany(ctx, tenant, sips)
-	if !ok {
-		t.Fatal("AvailableMany failed")
-	}
-	for _, sip := range sips {
-		if many[sip] != s.Available(ctx, tenant, sip) {
-			t.Errorf("%s: AvailableMany %v, Available %v", sip, many[sip], s.Available(ctx, tenant, sip))
+	eachStore(t, func(t *testing.T, e *factsEnv) {
+		ctx := context.Background()
+		sips := []string{"free", "busy", "wrapping", "offline"}
+		t.Cleanup(func() { forgetAll(e, sips) })
+		for _, sip := range sips[:3] {
+			e.s.SetOnline(ctx, e.tenant, sip, "gw-a")
 		}
-	}
-	if !many["free"] || many["busy"] || many["wrapping"] || many["offline"] {
-		t.Errorf("AvailableMany = %v, want only free", many)
-	}
+		e.s.SetOnCall(ctx, e.tenant, "busy", "gw-a")
+		e.s.SetWrapUp(ctx, e.tenant, "wrapping", "call-1", time.Minute)
+
+		many, ok := e.s.AvailableMany(ctx, e.tenant, sips)
+		if !ok {
+			t.Fatal("AvailableMany failed")
+		}
+		for _, sip := range sips {
+			if many[sip] != e.s.Available(ctx, e.tenant, sip) {
+				t.Errorf("%s: AvailableMany %v, Available %v", sip, many[sip], e.s.Available(ctx, e.tenant, sip))
+			}
+		}
+		if !many["free"] || many["busy"] || many["wrapping"] || many["offline"] {
+			t.Errorf("AvailableMany = %v, want only free", many)
+		}
+	})
 }

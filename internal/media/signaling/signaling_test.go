@@ -146,6 +146,13 @@ func newOpenRoomServer(t *testing.T) *httptest.Server {
 	return newServerCfg(t, signaling.Config{DevTokens: true})
 }
 
+// availableAgents is a backend with every agent available for calls.
+type availableAgents struct{}
+
+func (availableAgents) AgentAvailable(context.Context, uuid.UUID, string) (bool, error) {
+	return true, nil
+}
+
 // newServerCfg builds a signaling server with the given extra config (SFU +
 // secret are filled in).
 func newServerCfg(t *testing.T, cfg signaling.Config) *httptest.Server {
@@ -158,6 +165,11 @@ func newServerCfg(t *testing.T, cfg signaling.Config) *httptest.Server {
 	cfg.JWTSecret = testSecret
 	if cfg.Tokens == nil {
 		cfg.Tokens = newMemTokens()
+	}
+	// The backend has every agent available: a ring reads the flag and
+	// leaves out an agent whose flag it can't read.
+	if cfg.Availability == nil {
+		cfg.Availability = availableAgents{}
 	}
 	ts := httptest.NewServer(signaling.New(cfg).Handler())
 	t.Cleanup(ts.Close)
@@ -643,7 +655,7 @@ func TestInboundPhoneCallRingsAgentAndEndsOnHangup(t *testing.T) {
 		t.Fatalf("sfu: %v", err)
 	}
 	// NumberMask says "not masked": with none the gateway fails closed and masks.
-	sig := signaling.New(signaling.Config{SFU: s, JWTSecret: testSecret, Flows: transferFlows{}, NumberMask: noMask{}})
+	sig := signaling.New(signaling.Config{SFU: s, Availability: availableAgents{}, JWTSecret: testSecret, Flows: transferFlows{}, NumberMask: noMask{}})
 	ts := httptest.NewServer(sig.Handler())
 	t.Cleanup(ts.Close)
 	fp := newFakePstn()
@@ -690,7 +702,7 @@ func TestInboundPhoneRoomCarriesCarrierCodec(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sfu: %v", err)
 	}
-	sig := signaling.New(signaling.Config{SFU: s, JWTSecret: testSecret, Flows: transferFlows{}, NumberMask: noMask{}})
+	sig := signaling.New(signaling.Config{SFU: s, Availability: availableAgents{}, JWTSecret: testSecret, Flows: transferFlows{}, NumberMask: noMask{}})
 	ts := httptest.NewServer(sig.Handler())
 	t.Cleanup(ts.Close)
 	fp := newFakePstn()
@@ -740,7 +752,7 @@ func TestInboundPhoneCallWithoutFlowIsRejected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sfu: %v", err)
 	}
-	sig := signaling.New(signaling.Config{SFU: s, JWTSecret: testSecret})
+	sig := signaling.New(signaling.Config{SFU: s, Availability: availableAgents{}, JWTSecret: testSecret})
 	fp := newFakePstn()
 	sig.AttachPstn(fp, fakeDIDs{tenant: uuid.New(), flow: ""})
 
@@ -772,7 +784,7 @@ func TestInboundPhoneCallToInactiveFlowIsRejected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sfu: %v", err)
 	}
-	sig := signaling.New(signaling.Config{SFU: s, JWTSecret: testSecret, Flows: inactiveFlows{}})
+	sig := signaling.New(signaling.Config{SFU: s, Availability: availableAgents{}, JWTSecret: testSecret, Flows: inactiveFlows{}})
 	fp := newFakePstn()
 	sig.AttachPstn(fp, fakeDIDs{tenant: uuid.New(), flow: "f-off"})
 
@@ -842,7 +854,7 @@ func TestPstnCallWritesCDRHooks(t *testing.T) {
 		t.Fatalf("sfu: %v", err)
 	}
 	cl := &fakeCallLog{}
-	sig := signaling.New(signaling.Config{SFU: s, JWTSecret: testSecret, Flows: transferFlows{}, Calls: cl, Tokens: newMemTokens()})
+	sig := signaling.New(signaling.Config{SFU: s, Availability: availableAgents{}, JWTSecret: testSecret, Flows: transferFlows{}, Calls: cl, Tokens: newMemTokens()})
 	ts := httptest.NewServer(sig.Handler())
 	t.Cleanup(ts.Close)
 	fp := newFakePstn()
@@ -898,7 +910,7 @@ func TestPeerLeaveEndsLoneRemaining(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sfu: %v", err)
 	}
-	sig := signaling.New(signaling.Config{SFU: s, JWTSecret: testSecret, DevTokens: true}) // open rooms: tests teardown, not join auth
+	sig := signaling.New(signaling.Config{SFU: s, Availability: availableAgents{}, JWTSecret: testSecret, DevTokens: true}) // open rooms: tests teardown, not join auth
 	ts := httptest.NewServer(sig.Handler())
 	t.Cleanup(ts.Close)
 
@@ -1174,7 +1186,7 @@ func TestInboundPhoneCallMasksCallerForAgent(t *testing.T) {
 		t.Fatalf("sfu: %v", err)
 	}
 	// backend is on 127.0.0.1 (refused by the default SSRF guard) — use its client.
-	sig := signaling.New(signaling.Config{SFU: s, JWTSecret: testSecret, Flows: maskFlows{url: backend.URL}, HTTP: backend.Client()})
+	sig := signaling.New(signaling.Config{SFU: s, Availability: availableAgents{}, JWTSecret: testSecret, Flows: maskFlows{url: backend.URL}, HTTP: backend.Client()})
 	ts := httptest.NewServer(sig.Handler())
 	t.Cleanup(ts.Close)
 	fp := newFakePstn()
@@ -1297,7 +1309,7 @@ func TestWebCallCDRFromIsNotTheVisitorName(t *testing.T) {
 		t.Fatalf("sfu: %v", err)
 	}
 	cl := &fakeCallLog{}
-	sig := signaling.New(signaling.Config{SFU: s, JWTSecret: testSecret, Flows: transferFlows{}, Calls: cl, Tokens: newMemTokens()})
+	sig := signaling.New(signaling.Config{SFU: s, Availability: availableAgents{}, JWTSecret: testSecret, Flows: transferFlows{}, Calls: cl, Tokens: newMemTokens()})
 	ts := httptest.NewServer(sig.Handler())
 	t.Cleanup(ts.Close)
 

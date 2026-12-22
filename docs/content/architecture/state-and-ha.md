@@ -68,14 +68,35 @@ State falls into three classes. The design hinges on classifying each correctly.
 ### Class B — Coordination / lookup state (SHOULD be externalized)
 | State | Where today | Durable? |
 |---|---|---|
-| Agent presence (online/on_call) | Redis (TTL keys) | ✅ already Redis |
+| Agent state: online, on a call, in wrap-up (see below) | Redis (TTL keys) | ✅ already Redis |
 | Single-use token jti | Redis `SetNX` | ✅ already Redis |
 | Queue depth | Redis (orchestrator writes) | ✅ ephemeral, fine |
 | CDR "in progress" (which calls are live) | gateway `callcdr` in-memory + `calls.status='answered'` | ⚠️ row is durable but no liveness link |
-| on_call counter, pending rings | gateway in-memory | ❌ (derivable; acceptable) |
+| pending rings, wrap-up timers | gateway in-memory | ❌ (derivable; acceptable) |
 
 → **The consistency-critical ones (presence, masking, CDR liveness) must live in
 Redis/Postgres so the system view is correct across restarts and nodes.**
+
+#### Agent state in Redis
+
+What decides whether an agent can be rung is three separate facts, each written only by the process that owns it:
+
+| Fact | Key | Written by | Lifetime |
+|---|---|---|---|
+| Online | `presence:online:<tenant>:<agent>` | the process holding the agent's presence socket | 30 s, refreshed every 10 s |
+| On a call | `presence:oncall:<tenant>:<agent>`, a sorted set with one entry per gateway holding a leg | each gateway, its own entry only | each entry 30 s after its last refresh, refreshed every 10 s |
+| In wrap-up | `presence:wrapup:<tenant>:<agent>` | the gateway that ended the call | the wrap-up time plus 10 s |
+
+The status the console shows is derived from them: on a call if any entry in the on-call set is unexpired (even with no presence socket), otherwise offline if there is no online key, otherwise in wrap-up if there is a wrap-up key, otherwise online. The wrap-up key is written before the on-call entry is cleared, so there is no moment when an agent looks free between the two.
+
+The gateway rings an agent only when all of these hold: online, not on a call, not in wrap-up, not Away, not reserved by another ring in progress, and the agent's presence socket is on this gateway. The gateway also keeps its own record of the legs and wrap-ups it holds and checks it as a second guard. Reads on the ring path are bounded at 500 ms.
+
+- **Redis unreachable:** a fact that cannot be read means the agent is not rung, so nobody is rung until Redis is back. The 500 ms bound holds against a Redis that has stopped answering, not only one that refuses connections: the Redis client gives up at the caller's deadline instead of waiting out its own 3 s read timeout. Writes are best-effort with the same 500 ms bound. Every 10 s the gateway sets again the facts it holds (its on-call entries and running wrap-ups) and retries the on-call and wrap-up clears that did not land. A retry is dropped once the fact has expired on its own, or when the gateway has set that fact again since (a new leg or a new wrap-up for the same agent), so a retry never frees an agent who is busy again. A failed online clear is not retried: the key expires in 30 s, and no gateway rings an agent whose presence socket it does not hold.
+- **Away:** read from the cache, then from the database. If neither answers, the agent is not rung. A gateway started without its database connection has no Away lookup, so it does not ring an agent whose Away flag is not cached, although the console shows that agent as online.
+- **Wrap-up across a restart:** with Redis, a wrap-up outlives a gateway restart: the key stays for the remaining time plus 10 s, and only the gateway that wrote it could clear it early. Until it expires the agent is not rung, and click-to-call for that agent answers "agent busy". The restarted gateway does not have the wrap-up any more, so the agent has no form to save that would end it early. Without Redis the gateway's in-memory state, wrap-ups included, is lost on restart, and the agent is free as soon as they reconnect.
+- **Without Redis:** a process that runs the gateway role keeps the same facts in memory, so the console's online badge works without Redis. An api-only process without Redis cannot read them.
+- **Clock:** on-call entries expire by wall-clock time, so keep the servers' clocks within a few seconds of each other.
+- **Still one gateway:** a ring is delivered only by the gateway holding the agent's presence socket, so these shared facts do not yet make a second gateway usable.
 
 ### Class C — Durable record (already correct)
 Postgres (`calls`/CDR, tenants, agents, flows, numbers), finished recordings
@@ -92,7 +113,7 @@ and a lost folder loses nothing.
 |---|---|---|
 | Transient WS drop, page alive (gateway up, e.g. a proxy restart in front of `/rtc`) | the media connection is kept and the audio continues; the SDK rejoins with its session token + `resume_media` for up to 28 s (inside the 30 s grace), then the call ends. An older SDK closes its media and rejoins with a fresh one (up to 3 attempts; audio gap while it reconnects) | ✅ handled |
 | API restart | every `/rtc` socket drops (the api holds the relayed sockets); live calls continue, since the gateway keeps their media, and an SDK with reconnect-with-media-kept rejoins them (see [When the connection drops](/tring/sdk/javascript-api/#when-the-connection-drops)); an older SDK closes its media and rebuilds it, with an audio gap, and the call may end | ✅ handled (newer SDK) |
-| Gateway restart/crash | all its calls drop (media is in-process); the SDK's rejoin is refused (`call ended`) or times out at 28 s, and the call ends; **CDRs stuck `answered`**; presence self-heals (TTL) | ⚠️ orphaned CDRs |
+| Gateway restart/crash | all its calls drop (media is in-process); the SDK's rejoin is refused (`call ended`) or times out at 28 s, and the call ends; **CDRs stuck `answered`**; presence self-heals (TTL): the dead gateway's on-call entries keep the agents who were on its calls unringable for up to 30 s, even after they reconnect to another gateway or the restarted one; a wrap-up outlives the restart for its remaining time plus 10 s (with Redis) | ⚠️ orphaned CDRs |
 | Orchestrator restart | FS-path calls drop; **masking pool lost** (active masked calls misroute) | ❌ masking loss |
 | Deploy (`docker compose up`) | hard kill mid-call | ❌ no drain |
 | Add a 2nd gateway | the api relays each call's `/rtc` sockets to the gateway holding the call, but an agent is rung only by the gateway their presence socket is on, so this release does not yet make more than one gateway work | ❌ not yet supported |

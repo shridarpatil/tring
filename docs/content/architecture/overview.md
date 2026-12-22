@@ -53,7 +53,7 @@ One Go binary (`cmd/tring`) running two roles, one Postgres, one Redis, one (PRI
 | **gateway** | The call plane: **pion media plane** (browser media over UDP; its `/rtc` is reached only through the api) with the **brain** (IVR + agent routing + CDR) embedded **in-process** | browsers (WebRTC) | in-proc rooms | `8087` (private; `/rtc` is relayed to it by the api) |
 
 Datastores: **Postgres** (the system of record — see §10), **Redis** (agent
-presence + single-use token jtis + cross-plane queue depth/reservations; a hard
+state: online, on a call, in wrap-up, + single-use token jtis + cross-plane queue depth/reservations; a hard
 dependency when gateway auth is on), **FreeSWITCH** (PSTN trunk edge only —
 terminates outbound trunks; never internet-exposed; not involved in web calls
 at all). Carriers get G.711 only (PCMA/PCMU), and a phone call's room carries
@@ -199,7 +199,7 @@ each participant's audio to the others.
 8. **The ring.** Each online agent already holds a quiet **presence socket**
    (registered at login). To ring them the gateway just **pushes an `incoming`
    message** down those sockets and their widget rings — no phone network, just a
-   message on an open connection. Rings up to 30s, else `no_answer`.
+   message on an open connection. Whether an agent can be rung is read from shared state in Redis; see [agent state in Redis](/tring/architecture/state-and-ha/#agent-state-in-redis). Rings up to 30s, else `no_answer`.
 9. **An agent accepts.** Their browser grabs its mic and opens its own `join` into
    the **same room** (same handshake as step 5). First to answer wins; the rest
    stop ringing.

@@ -64,6 +64,7 @@ func TestIncomingMasksCallerNumberPerAgent(t *testing.T) {
 		serverConn, clientConn := net.Pipe()
 		t.Cleanup(func() { _ = clientConn.Close(); _ = serverConn.Close() })
 		s.agents[tenant][sip] = &conn{Conn: serverConn}
+		markOnline(s, tenant, sip)
 		clients[sip] = clientConn
 	}
 	got := map[string]<-chan msg{}

@@ -387,14 +387,11 @@ func (s *Server) releaseAgent(rid room.RoomID, pid room.ParticipantID) {
 // Best-effort — the ring itself is the source of truth, this only avoids an
 // obviously-dead transfer.
 func (s *Server) targetReachable(ctx context.Context, tenant, sip, team string) bool {
-	free := func(sip string) bool {
+	if sip != "" {
+		free := s.ringable(ctx, tenant, []string{sip})[sip] // before s.mu: it reads Redis
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		k := tenant + "|" + sip
-		return s.agents[tenant][sip] != nil && s.onCall[k] == 0 && s.wrapUps[k] == nil && !s.away[k]
-	}
-	if sip != "" {
-		return free(sip)
+		return free && s.agents[tenant][sip] != nil && !s.busyHereLocked(tenant, sip)
 	}
 	// Team: nil resolver → the queue rings any online agent.
 	if s.cfg.Teams == nil {

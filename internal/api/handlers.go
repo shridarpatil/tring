@@ -250,18 +250,38 @@ func (s *Server) handleSetAgentAvailability(w http.ResponseWriter, r *http.Reque
 
 // applyAgentAvailability persists the flag, refreshes the gateway's cached copy
 // and publishes agent.status; shared by the backend and /v1/me endpoints.
+//
+// Back from Away, a free agent's idle clock restarts here, where both the old
+// and the new flag are known. The order matters: the cached flag first (every
+// ring reads it), then the stamp, then the push, so the gateway reads the new
+// stamp when it republishes the agent as online.
 func (s *Server) applyAgentAvailability(ctx context.Context, tenantID, agentID uuid.UUID, available bool) (Agent, error) {
 	var a Agent
+	var was bool
 	err := s.db.Pool.QueryRow(ctx, s.q.SetAgentAvailability, available, agentID, tenantID).Scan(
-		&a.ID, &a.TenantID, &a.SipUsername, &a.DisplayName, &a.AvailableForCalls, &a.CreatedAt, &a.Role,
+		&a.ID, &a.TenantID, &a.SipUsername, &a.DisplayName, &a.AvailableForCalls, &a.CreatedAt, &a.Role, &was,
 	)
 	if err != nil {
 		return Agent{}, err
 	}
-	// Overwrite the gateway's cached flag so a reconnecting agent reads the new
-	// one (a write, not a delete: see presence.FillAvailability).
-	s.presence.SetAvailability(ctx, tenantID.String(), a.SipUsername, a.AvailableForCalls)
-	s.events.Publish(ctx, tenantID.String(), events.TypeAgentStatus, map[string]any{
+	tenant := tenantID.String()
+	// Overwrite the gateway's cached flag so rings and a reconnecting agent
+	// read the new one (a write, not a delete: see presence.FillAvailability).
+	s.presence.SetAvailability(ctx, tenant, a.SipUsername, a.AvailableForCalls)
+	// A busy agent's clock starts when their call (or wrap-up) ends, which the
+	// gateway stamps then.
+	if !was && a.AvailableForCalls && s.presence.Enabled() {
+		free, ok := s.presence.Ringable(ctx, tenant, []string{a.SipUsername})
+		switch {
+		case !ok:
+			// The idle clock keeps its old stamp; the dashboard's idle time for
+			// this agent is off until their next call ends.
+			s.log.Warn("agent back from away: presence unreadable, idle clock not restarted", "tenant", tenant, "agent_id", a.ID)
+		case free[a.SipUsername]:
+			s.presence.MarkFreed(ctx, tenant, a.SipUsername)
+		}
+	}
+	s.events.Publish(ctx, tenant, events.TypeAgentStatus, map[string]any{
 		"agent_id":            a.ID,
 		"sip_username":        a.SipUsername,
 		"available_for_calls": a.AvailableForCalls,

@@ -47,6 +47,7 @@ func agentOn(t *testing.T, s *Server, tenant, sip string) <-chan msg {
 	}
 	s.agents[tenant][sip] = &conn{Conn: serverConn}
 	s.mu.Unlock()
+	markOnline(s, tenant, sip)
 	return firstIncoming(t, clientConn)
 }
 

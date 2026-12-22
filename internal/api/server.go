@@ -90,6 +90,11 @@ type Config struct {
 	// the TTL, or is itself uncached).
 	Cache *cache.Cache
 
+	// Presence is the process's agent presence store, shared with its gateway
+	// role (which may keep it in memory without Redis). nil: one is built on
+	// Cache.
+	Presence *presence.Store
+
 	// Hub fans gateway events to connected SSE dashboards (nil = live streaming
 	// off; the snapshot still serves). Events publishes api-originated events
 	// (agent.status) onto the same bus.
@@ -245,6 +250,10 @@ func NewServer(cfg Config) *Server {
 	if cfg.DB != nil {
 		sounds = audiostore.New(cfg.DB, q)
 	}
+	pres := cfg.Presence
+	if pres == nil {
+		pres = presence.New(cfg.Cache)
+	}
 	return &Server{
 		db:                cfg.DB,
 		q:                 q,
@@ -253,7 +262,7 @@ func NewServer(cfg Config) *Server {
 		fs:                fs,
 		gwSync:            freeswitch.NewGatewaySync(fs.RescanExternalProfile, nil, logger),
 		cache:             cfg.Cache,
-		presence:          presence.New(cfg.Cache),
+		presence:          pres,
 		gatewayPublicURL:  cfg.GatewayPublicURL,
 		gatewayControlURL: strings.TrimRight(cfg.GatewayControlURL, "/"),
 		rtc:               cfg.RTC,

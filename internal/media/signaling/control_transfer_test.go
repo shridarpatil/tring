@@ -68,6 +68,7 @@ func TestControlTransfer(t *testing.T) {
 	target := &fakeConn{}
 	s.mu.Lock()
 	s.agents[tenant.String()] = map[string]*conn{"bob": target.conn("bob-pid")}
+	markOnline(s, tenant.String(), "bob")
 	s.mu.Unlock()
 	if code := post(tenant, body); code != http.StatusNoContent {
 		t.Fatalf("transfer: %d, want 204", code)
