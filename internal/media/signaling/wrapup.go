@@ -16,8 +16,12 @@ import (
 // wrapUp is an agent's timed after-call work: the answered call that ended,
 // when the timer runs out, and whether its disposition is mandatory. While an
 // agent has one they are connected but never a ring candidate. Keyed by agent
-// ("tenant|sip"), not socket, so a page refresh keeps it. In-process like live
-// calls: a gateway restart drops it and the agent reconnects online.
+// ("tenant|sip"), not socket, so a page refresh keeps it. The entry is
+// in-process like live calls, but its shared wrap-up fact is not: after a
+// gateway restart the agent reconnects with no form to fill, yet the fact
+// (only its writer may clear it) keeps them unringable for the wrap-up's
+// remaining time + 10 s. The trade-off is deliberate: an agent briefly
+// unringable after a crash beats one rung mid-wrap-up.
 type wrapUp struct {
 	callID  uuid.UUID
 	endsAt  time.Time
@@ -128,8 +132,10 @@ func (s *Server) startWrapUp(leg agentLeg, d time.Duration, require bool) {
 	s.wrapUps[k] = w
 	s.mu.Unlock()
 	facts := s.presenceFacts()
-	facts.SetWrapUp(context.Background(), leg.tenant, leg.sip, w.callID.String(), d+wrapUpFactSlack)
-	facts.ClearOnCall(context.Background(), leg.tenant, leg.sip, s.cfg.HolderID)
+	s.writeFact(func(ctx context.Context) {
+		facts.SetWrapUp(ctx, leg.tenant, leg.sip, w.callID.String(), d+wrapUpFactSlack)
+	})
+	s.writeFact(func(ctx context.Context) { facts.ClearOnCall(ctx, leg.tenant, leg.sip, s.cfg.HolderID) })
 	fl.Unlock()
 
 	tid, _ := uuid.Parse(leg.tenant) // valid: wrapUpSettings parsed it
@@ -206,7 +212,7 @@ func (s *Server) finishWrapUp(tenant, sip string, callID uuid.UUID, w *wrapUp, t
 	s.mu.Unlock()
 	// Cleared whether or not the agent is still connected: the fact is the
 	// call's, not the socket's.
-	s.presenceFacts().ClearWrapUp(context.Background(), tenant, sip, callID.String())
+	s.writeFact(func(ctx context.Context) { s.presenceFacts().ClearWrapUp(ctx, tenant, sip, callID.String()) })
 	fl.Unlock()
 	// Wait out startWrapUp showing this wrap-up, if it is mid-way: its
 	// wrap_up event and form must land before this ends them.

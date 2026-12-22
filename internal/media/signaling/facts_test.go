@@ -422,3 +422,156 @@ func TestStatusOnCallWithoutPresenceSocket(t *testing.T) {
 		t.Fatalf("leg ended, no presence socket: status %q, want offline", got)
 	}
 }
+
+// stallingFacts is a store whose writes for stalled agents block until their
+// context ends, as a blackholed Redis does.
+type stallingFacts struct {
+	*presence.Store
+	mu      sync.Mutex
+	stalled map[string]bool // sip → writes block; "*" stalls every agent
+}
+
+func (f *stallingFacts) stall(ctx context.Context, sip string) bool {
+	f.mu.Lock()
+	st := f.stalled[sip] || f.stalled["*"]
+	f.mu.Unlock()
+	if st {
+		<-ctx.Done()
+	}
+	return st
+}
+
+func (f *stallingFacts) set(sip string, on bool) {
+	f.mu.Lock()
+	f.stalled[sip] = on
+	f.mu.Unlock()
+}
+
+func (f *stallingFacts) SetOnline(ctx context.Context, tenant, sip, holder string) {
+	if !f.stall(ctx, sip) {
+		f.Store.SetOnline(ctx, tenant, sip, holder)
+	}
+}
+
+func (f *stallingFacts) ClearOnline(ctx context.Context, tenant, sip, holder string) {
+	if !f.stall(ctx, sip) {
+		f.Store.ClearOnline(ctx, tenant, sip, holder)
+	}
+}
+
+func (f *stallingFacts) SetOnCall(ctx context.Context, tenant, sip, holder string) {
+	if !f.stall(ctx, sip) {
+		f.Store.SetOnCall(ctx, tenant, sip, holder)
+	}
+}
+
+func (f *stallingFacts) ClearOnCall(ctx context.Context, tenant, sip, holder string) {
+	if !f.stall(ctx, sip) {
+		f.Store.ClearOnCall(ctx, tenant, sip, holder)
+	}
+}
+
+func (f *stallingFacts) SetWrapUp(ctx context.Context, tenant, sip, callID string, ttl time.Duration) {
+	if !f.stall(ctx, sip) {
+		f.Store.SetWrapUp(ctx, tenant, sip, callID, ttl)
+	}
+}
+
+func (f *stallingFacts) ClearWrapUp(ctx context.Context, tenant, sip, callID string) {
+	if !f.stall(ctx, sip) {
+		f.Store.ClearWrapUp(ctx, tenant, sip, callID)
+	}
+}
+
+// otherStripe returns a sip whose fact lock differs from sip's.
+func otherStripe(s *Server, tenant, sip string) string {
+	for i := 0; ; i++ {
+		o := "b" + uuid.NewString()[:8]
+		if s.factLock(tenant+"|"+o) != s.factLock(tenant+"|"+sip) {
+			return o
+		}
+	}
+}
+
+// A stalled store write costs its own call path about one fact timeout, and
+// an agent on another lock stripe is not held up meanwhile.
+func TestStalledFactWriteIsBounded(t *testing.T) {
+	t.Parallel()
+	e := newFactsEnv(t)
+	sf := &stallingFacts{Store: e.store, stalled: map[string]bool{"alice": true}}
+	e.s.facts = sf
+	e.s.factTimeout = 100 * time.Millisecond
+	bob := otherStripe(e.s, e.tenant, "alice")
+
+	started := make(chan struct{})
+	aliceDone := make(chan time.Duration, 1)
+	go func() {
+		t0 := time.Now()
+		close(started)
+		e.s.setAgentOnCall(e.tenant, "alice", true)
+		aliceDone <- time.Since(t0)
+	}()
+	<-started
+	time.Sleep(10 * time.Millisecond) // let alice's write start stalling
+	t0 := time.Now()
+	e.s.setAgentOnCall(e.tenant, bob, true)
+	if d := time.Since(t0); d > 50*time.Millisecond {
+		t.Fatalf("bob's leg start took %v during alice's stall", d)
+	}
+	if got := e.store.Status(context.Background(), e.tenant, bob); got != presence.StatusOnCall {
+		t.Fatalf("bob status %q, want on_call", got)
+	}
+	select {
+	case d := <-aliceDone:
+		if d > 400*time.Millisecond {
+			t.Fatalf("alice's leg start took %v, want about one fact timeout", d)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("alice's leg start never returned")
+	}
+}
+
+// With the store stalled, a refresh pass gives up after its first timed-out
+// write instead of spending a timeout on every agent.
+func TestRefreshStopsOnStalledStore(t *testing.T) {
+	t.Parallel()
+	e := newFactsEnv(t)
+	sf := &stallingFacts{Store: e.store, stalled: map[string]bool{}}
+	e.s.facts = sf
+	e.s.factTimeout = 50 * time.Millisecond
+	for i := range 20 {
+		e.s.setAgentOnCall(e.tenant, "agent"+string(rune('a'+i)), true)
+	}
+	sf.set("*", true)
+	t0 := time.Now()
+	e.s.refreshFacts()
+	if d := time.Since(t0); d > 300*time.Millisecond {
+		t.Fatalf("refresh over 20 agents with a stalled store took %v, want about one timeout", d)
+	}
+}
+
+// The old socket closes, and before its clear runs a new tab registers and
+// sets online (same holder ID): the old socket's clear must not remove the
+// new tab's online fact.
+func TestOldSocketCloseKeepsNewTabOnline(t *testing.T) {
+	t.Parallel()
+	e := newFactsEnv(t)
+	gate, reached := make(chan struct{}), make(chan struct{})
+	var once sync.Once // only the old socket's close waits
+	e.s.onlineClearHook = func() { once.Do(func() { close(reached); <-gate }) }
+	old := e.register()
+	e.waitStatus(presence.StatusOnline)
+	_ = old.cli.Close()
+	<-reached // the old socket has left the registry and is about to clear
+	e.register()
+	e.waitStatus(presence.StatusOnline)
+	close(gate)
+	select {
+	case <-old.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("old presence handler did not exit")
+	}
+	if got := e.status(); got != presence.StatusOnline {
+		t.Fatalf("after the old socket's close: status %q, want online", got)
+	}
+}

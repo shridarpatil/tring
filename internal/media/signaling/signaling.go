@@ -321,6 +321,12 @@ type Server struct {
 	// factLocks serialise, per agent, reading the local on-call count or
 	// wrap-up and writing the fact it decides (agents.go factLock).
 	factLocks [factLockStripes]sync.Mutex
+	// factTimeout bounds each fact write (factWriteTimeout; shortened by
+	// tests).
+	factTimeout time.Duration
+	// onlineClearHook, when set, runs on a closing presence socket just
+	// before it decides whether to clear the online fact (tests only).
+	onlineClearHook func()
 }
 
 // New builds a signaling Server. The room Manager's emitter routes membership

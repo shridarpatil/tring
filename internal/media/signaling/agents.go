@@ -38,6 +38,26 @@ func (s *Server) presenceFacts() factWriter {
 	return s.cfg.Presence // a nil *presence.Store writes nothing
 }
 
+// factWriteTimeout bounds each presence fact write. The writes are
+// best-effort and heal at the next refresh, and most are made holding an
+// agent's fact lock, so a stalled store must cost a call path (and the agents
+// sharing that lock stripe) this long at most, not the Redis client's own
+// multi-second timeouts and retries.
+const factWriteTimeout = 500 * time.Millisecond
+
+// writeFact runs one fact write bounded by factWriteTimeout (or the shorter
+// test value) and reports whether it ran out of time.
+func (s *Server) writeFact(write func(ctx context.Context)) (timedOut bool) {
+	d := s.factTimeout
+	if d <= 0 {
+		d = factWriteTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), d)
+	defer cancel()
+	write(ctx)
+	return ctx.Err() != nil
+}
+
 // factLockStripes is how many locks the agents' fact writes are spread over.
 const factLockStripes = 64
 
@@ -86,13 +106,13 @@ func (s *Server) setAgentOnCall(tenant, sip string, on bool) {
 	facts := s.presenceFacts()
 	if n > 0 {
 		if on && n == 1 {
-			facts.SetOnCall(context.Background(), tenant, sip, s.cfg.HolderID)
+			s.writeFact(func(ctx context.Context) { facts.SetOnCall(ctx, tenant, sip, s.cfg.HolderID) })
 		}
 		fl.Unlock()
 		s.publishPresence(tenant, sip, presence.StatusOnCall, time.Time{})
 		return
 	}
-	facts.ClearOnCall(context.Background(), tenant, sip, s.cfg.HolderID)
+	s.writeFact(func(ctx context.Context) { facts.ClearOnCall(ctx, tenant, sip, s.cfg.HolderID) })
 	fl.Unlock()
 	if wrapping {
 		s.publishPresence(tenant, sip, presence.StatusWrapUp, time.Time{})
@@ -129,7 +149,10 @@ func (s *Server) RunPresenceRefresh(ctx context.Context) {
 
 // refreshFacts is one RunPresenceRefresh pass. It snapshots under s.mu and
 // writes after unlocking, re-checking each agent under its fact lock so a
-// call or wrap-up that ended since the snapshot is not written back.
+// call or wrap-up that ended since the snapshot is not written back. A write
+// that times out ends the pass: the store is stalled, and walking on would
+// hold one lock stripe after another for a timeout each. The next tick
+// retries.
 func (s *Server) refreshFacts() {
 	type wrapping struct {
 		k string
@@ -146,7 +169,7 @@ func (s *Server) refreshFacts() {
 	}
 	s.mu.Unlock()
 
-	ctx, facts := context.Background(), s.presenceFacts()
+	facts := s.presenceFacts()
 	for _, k := range onCall {
 		tenant, sip, _ := strings.Cut(k, "|") // tenant is a UUID: the first | splits
 		fl := s.factLock(k)
@@ -154,10 +177,11 @@ func (s *Server) refreshFacts() {
 		s.mu.Lock()
 		still := s.onCall[k] > 0
 		s.mu.Unlock()
-		if still {
-			facts.SetOnCall(ctx, tenant, sip, s.cfg.HolderID)
-		}
+		stalled := still && s.writeFact(func(ctx context.Context) { facts.SetOnCall(ctx, tenant, sip, s.cfg.HolderID) })
 		fl.Unlock()
+		if stalled {
+			return
+		}
 	}
 	for _, x := range wraps {
 		tenant, sip, _ := strings.Cut(x.k, "|")
@@ -167,10 +191,16 @@ func (s *Server) refreshFacts() {
 		current := s.wrapUps[x.k] == x.w
 		s.mu.Unlock()
 		// A wrap-up past its end is the timer's to finish, not to extend.
+		stalled := false
 		if left := time.Until(x.w.endsAt); current && left > 0 {
-			facts.SetWrapUp(ctx, tenant, sip, x.w.callID.String(), left+wrapUpFactSlack)
+			stalled = s.writeFact(func(ctx context.Context) {
+				facts.SetWrapUp(ctx, tenant, sip, x.w.callID.String(), left+wrapUpFactSlack)
+			})
 		}
 		fl.Unlock()
+		if stalled {
+			return
+		}
 	}
 }
 
@@ -382,7 +412,13 @@ func (s *Server) handleAgentPresence(c *conn, tenant, sip string, standby bool) 
 	if pres := s.cfg.Presence; pres != nil {
 		facts := s.presenceFacts()
 		if !behind {
-			facts.SetOnline(context.Background(), tenant, sip, s.cfg.HolderID)
+			// Under the agent's fact lock, ordered against an older socket's
+			// close: that close clears online only while no socket is
+			// registered, so its clear can never land after this set.
+			fl := s.factLock(tenant + "|" + sip)
+			fl.Lock()
+			s.writeFact(func(ctx context.Context) { facts.SetOnline(ctx, tenant, sip, s.cfg.HolderID) })
+			fl.Unlock()
 			// A presence socket can reconnect mid-call (network blip, token
 			// refresh) or mid-wrap-up: the dashboard keeps showing that.
 			if s.agentOnCall(tenant, sip) {
@@ -410,7 +446,7 @@ func (s *Server) handleAgentPresence(c *conn, tenant, sip string, standby bool) 
 					owner := s.agents[tenant][sip] == c
 					s.mu.Unlock()
 					if owner {
-						facts.SetOnline(context.Background(), tenant, sip, s.cfg.HolderID)
+						s.writeFact(func(ctx context.Context) { facts.SetOnline(ctx, tenant, sip, s.cfg.HolderID) })
 					}
 				}
 			}
@@ -423,8 +459,25 @@ func (s *Server) handleAgentPresence(c *conn, tenant, sip string, standby bool) 
 			if superseded {
 				return
 			}
-			facts.ClearOnline(context.Background(), tenant, sip, s.cfg.HolderID)
-			s.publishPresence(tenant, sip, presence.StatusOffline, time.Time{})
+			if s.onlineClearHook != nil {
+				s.onlineClearHook()
+			}
+			// A new socket may have registered since this one left the
+			// registry: it owns the agent now, and the online fact (same
+			// holder ID) is its. Deciding that and clearing under the fact
+			// lock its SetOnline takes keeps the two ordered.
+			fl := s.factLock(tenant + "|" + sip)
+			fl.Lock()
+			s.mu.Lock()
+			taken := s.agents[tenant][sip] != nil
+			s.mu.Unlock()
+			if !taken {
+				s.writeFact(func(ctx context.Context) { facts.ClearOnline(ctx, tenant, sip, s.cfg.HolderID) })
+			}
+			fl.Unlock()
+			if !taken {
+				s.publishPresence(tenant, sip, presence.StatusOffline, time.Time{})
+			}
 		}()
 	}
 
