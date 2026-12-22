@@ -68,14 +68,35 @@ State falls into three classes. The design hinges on classifying each correctly.
 ### Class B — Coordination / lookup state (SHOULD be externalized)
 | State | Where today | Durable? |
 |---|---|---|
-| Agent presence (online/on_call) | Redis (TTL keys) | ✅ already Redis |
+| Agent state: online, on a call, in wrap-up (see below) | Redis (TTL keys) | ✅ already Redis |
 | Single-use token jti | Redis `SetNX` | ✅ already Redis |
 | Queue depth | Redis (orchestrator writes) | ✅ ephemeral, fine |
 | CDR "in progress" (which calls are live) | gateway `callcdr` in-memory + `calls.status='answered'` | ⚠️ row is durable but no liveness link |
-| on_call counter, pending rings | gateway in-memory | ❌ (derivable; acceptable) |
+| pending rings, wrap-up timers | gateway in-memory | ❌ (derivable; acceptable) |
 
 → **The consistency-critical ones (presence, masking, CDR liveness) must live in
 Redis/Postgres so the system view is correct across restarts and nodes.**
+
+#### Agent state in Redis
+
+What decides whether an agent can be rung is three separate facts, each written only by the process that owns it:
+
+| Fact | Key | Written by | Lifetime |
+|---|---|---|---|
+| Online | `presence:online:<tenant>:<agent>` | the process holding the agent's presence socket | 30 s, refreshed every 10 s |
+| On a call | `presence:oncall:<tenant>:<agent>`, a sorted set with one entry per gateway holding a leg | each gateway, its own entry only | each entry 30 s after its last refresh, refreshed every 10 s |
+| In wrap-up | `presence:wrapup:<tenant>:<agent>` | the gateway that ended the call | the wrap-up time plus 10 s |
+
+The status the console shows is derived from them: on a call if any entry in the on-call set is unexpired (even with no presence socket), otherwise offline if there is no online key, otherwise in wrap-up if there is a wrap-up key, otherwise online. The wrap-up key is written before the on-call entry is cleared, so there is no moment when an agent looks free between the two.
+
+The gateway rings an agent only when all of these hold: online, not on a call, not in wrap-up, not Away, not reserved by another ring in progress, and the agent's presence socket is on this gateway. The gateway also keeps its own record of the legs and wrap-ups it holds and checks it as a second guard. Reads on the ring path are bounded at 500 ms.
+
+- **Redis unreachable:** a fact that cannot be read means the agent is not rung, so nobody is rung until Redis is back. Writes are best-effort with the same 500 ms bound and are re-asserted every 10 s, so the facts reappear by themselves.
+- **Away:** read from the cache, then from the database. If neither answers, the agent is not rung. A gateway started without its database connection has no Away lookup, so it does not ring an agent whose Away flag is not cached, although the console shows that agent as online.
+- **Wrap-up across a restart:** a wrap-up outlives a gateway restart. The agent stays in wrap-up for the remaining time plus 10 s.
+- **Without Redis:** a process that runs the gateway role keeps the same facts in memory, so the console's online badge works without Redis. An api-only process without Redis cannot read them.
+- **Clock:** on-call entries expire by wall-clock time, so keep the servers' clocks within a few seconds of each other.
+- **Still one gateway:** a ring is delivered only by the gateway holding the agent's presence socket, so these shared facts do not yet make a second gateway usable.
 
 ### Class C — Durable record (already correct)
 Postgres (`calls`/CDR, tenants, agents, flows, numbers), finished recordings
