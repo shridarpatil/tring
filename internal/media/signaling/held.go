@@ -11,22 +11,33 @@ import "github.com/shridarpatil/tring/internal/media/room"
 // socket for it can be relayed here before the next heartbeat lists it.
 type RoomHolder interface{ Hold(room string) }
 
-// HeldRooms lists every room this gateway holds: rooms with participants and
-// rooms that so far exist only as a ring invite.
+// HeldRooms lists every room this gateway holds: rooms with participants,
+// rooms that so far exist only as a ring invite, and rooms with a live phone
+// leg (an SFU port) and nobody else, such as a caller in IVR, queued or on
+// hold, or the customer leg of a connect or campaign call. A supervisor
+// joining any of those must be relayed here.
 func (s *Server) HeldRooms() []string {
 	ids := s.rooms.IDs()
-	seen := make(map[room.RoomID]bool, len(ids))
-	out := make([]string, 0, len(ids))
-	for _, id := range ids {
-		seen[id] = true
-		out = append(out, string(id))
-	}
-	s.mu.Lock()
-	for id := range s.invites {
+	// The SFU's port table is the one record of live phone legs; read it
+	// before s.mu so its lock is never taken under ours.
+	ports := s.sfu.Ports()
+	seen := make(map[room.RoomID]bool, len(ids)+len(ports))
+	out := make([]string, 0, len(ids)+len(ports))
+	add := func(id room.RoomID) {
 		if !seen[id] {
 			seen[id] = true
 			out = append(out, string(id))
 		}
+	}
+	for _, id := range ids {
+		add(id)
+	}
+	for id := range ports {
+		add(id)
+	}
+	s.mu.Lock()
+	for id := range s.invites {
+		add(id)
 	}
 	s.mu.Unlock()
 	return out

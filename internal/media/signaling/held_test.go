@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/pion/rtp"
 
 	"github.com/shridarpatil/tring/internal/media/ivrdrive"
 	"github.com/shridarpatil/tring/internal/media/room"
@@ -153,5 +154,47 @@ func TestNilRoomHolder(t *testing.T) {
 	ringOne(t, s, rid, "alice")
 	if m := awaitIncoming(t, got); m.Room != "pstn-y" {
 		t.Fatalf("incoming room = %q, want pstn-y", m.Room)
+	}
+}
+
+// A phone call with no participant and no ring (the caller in IVR, queued or
+// on hold) exists only as an SFU port, and is held until the call ends.
+func TestHeldRoomsListsPortOnlyRooms(t *testing.T) {
+	t.Parallel()
+	s := newOutboundServer(t, nil, nil)
+	tenant := uuid.NewString()
+	rid := room.RoomID(tenant + "/pstn-port")
+	src := &fakeOutboundSource{id: "call-port", stop: make(chan struct{})}
+	t.Cleanup(func() { _ = src.Close() })
+	if err := s.sfu.AttachPort(rid, src, room.Opus, func(*rtp.Packet) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	pstnRoom(s, &hangupPlug{hangups: make(chan room.CallID, 1)}, rid, "call-port")
+
+	if held := s.HeldRooms(); !slices.Equal(held, []string{string(rid)}) {
+		t.Fatalf("HeldRooms = %v, want [%s]", held, rid)
+	}
+
+	s.endPstnRoom(rid)
+	if held := s.HeldRooms(); slices.Contains(held, string(rid)) {
+		t.Fatalf("HeldRooms = %v after the call ended", held)
+	}
+}
+
+// A room with both a participant and a port is listed once.
+func TestHeldRoomsListsEachRoomOnce(t *testing.T) {
+	t.Parallel()
+	s := newOutboundServer(t, nil, nil)
+	rid := room.RoomID(uuid.NewString() + "/both")
+	src := &fakeOutboundSource{id: "call-both", stop: make(chan struct{})}
+	t.Cleanup(func() { _ = src.Close() })
+	if err := s.sfu.AttachPort(rid, src, room.Opus, func(*rtp.Packet) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.rooms.Join(rid, "alice"); err != nil {
+		t.Fatalf("join: %v", err)
+	}
+	if held := s.HeldRooms(); !slices.Equal(held, []string{string(rid)}) {
+		t.Fatalf("HeldRooms = %v, want [%s] once", held, rid)
 	}
 }
