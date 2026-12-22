@@ -20,14 +20,16 @@ import (
 )
 
 // factWriter is the presence facts this server writes (*presence.Store). Each
-// write is best-effort: a failed one heals at the next refresh.
+// write is best-effort: a failed set heals at the next refresh, which
+// re-asserts it, and a failed on-call or wrap-up clear is retried there too
+// (pendingClear), so the clears report their error.
 type factWriter interface {
 	SetOnline(ctx context.Context, tenant, sip, holder string)
-	ClearOnline(ctx context.Context, tenant, sip, holder string)
+	ClearOnline(ctx context.Context, tenant, sip, holder string) error
 	SetOnCall(ctx context.Context, tenant, sip, holder string)
-	ClearOnCall(ctx context.Context, tenant, sip, holder string)
+	ClearOnCall(ctx context.Context, tenant, sip, holder string) error
 	SetWrapUp(ctx context.Context, tenant, sip, callID string, ttl time.Duration)
-	ClearWrapUp(ctx context.Context, tenant, sip, callID string)
+	ClearWrapUp(ctx context.Context, tenant, sip, callID string) error
 }
 
 // presenceFacts returns where the presence facts are written.
@@ -56,6 +58,54 @@ func (s *Server) writeFact(write func(ctx context.Context)) (timedOut bool) {
 	defer cancel()
 	write(ctx)
 	return ctx.Err() != nil
+}
+
+// pendingClear names a fact clear that did not land: the agent ("tenant|sip")
+// and, for a wrap-up, its call (uuid.Nil for this gateway's on-call entry; a
+// wrap-up always has a call row). Once its writer's local entry is gone nothing
+// else would clear the fact, so refreshFacts retries it until it lands or the
+// fact lapses by itself, whichever is first.
+type pendingClear struct {
+	agent  string
+	callID uuid.UUID
+}
+
+// clearFact runs one fact clear through writeFact and reports whether it is
+// known to have landed: an error or a timeout means maybe not. Clears are
+// idempotent, so retrying one that did land is harmless. stalled is the
+// timeout alone.
+func (s *Server) clearFact(clear func(ctx context.Context) error) (landed, stalled bool) {
+	var err error
+	stalled = s.writeFact(func(ctx context.Context) { err = clear(ctx) })
+	return err == nil && !stalled, stalled
+}
+
+// noteClear records the outcome of clear pc: a clear that landed drops any
+// earlier failure of the same clear; one that did not is kept for the refresh
+// until lapses, when the fact expires on its own. The caller holds pc's fact
+// lock (so no newer set for the agent can slip in between), not s.mu.
+func (s *Server) noteClear(pc pendingClear, landed bool, lapses time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if landed {
+		delete(s.clears, pc)
+		return
+	}
+	if s.clears == nil {
+		s.clears = map[pendingClear]time.Time{}
+	}
+	s.clears[pc] = lapses
+}
+
+// clearOnCall removes this gateway's on-call entry for the agent and keeps the
+// clear for a retry when it did not land. The entry lapses presence.TTL after
+// its last write, and none comes after this (a new leg's write drops the
+// retry: refreshFacts), so that is as long as a retry can matter. The caller
+// holds the agent's fact lock.
+func (s *Server) clearOnCall(tenant, sip string) {
+	facts := s.presenceFacts()
+	landed, _ := s.clearFact(func(ctx context.Context) error { return facts.ClearOnCall(ctx, tenant, sip, s.cfg.HolderID) })
+	s.noteClear(pendingClear{agent: tenant + "|" + sip}, landed, time.Now().Add(presence.TTL))
 }
 
 // factLockStripes is how many locks the agents' fact writes are spread over.
@@ -116,8 +166,7 @@ func (s *Server) endAgentLeg(pid room.ParticipantID, tenant, sip string) {
 		s.publishPresence(tenant, sip, presence.StatusOnCall, time.Time{})
 		return
 	}
-	facts := s.presenceFacts()
-	s.writeFact(func(ctx context.Context) { facts.ClearOnCall(ctx, tenant, sip, s.cfg.HolderID) })
+	s.clearOnCall(tenant, sip)
 	fl.Unlock()
 	if wrapping {
 		s.publishPresence(tenant, sip, presence.StatusWrapUp, time.Time{})
@@ -128,7 +177,8 @@ func (s *Server) endAgentLeg(pid room.ParticipantID, tenant, sip string) {
 
 // RunPresenceRefresh re-asserts, every presence.RefreshInterval until ctx
 // ends, the facts this gateway owns: its on-call entry for every agent it
-// holds a leg for, and every wrap-up it is running. Each fact write is
+// holds a leg for, and every wrap-up it is running; and it retries the on-call
+// and wrap-up clears that did not land (retryClears). Each fact write is
 // best-effort, so one that failed heals within an interval; and the on-call
 // entry lapses without it.
 func (s *Server) RunPresenceRefresh(ctx context.Context) {
@@ -153,7 +203,7 @@ func (s *Server) RunPresenceRefresh(ctx context.Context) {
 // call or wrap-up that ended since the snapshot is not written back. A write
 // that times out ends the pass: the store is stalled, and walking on would
 // hold one lock stripe after another for a timeout each. The next tick
-// retries.
+// retries. The failed clears are retried last.
 func (s *Server) refreshFacts() {
 	type wrapping struct {
 		k string
@@ -201,6 +251,63 @@ func (s *Server) refreshFacts() {
 			stalled = s.writeFact(func(ctx context.Context) {
 				facts.SetWrapUp(ctx, tenant, sip, x.w.callID.String(), left+wrapUpFactSlack)
 			})
+		}
+		fl.Unlock()
+		if stalled {
+			return
+		}
+	}
+	s.retryClears()
+}
+
+// retryClears is the part of a refresh pass that re-issues the on-call and
+// wrap-up clears that did not land (pendingClear). Each one is re-checked under
+// the agent's fact lock first: a retry whose fact lapsed by itself is dropped,
+// and so is one whose fact this gateway has legitimately set again since: an
+// on-call clear while it holds a leg for the agent, a wrap-up clear while it
+// runs a wrap-up for them (for another call the compare-on-call clear would be
+// a no-op anyway; for the same call, a rejoined call wrapped up again, it would
+// end a live wrap-up). The new leg or wrap-up clears the fact itself when it
+// ends. Like the sets above, a timed-out clear ends the pass.
+func (s *Server) retryClears() {
+	s.mu.Lock()
+	pending := make([]pendingClear, 0, len(s.clears))
+	for pc := range s.clears {
+		pending = append(pending, pc)
+	}
+	s.mu.Unlock()
+
+	facts := s.presenceFacts()
+	for _, pc := range pending {
+		tenant, sip, _ := strings.Cut(pc.agent, "|")
+		fl := s.factLock(pc.agent)
+		fl.Lock()
+		s.mu.Lock()
+		lapses, due := s.clears[pc] // gone: a newer clear of the same fact landed
+		if due {
+			setAgain := s.legCountLocked(tenant, sip) > 0
+			if pc.callID != uuid.Nil {
+				setAgain = s.wrapUps[pc.agent] != nil
+			}
+			if setAgain || !time.Now().Before(lapses) {
+				delete(s.clears, pc)
+				due = false
+			}
+		}
+		s.mu.Unlock()
+		stalled := false
+		if due {
+			var landed bool
+			if pc.callID == uuid.Nil {
+				landed, stalled = s.clearFact(func(ctx context.Context) error {
+					return facts.ClearOnCall(ctx, tenant, sip, s.cfg.HolderID)
+				})
+			} else {
+				landed, stalled = s.clearFact(func(ctx context.Context) error {
+					return facts.ClearWrapUp(ctx, tenant, sip, pc.callID.String())
+				})
+			}
+			s.noteClear(pc, landed, lapses)
 		}
 		fl.Unlock()
 		if stalled {
@@ -502,7 +609,10 @@ func (s *Server) handleAgentPresence(c *conn, tenant, sip string, standby bool) 
 			taken := s.agents[tenant][sip] != nil
 			s.mu.Unlock()
 			if !taken {
-				s.writeFact(func(ctx context.Context) { facts.ClearOnline(ctx, tenant, sip, s.cfg.HolderID) })
+				// Not retried when it fails: the online fact lapses in
+				// presence.TTL without its refresh, and no gateway rings an
+				// agent whose presence socket it does not hold.
+				s.writeFact(func(ctx context.Context) { _ = facts.ClearOnline(ctx, tenant, sip, s.cfg.HolderID) })
 			}
 			fl.Unlock()
 			if !taken {

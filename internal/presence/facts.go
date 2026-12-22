@@ -28,12 +28,15 @@ func (s *Store) SetOnline(ctx context.Context, tenant, sip, holder string) {
 }
 
 // ClearOnline removes the online fact only if holder still holds it, so an
-// older socket closing never logs out the agent a newer one took over.
-func (s *Store) ClearOnline(ctx context.Context, tenant, sip, holder string) {
+// older socket closing never logs out the agent a newer one took over. It
+// returns an error only when the store could not be asked: another holder's
+// value, or none, is not a failure.
+func (s *Store) ClearOnline(ctx context.Context, tenant, sip, holder string) error {
 	if !s.Enabled() {
-		return
+		return nil
 	}
-	_, _ = s.b.compareDelete(ctx, onlineKey(tenant, sip), holder)
+	_, err := s.b.compareDelete(ctx, onlineKey(tenant, sip), holder)
+	return err
 }
 
 // SetOnCall adds or refreshes holder's entry in the agent's on-call set; it
@@ -50,12 +53,14 @@ func (s *Store) SetOnCall(ctx context.Context, tenant, sip, holder string) {
 }
 
 // ClearOnCall removes holder's entry only. The agent stays on a call while
-// another gateway's entry is live.
-func (s *Store) ClearOnCall(ctx context.Context, tenant, sip, holder string) {
+// another gateway's entry is live. It returns the store's error, so the
+// caller can retry a clear that did not land (removing an absent entry is
+// not a failure).
+func (s *Store) ClearOnCall(ctx context.Context, tenant, sip, holder string) error {
 	if !s.Enabled() {
-		return
+		return nil
 	}
-	_ = s.b.zrem(ctx, onCallKey(tenant, sip), holder, s.now().UnixMilli())
+	return s.b.zrem(ctx, onCallKey(tenant, sip), holder, s.now().UnixMilli())
 }
 
 // SetWrapUp records that the agent is in wrap-up after callID until ttl
@@ -70,12 +75,15 @@ func (s *Store) SetWrapUp(ctx context.Context, tenant, sip, callID string, ttl t
 }
 
 // ClearWrapUp ends the wrap-up only if it is still for callID, so a late clear
-// for an earlier call never cuts short a newer one.
-func (s *Store) ClearWrapUp(ctx context.Context, tenant, sip, callID string) {
+// for an earlier call never cuts short a newer one. It returns an error only
+// when the store could not be asked: a wrap-up for another call, or none, is
+// not a failure, so a caller retrying until success never fights a newer one.
+func (s *Store) ClearWrapUp(ctx context.Context, tenant, sip, callID string) error {
 	if !s.Enabled() {
-		return
+		return nil
 	}
-	_, _ = s.b.compareDelete(ctx, wrapUpKey(tenant, sip), callID)
+	_, err := s.b.compareDelete(ctx, wrapUpKey(tenant, sip), callID)
+	return err
 }
 
 // agentFacts is what the store knows about one agent.

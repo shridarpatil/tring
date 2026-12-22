@@ -48,6 +48,9 @@ func TestOptionsSetsAddrAndPassword(t *testing.T) {
 	if o.Password != "s3cret-pass" {
 		t.Error("Password not set from argument")
 	}
+	if !o.ContextTimeoutEnabled {
+		t.Error("ContextTimeoutEnabled off: a context deadline would not bound a stalled command")
+	}
 	if o := Options("127.0.0.1:6379", ""); o.Password != "" {
 		t.Error("empty password should yield no auth, got a non-empty Password")
 	}

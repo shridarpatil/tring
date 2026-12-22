@@ -36,8 +36,16 @@ type Cache struct {
 // optional password (Redis AUTH / requirepass; empty = no auth). Every Redis
 // client in the app is built from this so connection settings can't drift
 // between call sites.
+//
+// ContextTimeoutEnabled makes a command's context deadline bound its socket
+// reads and writes. Without it go-redis ignores the deadline once a command
+// is on the wire and waits out its own 3 s read timeout on a Redis that stops
+// answering, so the gateway's 500 ms presence writes and ring reads would each
+// block about 3 s. The client's own timeouts still apply to calls with no
+// deadline (or a later one), and blocking pops still get their block time plus
+// 10 s: none of their callers passes a deadline.
 func Options(addr, password string) *redis.Options {
-	return &redis.Options{Addr: addr, Password: password}
+	return &redis.Options{Addr: addr, Password: password, ContextTimeoutEnabled: true}
 }
 
 // New dials Redis at addr (host:port), authenticating with password when

@@ -294,6 +294,7 @@ type Server struct {
 	dialing      map[room.RoomID]bool                                 // rooms with an agent-initiated outbound call in progress (outbound.go)
 	agentDials   map[string]int                                       // "tenant|sip" → that agent's outbound calls in progress
 	wrapUps      map[string]*wrapUp                                   // "tenant|sip" → agent in after-call wrap-up run by this gateway: its timer and form (wrapup.go); rings read the shared fact
+	clears       map[pendingClear]time.Time                           // fact clears that failed → when the fact lapses by itself; refreshFacts retries them (agents.go)
 	pulled       pulls                                                // queued calls pulled, awaiting their INVITE (inbound.go)
 
 	draining  atomic.Bool  // shutting down: no new calls (drain.go)

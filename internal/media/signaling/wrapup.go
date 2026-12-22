@@ -132,7 +132,7 @@ func (s *Server) startWrapUp(pid room.ParticipantID, leg agentLeg, d time.Durati
 	s.writeFact(func(ctx context.Context) {
 		facts.SetWrapUp(ctx, leg.tenant, leg.sip, w.callID.String(), d+wrapUpFactSlack)
 	})
-	s.writeFact(func(ctx context.Context) { facts.ClearOnCall(ctx, leg.tenant, leg.sip, s.cfg.HolderID) })
+	s.clearOnCall(leg.tenant, leg.sip)
 	fl.Unlock()
 
 	tid, _ := uuid.Parse(leg.tenant) // valid: wrapUpSettings parsed it
@@ -207,8 +207,14 @@ func (s *Server) finishWrapUp(tenant, sip string, callID uuid.UUID, w *wrapUp, t
 	busy := s.legCountLocked(tenant, sip) > 0
 	s.mu.Unlock()
 	// Cleared whether or not the agent is still connected: the fact is the
-	// call's, not the socket's.
-	s.writeFact(func(ctx context.Context) { s.presenceFacts().ClearWrapUp(ctx, tenant, sip, callID.String()) })
+	// call's, not the socket's. A clear that does not land is retried by the
+	// refresh; without that, an early save would leave the agent unringable,
+	// with no form to end it, until the fact expires at the timer's end + slack.
+	facts := s.presenceFacts()
+	landed, _ := s.clearFact(func(ctx context.Context) error { return facts.ClearWrapUp(ctx, tenant, sip, callID.String()) })
+	// The key's TTL counts from its last write, which may have landed up to a
+	// write timeout after endsAt was fixed: retry that much longer.
+	s.noteClear(pendingClear{agent: k, callID: callID}, landed, cur.endsAt.Add(wrapUpFactSlack+factWriteTimeout))
 	fl.Unlock()
 	// Wait out startWrapUp showing this wrap-up, if it is mid-way: its
 	// wrap_up event and form must land before this ends them.

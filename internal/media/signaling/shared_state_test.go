@@ -308,19 +308,19 @@ func TestStoreUnavailableRingsNobody(t *testing.T) {
 	}
 }
 
-// slowReads delays every Ringable read, as a Redis under load does, and
-// closes entered on the first one.
+// slowReads holds every Ringable read until release is closed (or its context
+// ends), as a Redis under load does, and closes entered on the first one.
 type slowReads struct {
 	*presence.Store
-	delay   time.Duration
 	once    sync.Once
 	entered chan struct{}
+	release chan struct{}
 }
 
 func (r *slowReads) Ringable(ctx context.Context, tenant string, sips []string) (map[string]bool, bool) {
 	r.once.Do(func() { close(r.entered) })
 	select {
-	case <-time.After(r.delay):
+	case <-r.release:
 	case <-ctx.Done():
 		return nil, false
 	}
@@ -328,13 +328,16 @@ func (r *slowReads) Ringable(ctx context.Context, tenant string, sips []string) 
 }
 
 // A ring waiting on a slow store holds no lock other work needs: an agent
-// registers on the same gateway meanwhile without waiting for it.
+// registers on the same gateway while the ring's read is still waiting. The
+// read is held until the registration is done, so the order is checked, not a
+// time a loaded runner might miss.
 func TestSlowStoreDoesNotHoldTheServerLock(t *testing.T) {
 	t.Parallel()
 	e := twoServers(t)
 	e.agentOnA("alice")
-	slow := &slowReads{Store: e.store, delay: 300 * time.Millisecond, entered: make(chan struct{})}
+	slow := &slowReads{Store: e.store, entered: make(chan struct{}), release: make(chan struct{})}
 	e.a.reads = slow
+	e.a.ringTimeout = time.Minute // only the release ends the read
 
 	ringDone := make(chan struct{})
 	go func() {
@@ -343,20 +346,22 @@ func TestSlowStoreDoesNotHoldTheServerLock(t *testing.T) {
 	}()
 	select {
 	case <-slow.entered:
-	case <-time.After(2 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("the ring never read the store")
 	}
 
 	srv, cli := net.Pipe()
 	t.Cleanup(func() { _ = cli.Close() })
-	t0 := time.Now()
 	go e.a.handleAgentPresence(&conn{Conn: srv}, e.tenant, "bob", false)
 	if m := readMsg(t, cli); m.Type != msgReady {
 		t.Fatalf("first message = %+v, want ready", m)
 	}
-	if d := time.Since(t0); d > 100*time.Millisecond {
-		t.Fatalf("registering took %v while a ring read the store", d)
+	select {
+	case <-ringDone:
+		t.Fatal("the ring finished before its read was released")
+	default:
 	}
+	close(slow.release)
 	<-ringDone
 }
 

@@ -2,6 +2,7 @@ package presence
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -107,9 +108,15 @@ func TestOnCallOnlyWriterClears(t *testing.T) {
 		t.Cleanup(func() { forgetAll(e, []string{"1001"}) })
 		e.s.SetOnline(ctx, e.tenant, "1001", "gw-a")
 		e.s.SetOnCall(ctx, e.tenant, "1001", "gw-a")
-		e.s.ClearOnCall(ctx, e.tenant, "1001", "gw-b")
+		// Another holder's entry left alone is not a failure: a caller
+		// retrying until success must not retry it forever.
+		if err := e.s.ClearOnCall(ctx, e.tenant, "1001", "gw-b"); err != nil {
+			t.Fatalf("ClearOnCall of an absent entry = %v, want nil", err)
+		}
 		wantFacts(t, e, "1001", StatusOnCall)
-		e.s.ClearOnCall(ctx, e.tenant, "1001", "gw-a")
+		if err := e.s.ClearOnCall(ctx, e.tenant, "1001", "gw-a"); err != nil {
+			t.Fatalf("ClearOnCall = %v, want nil", err)
+		}
 		wantFacts(t, e, "1001", StatusOnline)
 	})
 }
@@ -181,7 +188,9 @@ func TestOnlineNewestHolderWins(t *testing.T) {
 		t.Cleanup(func() { forgetAll(e, []string{"1001"}) })
 		e.s.SetOnline(ctx, e.tenant, "1001", "gw-a")
 		e.s.SetOnline(ctx, e.tenant, "1001", "gw-b")
-		e.s.ClearOnline(ctx, e.tenant, "1001", "gw-a")
+		if err := e.s.ClearOnline(ctx, e.tenant, "1001", "gw-a"); err != nil {
+			t.Fatalf("ClearOnline of another holder's fact = %v, want nil", err)
+		}
 		wantFacts(t, e, "1001", StatusOnline)
 		e.s.ClearOnline(ctx, e.tenant, "1001", "gw-b")
 		wantFacts(t, e, "1001", StatusOffline)
@@ -194,7 +203,9 @@ func TestWrapUpClearedOnlyForItsCall(t *testing.T) {
 		t.Cleanup(func() { forgetAll(e, []string{"1001"}) })
 		e.s.SetOnline(ctx, e.tenant, "1001", "gw-a")
 		e.s.SetWrapUp(ctx, e.tenant, "1001", "call-1", time.Minute)
-		e.s.ClearWrapUp(ctx, e.tenant, "1001", "call-2")
+		if err := e.s.ClearWrapUp(ctx, e.tenant, "1001", "call-2"); err != nil {
+			t.Fatalf("ClearWrapUp of another call's wrap-up = %v, want nil", err)
+		}
 		wantFacts(t, e, "1001", StatusWrapUp)
 
 		// A newer call's wrap-up replaces the first; the first's clear is stale.
@@ -294,11 +305,19 @@ func TestDisabledStore(t *testing.T) {
 	for name, s := range map[string]*Store{"nil store": nil, "nil cache": New(nil)} {
 		t.Run(name, func(t *testing.T) {
 			s.SetOnline(ctx, "t1", "1001", "gw-a")
-			s.ClearOnline(ctx, "t1", "1001", "gw-a")
 			s.SetOnCall(ctx, "t1", "1001", "gw-a")
-			s.ClearOnCall(ctx, "t1", "1001", "gw-a")
 			s.SetWrapUp(ctx, "t1", "1001", "call-1", time.Minute)
-			s.ClearWrapUp(ctx, "t1", "1001", "call-1")
+			// Nothing to clear is not a failure: no retry for a store that
+			// is off.
+			for name, err := range map[string]error{
+				"ClearOnline": s.ClearOnline(ctx, "t1", "1001", "gw-a"),
+				"ClearOnCall": s.ClearOnCall(ctx, "t1", "1001", "gw-a"),
+				"ClearWrapUp": s.ClearWrapUp(ctx, "t1", "1001", "call-1"),
+			} {
+				if err != nil {
+					t.Errorf("%s on a disabled store = %v, want nil", name, err)
+				}
+			}
 			if m, ok := s.Ringable(ctx, "t1", []string{"1001"}); ok || m["1001"] {
 				t.Errorf("Ringable = %v, %v; want ok=false", m, ok)
 			}
@@ -429,5 +448,32 @@ func wantFacts(t *testing.T, e *factsEnv, sip, want string) {
 func forgetAll(e *factsEnv, sips []string) {
 	for _, sip := range sips {
 		e.s.Forget(context.Background(), e.tenant, sip)
+	}
+}
+
+// failingBackend is the in-process store with every compare-and-delete and
+// set removal failing, as an unreachable Redis does.
+type failingBackend struct{ *memBackend }
+
+var errDown = errors.New("redis: connection refused")
+
+func (failingBackend) compareDelete(context.Context, string, string) (bool, error) {
+	return false, errDown
+}
+
+func (failingBackend) zrem(context.Context, string, string, int64) error { return errDown }
+
+// A clear the store could not make reports it, so the gateway can retry it.
+func TestClearsReportAStoreFailure(t *testing.T) {
+	ctx := context.Background()
+	s := &Store{b: failingBackend{newMemBackend(time.Now)}, now: time.Now, onCallTTL: TTL}
+	if err := s.ClearOnline(ctx, "t1", "1001", "gw-a"); !errors.Is(err, errDown) {
+		t.Errorf("ClearOnline = %v, want the store's error", err)
+	}
+	if err := s.ClearOnCall(ctx, "t1", "1001", "gw-a"); !errors.Is(err, errDown) {
+		t.Errorf("ClearOnCall = %v, want the store's error", err)
+	}
+	if err := s.ClearWrapUp(ctx, "t1", "1001", "call-1"); !errors.Is(err, errDown) {
+		t.Errorf("ClearWrapUp = %v, want the store's error", err)
 	}
 }

@@ -3,6 +3,7 @@ package signaling
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net"
 	"sync"
@@ -43,9 +44,10 @@ func (r *factRecorder) SetOnline(ctx context.Context, tenant, sip, holder string
 	r.record(ctx, "SetOnline", tenant, sip)
 }
 
-func (r *factRecorder) ClearOnline(ctx context.Context, tenant, sip, holder string) {
-	r.Store.ClearOnline(ctx, tenant, sip, holder)
+func (r *factRecorder) ClearOnline(ctx context.Context, tenant, sip, holder string) error {
+	err := r.Store.ClearOnline(ctx, tenant, sip, holder)
 	r.record(ctx, "ClearOnline", tenant, sip)
+	return err
 }
 
 func (r *factRecorder) SetOnCall(ctx context.Context, tenant, sip, holder string) {
@@ -53,9 +55,10 @@ func (r *factRecorder) SetOnCall(ctx context.Context, tenant, sip, holder string
 	r.record(ctx, "SetOnCall", tenant, sip)
 }
 
-func (r *factRecorder) ClearOnCall(ctx context.Context, tenant, sip, holder string) {
-	r.Store.ClearOnCall(ctx, tenant, sip, holder)
+func (r *factRecorder) ClearOnCall(ctx context.Context, tenant, sip, holder string) error {
+	err := r.Store.ClearOnCall(ctx, tenant, sip, holder)
 	r.record(ctx, "ClearOnCall", tenant, sip)
+	return err
 }
 
 func (r *factRecorder) SetWrapUp(ctx context.Context, tenant, sip, callID string, ttl time.Duration) {
@@ -63,9 +66,10 @@ func (r *factRecorder) SetWrapUp(ctx context.Context, tenant, sip, callID string
 	r.record(ctx, "SetWrapUp", tenant, sip)
 }
 
-func (r *factRecorder) ClearWrapUp(ctx context.Context, tenant, sip, callID string) {
-	r.Store.ClearWrapUp(ctx, tenant, sip, callID)
+func (r *factRecorder) ClearWrapUp(ctx context.Context, tenant, sip, callID string) error {
+	err := r.Store.ClearWrapUp(ctx, tenant, sip, callID)
 	r.record(ctx, "ClearWrapUp", tenant, sip)
+	return err
 }
 
 func (r *factRecorder) log() []factWrite {
@@ -429,21 +433,36 @@ func TestStatusOnCallWithoutPresenceSocket(t *testing.T) {
 }
 
 // stallingFacts is a store whose writes for stalled agents block until their
-// context ends, as a blackholed Redis does.
+// context ends, as a blackholed Redis does. It counts the writes that stalled
+// and, when entered is set, closes it as the first one starts.
 type stallingFacts struct {
 	*presence.Store
 	mu      sync.Mutex
 	stalled map[string]bool // sip → writes block; "*" stalls every agent
+	stalls  int
+	entered chan struct{}
 }
 
 func (f *stallingFacts) stall(ctx context.Context, sip string) bool {
 	f.mu.Lock()
 	st := f.stalled[sip] || f.stalled["*"]
+	if st {
+		f.stalls++
+		if f.entered != nil && f.stalls == 1 {
+			close(f.entered)
+		}
+	}
 	f.mu.Unlock()
 	if st {
 		<-ctx.Done()
 	}
 	return st
+}
+
+func (f *stallingFacts) stallCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.stalls
 }
 
 func (f *stallingFacts) set(sip string, on bool) {
@@ -458,10 +477,11 @@ func (f *stallingFacts) SetOnline(ctx context.Context, tenant, sip, holder strin
 	}
 }
 
-func (f *stallingFacts) ClearOnline(ctx context.Context, tenant, sip, holder string) {
-	if !f.stall(ctx, sip) {
-		f.Store.ClearOnline(ctx, tenant, sip, holder)
+func (f *stallingFacts) ClearOnline(ctx context.Context, tenant, sip, holder string) error {
+	if f.stall(ctx, sip) {
+		return ctx.Err()
 	}
+	return f.Store.ClearOnline(ctx, tenant, sip, holder)
 }
 
 func (f *stallingFacts) SetOnCall(ctx context.Context, tenant, sip, holder string) {
@@ -470,10 +490,11 @@ func (f *stallingFacts) SetOnCall(ctx context.Context, tenant, sip, holder strin
 	}
 }
 
-func (f *stallingFacts) ClearOnCall(ctx context.Context, tenant, sip, holder string) {
-	if !f.stall(ctx, sip) {
-		f.Store.ClearOnCall(ctx, tenant, sip, holder)
+func (f *stallingFacts) ClearOnCall(ctx context.Context, tenant, sip, holder string) error {
+	if f.stall(ctx, sip) {
+		return ctx.Err()
 	}
+	return f.Store.ClearOnCall(ctx, tenant, sip, holder)
 }
 
 func (f *stallingFacts) SetWrapUp(ctx context.Context, tenant, sip, callID string, ttl time.Duration) {
@@ -482,10 +503,11 @@ func (f *stallingFacts) SetWrapUp(ctx context.Context, tenant, sip, callID strin
 	}
 }
 
-func (f *stallingFacts) ClearWrapUp(ctx context.Context, tenant, sip, callID string) {
-	if !f.stall(ctx, sip) {
-		f.Store.ClearWrapUp(ctx, tenant, sip, callID)
+func (f *stallingFacts) ClearWrapUp(ctx context.Context, tenant, sip, callID string) error {
+	if f.stall(ctx, sip) {
+		return ctx.Err()
 	}
+	return f.Store.ClearWrapUp(ctx, tenant, sip, callID)
 }
 
 // otherStripe returns a sip whose fact lock differs from sip's.
@@ -498,40 +520,40 @@ func otherStripe(s *Server, tenant, sip string) string {
 	}
 }
 
-// A stalled store write costs its own call path about one fact timeout, and
-// an agent on another lock stripe is not held up meanwhile.
+// A stalled store write costs its own call path one fact timeout, and an
+// agent on another lock stripe is not held up meanwhile: bob's leg starts and
+// is written while alice's write is still stalled. Checked by order, with a
+// generous timeout, not by milliseconds a loaded runner might miss.
 func TestStalledFactWriteIsBounded(t *testing.T) {
 	t.Parallel()
 	e := newFactsEnv(t)
-	sf := &stallingFacts{Store: e.store, stalled: map[string]bool{"alice": true}}
+	sf := &stallingFacts{Store: e.store, stalled: map[string]bool{"alice": true}, entered: make(chan struct{})}
 	e.s.facts = sf
-	e.s.factTimeout = 100 * time.Millisecond
+	e.s.factTimeout = time.Second
 	bob := otherStripe(e.s, e.tenant, "alice")
 
-	started := make(chan struct{})
-	aliceDone := make(chan time.Duration, 1)
+	aliceDone := make(chan struct{})
 	go func() {
-		t0 := time.Now()
-		close(started)
+		defer close(aliceDone)
 		e.joinAs("alice")
-		aliceDone <- time.Since(t0)
 	}()
-	<-started
-	time.Sleep(10 * time.Millisecond) // let alice's write start stalling
-	t0 := time.Now()
+	select {
+	case <-sf.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("alice's write never started")
+	}
 	e.joinAs(bob)
-	if d := time.Since(t0); d > 50*time.Millisecond {
-		t.Fatalf("bob's leg start took %v during alice's stall", d)
+	select {
+	case <-aliceDone:
+		t.Fatal("alice's stalled write returned before bob's leg start finished")
+	default:
 	}
 	if got := e.store.Status(context.Background(), e.tenant, bob); got != presence.StatusOnCall {
 		t.Fatalf("bob status %q, want on_call", got)
 	}
 	select {
-	case d := <-aliceDone:
-		if d > 400*time.Millisecond {
-			t.Fatalf("alice's leg start took %v, want about one fact timeout", d)
-		}
-	case <-time.After(2 * time.Second):
+	case <-aliceDone: // bounded by the fact timeout, not the store
+	case <-time.After(10 * time.Second):
 		t.Fatal("alice's leg start never returned")
 	}
 }
@@ -543,15 +565,14 @@ func TestRefreshStopsOnStalledStore(t *testing.T) {
 	e := newFactsEnv(t)
 	sf := &stallingFacts{Store: e.store, stalled: map[string]bool{}}
 	e.s.facts = sf
-	e.s.factTimeout = 50 * time.Millisecond
+	e.s.factTimeout = 20 * time.Millisecond
 	for i := range 20 {
 		e.joinAs("agent" + string(rune('a'+i)))
 	}
 	sf.set("*", true)
-	t0 := time.Now()
 	e.s.refreshFacts()
-	if d := time.Since(t0); d > 300*time.Millisecond {
-		t.Fatalf("refresh over 20 agents with a stalled store took %v, want about one timeout", d)
+	if n := sf.stallCount(); n != 1 {
+		t.Fatalf("refresh over 20 agents with a stalled store made %d stalled writes, want 1", n)
 	}
 }
 
@@ -578,5 +599,208 @@ func TestOldSocketCloseKeepsNewTabOnline(t *testing.T) {
 	}
 	if got := e.status(); got != presence.StatusOnline {
 		t.Fatalf("after the old socket's close: status %q, want online", got)
+	}
+}
+
+// failingClears is a store whose next onCall ClearOnCall and wrapUp
+// ClearWrapUp calls fail without touching the store, as a Redis error does;
+// later ones go through. It counts every clear it is asked for.
+type failingClears struct {
+	*presence.Store
+	mu             sync.Mutex
+	onCall, wrapUp int // clears still to fail
+	calls          int
+}
+
+func (f *failingClears) fail(n *int) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	if *n > 0 {
+		*n--
+		return true
+	}
+	return false
+}
+
+func (f *failingClears) ClearOnCall(ctx context.Context, tenant, sip, holder string) error {
+	if f.fail(&f.onCall) {
+		return errors.New("redis: connection refused")
+	}
+	return f.Store.ClearOnCall(ctx, tenant, sip, holder)
+}
+
+func (f *failingClears) ClearWrapUp(ctx context.Context, tenant, sip, callID string) error {
+	if f.fail(&f.wrapUp) {
+		return errors.New("redis: connection refused")
+	}
+	return f.Store.ClearWrapUp(ctx, tenant, sip, callID)
+}
+
+func (f *failingClears) clearCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+// pendingClears is how many failed clears the server still holds for a retry.
+func (e *factsEnv) pendingClears() int {
+	e.s.mu.Lock()
+	defer e.s.mu.Unlock()
+	return len(e.s.clears)
+}
+
+func (e *factsEnv) ringable() bool {
+	return e.store.Available(context.Background(), e.tenant, "alice")
+}
+
+// A wrap-up saved early whose clear fails would leave the agent unringable,
+// with no form to end it, until the fact expires. The refresh retries it.
+func TestFailedWrapUpClearRetried(t *testing.T) {
+	t.Parallel()
+	e := newFactsEnv(t)
+	fc := &failingClears{Store: e.store, wrapUp: 1}
+	e.s.facts = fc
+	ps := e.register()
+	e.waitStatus(presence.StatusOnline)
+	p, id := e.answeredCall()
+	e.s.releaseAgentLeg(p.ID())
+	e.waitFor(ps, msgWrapUp)
+	if !e.s.endWrapUp(e.tenant, "alice", id, false) {
+		t.Fatal("endWrapUp found no wrap-up")
+	}
+	if got := e.status(); got != presence.StatusWrapUp || e.pendingClears() != 1 {
+		t.Fatalf("after the failed clear: status %q, %d pending clears; want wrap_up and 1", got, e.pendingClears())
+	}
+	e.s.refreshFacts()
+	if !e.ringable() {
+		t.Fatalf("agent not ringable after one refresh (status %q)", e.status())
+	}
+	if n := e.pendingClears(); n != 0 {
+		t.Fatalf("%d pending clears after the retry landed, want 0", n)
+	}
+}
+
+// The same for the on-call entry, whether the leg's end frees the agent
+// (endAgentLeg) or starts a wrap-up (startWrapUp).
+func TestFailedOnCallClearRetried(t *testing.T) {
+	t.Parallel()
+	t.Run("free", func(t *testing.T) {
+		t.Parallel()
+		e := newFactsEnv(t)
+		fc := &failingClears{Store: e.store, onCall: 1}
+		e.s.facts = fc
+		e.register()
+		e.waitStatus(presence.StatusOnline)
+		p := e.join()
+		e.s.releaseAgentLeg(p.ID())
+		if got := e.status(); got != presence.StatusOnCall || e.pendingClears() != 1 {
+			t.Fatalf("after the failed clear: status %q, %d pending clears; want on_call and 1", got, e.pendingClears())
+		}
+		e.s.refreshFacts()
+		if !e.ringable() {
+			t.Fatalf("agent not ringable after one refresh (status %q)", e.status())
+		}
+		if n := e.pendingClears(); n != 0 {
+			t.Fatalf("%d pending clears after the retry landed, want 0", n)
+		}
+	})
+	t.Run("wrap-up", func(t *testing.T) {
+		t.Parallel()
+		e := newFactsEnv(t)
+		fc := &failingClears{Store: e.store, onCall: 1}
+		e.s.facts = fc
+		ps := e.register()
+		e.waitStatus(presence.StatusOnline)
+		p, _ := e.answeredCall()
+		e.s.releaseAgentLeg(p.ID())
+		e.waitFor(ps, msgWrapUp)
+		if got := e.status(); got != presence.StatusOnCall || e.pendingClears() != 1 {
+			t.Fatalf("after the failed clear: status %q, %d pending clears; want on_call and 1", got, e.pendingClears())
+		}
+		e.s.refreshFacts()
+		if got := e.status(); got != presence.StatusWrapUp {
+			t.Fatalf("after one refresh: status %q, want wrap_up", got)
+		}
+		if n := e.pendingClears(); n != 0 {
+			t.Fatalf("%d pending clears after the retry landed, want 0", n)
+		}
+	})
+}
+
+// A pending clear never removes a fact this gateway has set again since: not
+// the on-call entry of a new leg, not the wrap-up of a new call.
+func TestPendingClearSkipsAFactSetAgain(t *testing.T) {
+	t.Parallel()
+	t.Run("on-call", func(t *testing.T) {
+		t.Parallel()
+		e := newFactsEnv(t)
+		fc := &failingClears{Store: e.store, onCall: 1}
+		e.s.facts = fc
+		e.register()
+		e.waitStatus(presence.StatusOnline)
+		e.s.releaseAgentLeg(e.join().ID()) // its clear fails
+		p2 := e.join()
+		e.s.refreshFacts()
+		if got := e.status(); got != presence.StatusOnCall {
+			t.Fatalf("with a new leg up after a refresh: status %q, want on_call", got)
+		}
+		if n := e.pendingClears(); n != 0 {
+			t.Fatalf("%d pending clears with the fact set again, want 0 (dropped)", n)
+		}
+		e.s.releaseAgentLeg(p2.ID())
+		if !e.ringable() {
+			t.Fatalf("agent not ringable after the new leg ended (status %q)", e.status())
+		}
+	})
+	t.Run("wrap-up", func(t *testing.T) {
+		t.Parallel()
+		e := newFactsEnv(t)
+		fc := &failingClears{Store: e.store, wrapUp: 1}
+		e.s.facts = fc
+		ps := e.register()
+		e.waitStatus(presence.StatusOnline)
+		p, id := e.answeredCall()
+		e.s.releaseAgentLeg(p.ID())
+		e.waitFor(ps, msgWrapUp)
+		e.s.endWrapUp(e.tenant, "alice", id, false) // its clear fails
+		e.waitFor(ps, msgWrapUpEnd)
+		p2, id2 := e.answeredCall()
+		e.s.releaseAgentLeg(p2.ID())
+		e.waitFor(ps, msgWrapUp)
+		before := fc.clearCalls()
+		e.s.refreshFacts()
+		if got := e.status(); got != presence.StatusWrapUp {
+			t.Fatalf("with a new wrap-up running after a refresh: status %q, want wrap_up", got)
+		}
+		if n := fc.clearCalls() - before; n != 0 {
+			t.Fatalf("refresh issued %d clears with a new wrap-up running, want 0", n)
+		}
+		if n := e.pendingClears(); n != 0 {
+			t.Fatalf("%d pending clears with a wrap-up running, want 0 (dropped)", n)
+		}
+		e.s.endWrapUp(e.tenant, "alice", id2, false)
+		if !e.ringable() {
+			t.Fatalf("agent not ringable after the new wrap-up ended (status %q)", e.status())
+		}
+	})
+}
+
+// A pending clear whose fact has lapsed by itself is dropped without a write,
+// so the record cannot grow.
+func TestPendingClearDroppedOnceItsFactLapsed(t *testing.T) {
+	t.Parallel()
+	e := newFactsEnv(t)
+	fc := &failingClears{Store: e.store}
+	e.s.facts = fc
+	k := e.tenant + "|alice"
+	e.s.noteClear(pendingClear{agent: k}, false, time.Now().Add(-time.Second))
+	e.s.noteClear(pendingClear{agent: k, callID: uuid.New()}, false, time.Now().Add(-time.Second))
+	e.s.refreshFacts()
+	if n := fc.clearCalls(); n != 0 {
+		t.Fatalf("refresh issued %d clears for lapsed facts, want 0", n)
+	}
+	if n := e.pendingClears(); n != 0 {
+		t.Fatalf("%d pending clears after their facts lapsed, want 0", n)
 	}
 }
