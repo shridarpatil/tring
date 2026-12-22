@@ -171,6 +171,12 @@ func startGateway(d *deps) (*gatewayRole, error) {
 	// free slot. The ID is new on every start, so a restarted gateway never
 	// inherits what a dead one held; the api returns those calls to the queue.
 	gatewayID := gwbeat.NewID()
+	// Where the api reaches this gateway's /rtc; worked out when not set.
+	redisAddr := ""
+	if d.rdb != nil {
+		redisAddr = k.String("redis_addr")
+	}
+	rtcAddr := rtcAdvertise(k.String("gateway_rtc_advertise"), k.String("gateway_addr"), redisAddr, nil)
 	phoneMax := k.Int("fsplug_rtp_max") - k.Int("fsplug_rtp_min") + 1 // one RTP port per call
 	var inbound *signaling.Inbound
 	if k.Bool("fsplug_enabled") && didResolver != nil {
@@ -305,7 +311,7 @@ func startGateway(d *deps) (*gatewayRole, error) {
 		g.queueDone.Go(func() {
 			gwbeat.Run(qctx, d.rdb, func() gwbeat.Info {
 				calls, draining := sig.Load()
-				return gwbeat.Info{ID: gatewayID, Calls: calls, Max: phoneMax, Draining: draining, RTC: k.String("gateway_rtc_advertise")}
+				return gwbeat.Info{ID: gatewayID, Calls: calls, Max: phoneMax, Draining: draining, RTC: rtcAddr}
 			}, sig.HeldRooms)
 		})
 	}
@@ -364,7 +370,7 @@ func startGateway(d *deps) (*gatewayRole, error) {
 	go func() {
 		// Both addresses, so a gateway the api can't reach (another box, a
 		// custom port, a stale advertise) is diagnosable from this one line.
-		logger.Info("gateway listening", "addr", g.srv.Addr, "rtc_advertise", k.String("gateway_rtc_advertise"))
+		logger.Info("gateway listening", "addr", g.srv.Addr, "rtc_advertise", rtcAddr)
 		if err := g.srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("gateway serve failed", "err", err)
 			os.Exit(1)

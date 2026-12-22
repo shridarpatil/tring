@@ -107,9 +107,13 @@ var defaults = map[string]any{
 	"gateway_control_url":  "http://127.0.0.1:8089",
 
 	// gateway_rtc_advertise is the private host:port where the api reaches this
-	// gateway's /rtc to relay a socket to it. Must be inside the api's
-	// gateway_cidrs, or the api refuses to relay there.
-	"gateway_rtc_advertise": "127.0.0.1:8087",
+	// gateway's /rtc to relay a socket to it. Empty (the default): the gateway
+	// works it out, the port of gateway_addr on the address it reaches Redis
+	// from, so every gateway announces its own without per-box config. Set it
+	// only when that is not an address the api can reach (a bridge network,
+	// NAT). Must be inside the api's gateway_cidrs, or the api refuses to
+	// relay there.
+	"gateway_rtc_advertise": "",
 
 	// gateway_pprof_addr serves Go runtime profiles (/debug/pprof/) for
 	// profiling the gateway under load. Empty = off. Loopback only (enforced):

@@ -143,7 +143,7 @@ func startAPI(d *deps, o options) (*apiRole, error) {
 	}
 	a.relay = rtcrelay.New(rtcrelay.Config{
 		JWTSecret: []byte(k.String("jwt_secret")),
-		Locator:   rtcLocator(d.rdb, !o.apiOnly, k.String("gateway_rtc_advertise")),
+		Locator:   rtcLocator(d.rdb, !o.apiOnly, rtcAdvertise(k.String("gateway_rtc_advertise"), k.String("gateway_addr"), "", nil)),
 		Allow:     gatewayAllow,
 		Logger:    logger,
 	})

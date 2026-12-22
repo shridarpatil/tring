@@ -23,7 +23,7 @@ Do this outside call hours:
 
 1. Upgrade the api and the gateway together (`docker compose pull && docker compose up -d`). An old gateway does not announce the address the api relays to.
 2. Set `TRING_GATEWAY_PUBLIC_URL` in `.env` to the api's public URL, for example `https://tring.example.com`. A `.env` written before this release has it on port `8087`, which makes browsers skip the relay.
-3. If a gateway runs on another machine than the api, set `TRING_GATEWAY_RTC_ADVERTISE` on that gateway to its private address, for example `10.0.0.5:8087`, and make sure `TRING_GATEWAY_CIDRS` on the api covers it. The default is a loopback address, which the api would dial on its own loopback.
+3. If a gateway runs on another machine than the api, make sure `TRING_GATEWAY_CIDRS` on the api covers its private address. The gateway announces that address itself: its `/rtc` port on the address it reaches Redis from. Its startup log line `gateway listening` shows it as `rtc_advertise`. Set `TRING_GATEWAY_RTC_ADVERTISE` on the gateway only when the api cannot reach that address, for example `10.0.0.5:8087` for a gateway in a bridge network or behind NAT.
 4. In your reverse proxy, move the `/rtc` upstream from `8087` to `8085`. Keep the WebSocket upgrade headers (`Upgrade` and `Connection`) and the long read timeout. The token is in the query string of `/rtc`, so make sure the proxy's own access log does not record it.
 5. Keep port `8087` private. The gateway listens on every interface by default, so close it in the firewall or bind `TRING_GATEWAY_ADDR` to a private address. Only the api should reach it.
 6. Place one web call and one phone call.

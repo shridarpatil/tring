@@ -343,7 +343,7 @@ own folder may keep playing its copy until that file is removed.
 | API (rest) | **private** (recommended) | `8085` (server→server mint; `/admin` over VPN): put only `/rtc` on the public proxy |
 | Postgres / Redis | **private** | `5432`/`5434`, `6379` |
 
-`/rtc` (WebSocket, on the api) is the only browser-facing signaling endpoint. The api reads the first message of each socket to find the gateway holding its room (through the gateways' heartbeats in Redis), replays it there, then copies bytes both ways. The gateway still does every check. The api dials only addresses inside `TRING_GATEWAY_CIDRS`, at the `TRING_GATEWAY_RTC_ADVERTISE` address each gateway announces. If no gateway can take a socket, the api closes it with code 1013 and the SDK retries. The FS plug
+`/rtc` (WebSocket, on the api) is the only browser-facing signaling endpoint. The api reads the first message of each socket to find the gateway holding its room (through the gateways' heartbeats in Redis), replays it there, then copies bytes both ways. The gateway still does every check. The api dials only addresses inside `TRING_GATEWAY_CIDRS`, at the address each gateway announces (worked out by the gateway, or `TRING_GATEWAY_RTC_ADVERTISE`). If no gateway can take a socket, the api closes it with code 1013 and the SDK retries. The FS plug
 (§5b) uses a private gateway↔FS SIP/RTP leg (`:5090` + the `fsplug_rtp_*` range).
 
 The **rest of the API can stay private**: the browser needs the SDK JS (CDN), a
