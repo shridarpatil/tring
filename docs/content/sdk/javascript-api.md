@@ -108,7 +108,7 @@ await tring.disconnect();
 |---|---|---|
 | `registered` | `{}` | The agent is online. Fires again after every successful reconnect. |
 | `availability` | `{ available: boolean }` | Your backend marked the agent Away (`false`) or back (`true`) with `POST /v1/agents/{id}/availability`. Arrives right after `registered` if the agent is already Away, then live on every change. `tring.available` holds the current value. |
-| `reconnecting` | `{ attempt: number }` | The connection dropped unexpectedly. The SDK retries with backoff (1 s, doubling, up to 10 s) and fetches a fresh token each time. `attempt` is currently always `0`. |
+| `reconnecting` | `{ attempt: number }` | The connection dropped unexpectedly. The SDK retries with backoff (1 s, doubling, up to 10 s, each delay varied by up to 30 % either way) and fetches a fresh token each time. `attempt` is currently always `0`. A call in progress carries on meanwhile; see [When the connection drops](#when-the-connection-drops). |
 | `unregistered` | `{ reason?: string }` | The connection was closed by `disconnect()`. `reason` is currently not set. |
 | `call:ringing` | `{ call: Call }` | A call is ringing this agent. With `autoAnswer: true`, the SDK accepts it right away. |
 | `call:resuming` | `{ call: Call }` | The page was reloaded during a call, and the SDK is rejoining it on its own (no `accept()` needed). `call:answered` follows once the agent is back, or `call:ended` if the gateway already let the call go (about 30 seconds after the reload). The caller's name isn't known after a reload, so `displayName` is empty. |
@@ -399,7 +399,7 @@ new RtcCall(opts: RtcCallOpts)
 | `iceServers` | `RTCIceServer[]` | `[]` | Added before the servers the gateway sends |
 | `mic` | `MediaStream` | | A microphone stream you already have. If you pass it, `join()` doesn't call `getUserMedia`. |
 | `keepMic` | `boolean` | `false` | Don't stop `mic` when the call ends, so you can reuse it |
-| `reconnectAttempts` | `number` | `3` | How many times to rejoin after an unexpected drop. `0` turns rejoining off. |
+| `reconnectAttempts` | `number` | | `0` disables reconnecting; any other value (default) reconnects for up to 28 s after a drop. |
 
 | Method | Description |
 |---|---|
@@ -419,7 +419,7 @@ new RtcCall(opts: RtcCallOpts)
 | `connected` | `{}`. The WebRTC connection is up. |
 | `track` | `{ kind: "audio" \| "video", stream, track }`. Audio plays automatically; video is up to you. |
 | `peer-joined` / `peer-left` | `{ participantId, name? }` / `{ participantId }`. When the last other participant leaves, the call ends with reason `"peer left"`. |
-| `reconnecting` | `{}`. The SDK is rejoining after an unexpected drop. |
+| `reconnecting` | `{}`. The SDK is rejoining after an unexpected drop. See [When the connection drops](#when-the-connection-drops). |
 | `ended` | `{ reason?: string }` |
 | `supervisor` | `{ present, mode, name }`. Agent calls only. |
 | `transfer-failed` | `{ reason: string }`. The server rejected the transfer, and the call carries on. |
@@ -433,6 +433,19 @@ call.on("transfer-failed", ({ reason }) => toast(`Transfer failed: ${reason}`));
 call.on("ended", ({ reason }) => console.log("ended", reason));
 await call.join();
 ```
+
+#### When the connection drops
+
+A call has two connections: the signalling socket (`/rtc`) and the media connection that carries the audio. When only the socket drops (a Wi-Fi blip, a proxy restart in front of the gateway), the media connection stays up and the audio continues:
+
+1. The call emits `reconnecting`. Microphone, audio, video and screen sharing are left as they are. (The agent widget's badge follows the agent's presence connection, not the call: it shows **Reconnecting…** when that connection drops too, as it does when a proxy in front of `/rtc` restarts.)
+2. The SDK opens a new socket and rejoins the call with its session token, retrying after 0.5 s, 1 s, 2 s and then every 4 s, with a fresh token from `getToken` each time.
+3. The gateway, which holds the call for 30 s after a drop, hands the new socket the media connection it kept. Nothing is renegotiated and the call goes on. If either side's media connection is no longer up (the browser's or the gateway's), the media is not kept: the SDK builds a new media connection from the gateway's offer, as it does for a new call, and video and screen sharing stop.
+4. If it cannot rejoin within 28 s, or the gateway says the call is gone (for example after a gateway restart), the call ends with reason `"disconnected"` or the gateway's reason. If the rejoin lands the SDK in a new, empty room instead (the call ended while the socket was down), it leaves that room and the call ends with reason `"call ended"`.
+
+`reconnectAttempts: 0` turns this off: the call ends as soon as its socket drops.
+
+SDK versions before this behaviour keep their own: on a drop they close the media connection and rejoin with a new one, up to 3 times, so the audio stops until the new connection is up. A newer gateway serves them unchanged.
 
 ### RtcAgent
 

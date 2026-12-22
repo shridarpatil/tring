@@ -79,7 +79,7 @@ export interface RtcCallOpts {
    * their microphone on teardown so the device's in-use indicator clears.
    */
   keepMic?: boolean;
-  /** Reconnect attempts on an unexpected socket drop (default 3; 0 disables). */
+  /** 0 disables reconnecting; any other value (default) reconnects for up to 28 s after a drop. */
   reconnectAttempts?: number;
 }
 
@@ -104,6 +104,12 @@ export type RtcCallEvent =
 // send a no-op `ping` well inside that window to keep the socket (and the call) up.
 const CALL_KEEPALIVE_MS = 25_000;
 
+// A dropped call socket is retried for this long, inside the gateway's 30 s
+// media grace: past it the gateway has ended the call anyway.
+const RECONNECT_WINDOW_MS = 28_000;
+// Delay before each rejoin attempt; the last value repeats.
+const RECONNECT_DELAYS_MS = [500, 1_000, 2_000, 4_000];
+
 export class RtcCall extends Emitter<RtcCallEvent> {
   private ws: WebSocket | null = null;
   private pc: RTCPeerConnection | null = null;
@@ -115,13 +121,23 @@ export class RtcCall extends Emitter<RtcCallEvent> {
     (state) => this.emit({ type: "local-video", ...state }),
   );
   private sessionToken = "";
+  // This leg's id in the room, from the first `joined`. A rejoin that comes
+  // back under another id landed in a new room: the call it belonged to is gone.
+  private participantId = "";
   private remoteDescSet = false;
   private pendingIce: RTCIceCandidateInit[] = [];
   private edgeIce: RtcIceServer[] = [];
   private peers = new Set<string>(); // other participants currently in the room
   private audioEls: HTMLAudioElement[] = []; // auto-played remote audio elements
-  private attemptsLeft: number;
   private closedByUser = false;
+  // The token the last socket opened with, reused when getToken fails mid-call.
+  private lastToken = "";
+  // While the call socket is being re-established: when it dropped (null when
+  // no reconnect is running), the next delay's index, and the pending timers.
+  private droppedAt: number | null = null;
+  private retryIndex = 0;
+  private retryTimer: ReturnType<typeof setTimeout> | undefined;
+  private giveUpTimer: ReturnType<typeof setTimeout> | undefined;
   // While a transfer rings: the mic state to restore if the call comes back
   // (null = no transfer waiting).
   private micBeforeTransfer: boolean | null = null;
@@ -129,7 +145,6 @@ export class RtcCall extends Emitter<RtcCallEvent> {
 
   constructor(private readonly opts: RtcCallOpts) {
     super();
-    this.attemptsLeft = opts.reconnectAttempts ?? 3;
   }
 
   /** join captures the mic and connects. Call SYNCHRONOUSLY inside the user
@@ -162,17 +177,35 @@ export class RtcCall extends Emitter<RtcCallEvent> {
 
   private async openSocket(): Promise<void> {
     this.emit({ type: "connecting" });
-    const token = this.opts.getToken ? await this.opts.getToken() : this.opts.token;
+    let token: string;
+    try {
+      token = this.opts.getToken ? await this.opts.getToken() : this.opts.token;
+    } catch (error) {
+      if (!this.reconnecting()) throw error; // the first join reports it
+      if (this.closedByUser) return;
+      // A token service blip must not cost a live call: rejoin with the last
+      // token, which the gateway accepts within its lifetime.
+      if (!this.lastToken) {
+        this.scheduleRetry();
+        return;
+      }
+      token = this.lastToken;
+    }
     if (this.closedByUser) return; // hung up while the token was being minted
+    this.lastToken = token;
     const ws = new WebSocket(wsURL(this.opts.gatewayUrl, token));
     this.ws = ws;
     ws.onopen = () => {
+      // Ask to keep the media connection only while it still carries audio;
+      // a failed one is useless to keep and the gateway must offer afresh.
+      const resumeMedia = this.reconnecting() && this.pc?.connectionState === "connected";
       this.send({
         type: ClientMsgType.Join,
         room: this.opts.room,
         name: this.opts.name,
         flow_id: this.opts.flowId,
         session_token: this.sessionToken || undefined,
+        resume_media: resumeMedia || undefined,
       });
       this.startKeepalive();
     };
@@ -186,14 +219,51 @@ export class RtcCall extends Emitter<RtcCallEvent> {
 
   private async onMessage(m: RtcMessage): Promise<void> {
     switch (m.type) {
-      case ServerMsgType.Joined:
+      case ServerMsgType.Joined: {
+        if (this.reconnecting() && this.participantId && m.participant_id && m.participant_id !== this.participantId) {
+          // The gateway admitted us as someone new: the call ended while the
+          // socket was down (an older gateway, or a join without resume_media,
+          // opens a fresh room instead of refusing). Leave it, end the call.
+          this.send({ type: ClientMsgType.Bye });
+          this.end("call ended");
+          break;
+        }
         this.sessionToken = m.session_token ?? "";
         this.edgeIce = m.ice_servers ?? [];
+        if (!this.participantId) this.participantId = m.participant_id ?? "";
+        if (!this.reconnecting()) {
+          this.ensurePC();
+          break;
+        }
+        // The peers known before the drop stay as they are, even ones the
+        // gateway does not re-announce: in phone, transfer and handoff rooms
+        // it never says peer-left at all, so a missing peer proves nothing.
+        // Only a live peer-left, ended or error ends the call.
+        this.stopReconnect();
+        if (m.media_kept && this.pc) {
+          // The gateway kept our media connection: audio never stopped, so
+          // nothing to rebuild. Any renegotiation arrives as a normal offer.
+          this.emit({ type: "connected" });
+          break;
+        }
+        // The gateway's side of the media is gone: drop ours and let its
+        // fresh offer build a new connection.
+        this.discardMedia();
         this.ensurePC();
         break;
+      }
       case ServerMsgType.Offer: {
         const pc = this.ensurePC();
-        await pc.setRemoteDescription({ type: "offer", sdp: m.sdp });
+        try {
+          await pc.setRemoteDescription({ type: "offer", sdp: m.sdp });
+        } catch (e) {
+          // After a rejoin the gateway may re-send an offer this connection
+          // already applied, or one that races our pending answer; the
+          // signalling state then rejects it. The media is still flowing, so
+          // keep the call rather than end it over a duplicate offer, but say so.
+          this.emit({ type: "error", error: e instanceof Error ? e : new Error(String(e)) });
+          break;
+        }
         await this.video.answerOffer(m.sdp!);
         this.remoteDescSet = true;
         for (const c of this.pendingIce.splice(0)) await pc.addIceCandidate(c);
@@ -212,26 +282,20 @@ export class RtcCall extends Emitter<RtcCallEvent> {
         this.emit({ type: "peer-joined", participantId: m.participant_id ?? "", name: m.name });
         break;
       case ServerMsgType.PeerLeft:
-        this.peers.delete(m.participant_id ?? "");
-        this.emit({ type: "peer-left", participantId: m.participant_id ?? "" });
-        // 1:1 call: when the other party leaves, the call is over. (The IVR is an
-        // injected source, not a peer, so it never triggers this — only a real
-        // participant leaving does.)
-        if (this.peers.size === 0) {
-          this.closedByUser = true; // a clean end, not a drop → no reconnect
-          this.send({ type: ClientMsgType.Bye }); // settle server-side now (don't sit in grace)
-          this.teardown();
-          this.emit({ type: "ended", reason: "peer left" });
-        }
+        this.peerLeft(m.participant_id ?? "");
         break;
       case ServerMsgType.Ended:
         // Server says the call is over (IVR ended / nobody answered) — terminal,
         // so tear down without reconnecting.
-        this.closedByUser = true;
-        this.teardown();
-        this.emit({ type: "ended", reason: m.reason ?? "ended" });
+        this.end(m.reason ?? "ended");
         break;
       case ServerMsgType.Error:
+        // Refused before `joined` on a rejoin (the call ended while the socket
+        // was down, or we may no longer join it): retrying cannot help.
+        if (this.reconnecting()) {
+          this.end(m.reason ?? "edge error");
+          break;
+        }
         this.emit({ type: "error", error: new Error(m.reason ?? "edge error") });
         break;
       case ServerMsgType.TransferOK:
@@ -312,10 +376,7 @@ export class RtcCall extends Emitter<RtcCallEvent> {
       this.emit({ type: "track", kind: e.track.kind as "audio" | "video", stream, track: e.track });
     };
     pc.onconnectionstatechange = () => {
-      if (pc.connectionState === "connected") {
-        this.attemptsLeft = this.opts.reconnectAttempts ?? 3; // healthy → reset budget
-        this.emit({ type: "connected" });
-      }
+      if (pc.connectionState === "connected") this.emit({ type: "connected" });
     };
     this.pc = pc;
     return pc;
@@ -377,28 +438,69 @@ export class RtcCall extends Emitter<RtcCallEvent> {
 
   private onSocketClose(): void {
     if (this.closedByUser) return;
-    // Unexpected drop → try to resume within the edge's grace window using the
-    // session token; the SFU re-points media so peers don't renegotiate.
-    if (this.sessionToken && this.attemptsLeft > 0) {
-      this.attemptsLeft--;
-      this.emit({ type: "reconnecting" });
-      this.remoteDescSet = false;
-      this.pendingIce = [];
-      this.video.stop(); // release capture on reconnect; restarting is an explicit gesture
-      this.remoteVideoTrack = null;
-      this.emit({ type: "remote-video", stream: null });
-      this.pc?.close();
-      this.pc = null;
-      setTimeout(() => {
-        void this.openSocket().catch((e) => {
-          this.teardown();
-          this.emit({ type: "ended", reason: e instanceof Error ? e.message : "reconnect failed" });
-        });
-      }, 500);
+    // Unexpected drop → rejoin with the session token within the gateway's
+    // grace window. Only the signalling socket went away: the media
+    // connection, mic, video and audio elements stay as they are, so the call
+    // keeps sounding while we retry.
+    if (!this.sessionToken || this.opts.reconnectAttempts === 0) {
+      this.end("disconnected");
       return;
     }
+    this.emit({ type: "reconnecting" });
+    if (this.droppedAt === null) {
+      this.droppedAt = Date.now();
+      this.retryIndex = 0;
+      this.giveUpTimer = setTimeout(() => this.end("disconnected"), RECONNECT_WINDOW_MS);
+    } else if (Date.now() - this.droppedAt >= RECONNECT_WINDOW_MS) {
+      this.end("disconnected");
+      return;
+    }
+    this.scheduleRetry();
+  }
+
+  /** reconnecting reports whether a rejoin after a socket drop is under way. */
+  private reconnecting(): boolean {
+    return this.droppedAt !== null;
+  }
+
+  private scheduleRetry(): void {
+    const delay = RECONNECT_DELAYS_MS[Math.min(this.retryIndex, RECONNECT_DELAYS_MS.length - 1)];
+    this.retryIndex++;
+    clearTimeout(this.retryTimer);
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = undefined;
+      void this.openSocket().catch((e) => {
+        this.end(e instanceof Error ? e.message : "reconnect failed");
+      });
+    }, delay);
+  }
+
+  /** stopReconnect clears the reconnect state and cancels its timers. */
+  private stopReconnect(): void {
+    this.droppedAt = null;
+    this.retryIndex = 0;
+    clearTimeout(this.retryTimer);
+    clearTimeout(this.giveUpTimer);
+    this.retryTimer = this.giveUpTimer = undefined;
+  }
+
+  private peerLeft(id: string): void {
+    this.peers.delete(id);
+    this.emit({ type: "peer-left", participantId: id });
+    // 1:1 call: when the other party leaves, the call is over. (The IVR is an
+    // injected source, not a peer, so it never triggers this — only a real
+    // participant leaving does.)
+    if (this.peers.size === 0) {
+      this.send({ type: ClientMsgType.Bye }); // settle server-side now (don't sit in grace)
+      this.end("peer left");
+    }
+  }
+
+  /** end finishes the call for good: no reconnect follows. */
+  private end(reason: string): void {
+    this.closedByUser = true;
     this.teardown();
-    this.emit({ type: "ended", reason: "disconnected" });
+    this.emit({ type: "ended", reason });
   }
 
   private startKeepalive(): void {
@@ -415,13 +517,22 @@ export class RtcCall extends Emitter<RtcCallEvent> {
     }
   }
 
-  private teardown(): void {
-    this.stopKeepalive();
-    this.video.stop();
+  /** discardMedia drops the media connection and the video riding on it; the
+   *  mic stays, ready for a new connection. */
+  private discardMedia(): void {
+    this.video.stop(); // release capture; restarting is an explicit gesture
     this.remoteVideoTrack = null;
     this.emit({ type: "remote-video", stream: null });
     this.pc?.close();
     this.pc = null;
+    this.remoteDescSet = false;
+    this.pendingIce = [];
+  }
+
+  private teardown(): void {
+    this.stopKeepalive();
+    this.stopReconnect();
+    this.discardMedia();
     // Borrowed streams are released by their owner; normal calls own the mic.
     if (!this.opts.keepMic) this.mic?.getTracks().forEach((t) => t.stop());
     this.mic = null;
@@ -531,7 +642,12 @@ export class RtcAgent extends Emitter<RtcAgentEvent> {
     const ws = new WebSocket(wsURL(this.opts.gatewayUrl, this.token));
     this.ws = ws;
     ws.onopen = () => {
-      ws.send(JSON.stringify({ type: ClientMsgType.Register }));
+      // A reconnecting standby says so: registering plainly would take the
+      // rings back from the tab that superseded it. Keepalives below stay plain.
+      const reg: RtcMessage = this.standby
+        ? { type: ClientMsgType.Register, standby: true }
+        : { type: ClientMsgType.Register };
+      ws.send(JSON.stringify(reg));
       this.startKeepalive();
     };
     ws.onmessage = (ev) => {
@@ -575,6 +691,9 @@ export class RtcAgent extends Emitter<RtcAgentEvent> {
         // on its own socket and is unaffected.
         this.incoming = null;
         this.standby = true;
+        // The socket is healthy, just not the owner: a later drop starts
+        // from the short delay, not one grown by earlier failures.
+        this.backoffMs = 1000;
         this.emit({ type: "superseded" });
       } else if (m.type === ServerMsgType.WrapUp) {
         // The call ended into wrap-up; re-sent on reconnect with the same ends_at.
@@ -595,15 +714,11 @@ export class RtcAgent extends Emitter<RtcAgentEvent> {
         this.emit({ type: "offline" });
         return;
       }
-      // A standby that drops must NOT reconnect: registering again would take
-      // the rings back and the other tab would do the same, flapping forever.
-      // It stays superseded until goOnline() (Tring.takeOver).
-      if (this.standby) {
-        if (this.ws === ws) this.ws = null;
-        return;
-      }
       // Unexpected drop (idle timeout, network blip, gateway redeploy, token
       // expiry): keep the agent online by reconnecting with a fresh token.
+      // A standby reconnects too, but as a standby (see onopen): with the flag
+      // it no longer takes the rings back, so two tabs cannot flap. It stays
+      // superseded until the server answers ready or goOnline() (Tring.takeOver).
       this.emit({ type: "reconnecting" });
       this.scheduleReconnect();
     };
@@ -628,7 +743,9 @@ export class RtcAgent extends Emitter<RtcAgentEvent> {
 
   private scheduleReconnect(): void {
     if (this.reconnectTimer) return;
-    const delay = this.backoffMs;
+    // Jitter (0.7-1.3x) so agents dropped together by a gateway restart do not
+    // all come back in the same instant. Doubling and the cap use the base.
+    const delay = this.backoffMs * (0.7 + Math.random() * 0.6);
     this.backoffMs = Math.min(this.backoffMs * 2, 10_000); // cap at 10s
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = undefined;

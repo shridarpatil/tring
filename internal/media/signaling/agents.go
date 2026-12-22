@@ -209,38 +209,60 @@ func (s *Server) agentOnCall(tenant, sip string) bool {
 	return s.onCall[tenant+"|"+sip] > 0
 }
 
-func (s *Server) handleAgentPresence(c *conn, tenant, sip string) {
+// handleAgentPresence's standby flag marks a reconnect that must not take the
+// rings: an SDK re-registering after a socket drop asks to join behind the
+// current owner, so a tab that merely lost its socket doesn't steal the rings
+// from the tab that has them. With no owner it registers normally.
+func (s *Server) handleAgentPresence(c *conn, tenant, sip string, standby bool) {
 	s.mu.Lock()
 	if s.agents[tenant] == nil {
 		s.agents[tenant] = make(map[string]*conn)
 	}
 	prev := s.agents[tenant][sip]
-	s.agents[tenant][sip] = c
-	// Away until sendAvailability has read the backend flag, so a ring in that
-	// gap can't reach an agent the backend set Away.
-	if s.away == nil {
-		s.away = map[string]bool{}
-	}
-	s.away[tenant+"|"+sip] = true
-	// The socket this one replaces stays open as a standby: if this one closes
-	// (the agent shut the newer tab), the standby takes the rings back instead
-	// of the agent silently going offline with a tab still open.
-	if prev != nil && prev != c {
+	// Joining behind a live owner: queue as a standby and leave the owner and
+	// presence alone.
+	behind := standby && prev != nil && prev != c
+	if behind {
 		if s.standbys == nil {
 			s.standbys = map[string][]*conn{}
 		}
-		s.standbys[tenant+"|"+sip] = append(s.standbys[tenant+"|"+sip], prev)
+		s.standbys[tenant+"|"+sip] = append(s.standbys[tenant+"|"+sip], c)
+	} else {
+		s.agents[tenant][sip] = c
+		// Away until sendAvailability has read the backend flag, so a ring in
+		// that gap can't reach an agent the backend set Away.
+		if s.away == nil {
+			s.away = map[string]bool{}
+		}
+		s.away[tenant+"|"+sip] = true
+		// The socket this one replaces stays open as a standby: if this one
+		// closes (the agent shut the newer tab), the standby takes the rings
+		// back instead of the agent silently going offline with a tab still open.
+		if prev != nil && prev != c {
+			if s.standbys == nil {
+				s.standbys = map[string][]*conn{}
+			}
+			s.standbys[tenant+"|"+sip] = append(s.standbys[tenant+"|"+sip], prev)
+		}
 	}
 	s.mu.Unlock()
 	// The newest socket (another tab/device) owns ringing. Tell the old one so
 	// it shows that and doesn't reconnect to steal it back — two sockets doing
-	// that would flap forever. Sent outside s.mu as a write can block on a slow
-	// peer.
-	if prev != nil && prev != c {
+	// that would flap forever. A standby is told it never owned the rings. Sent
+	// outside s.mu as a write can block on a slow peer.
+	if behind {
+		_ = c.send(msg{Type: msgSuperseded})
+	} else if prev != nil && prev != c {
 		_ = prev.send(msg{Type: msgSuperseded})
 	}
-	s.log.Info("agent online", "tenant", tenant, "sip", sip)
-	s.greetAgent(c, tenant, sip)
+	if !behind {
+		s.log.Info("agent online", "tenant", tenant, "sip", sip)
+		// A standby register is a live tab whose socket dropped, not a
+		// refreshed page: it has no call to resume, and the agent's call is
+		// another tab's, rejoining on its own. Offering it here would let this
+		// tab auto-accept and take that tab's media.
+		s.greetAgent(c, tenant, sip, !standby)
+	}
 	// superseded is set on disconnect when a newer, still-live socket (another
 	// tab/device) replaced this one: that socket owns the agent's presence, so
 	// this one must not mark them offline. Deferred funcs run LIFO, so the
@@ -249,18 +271,20 @@ func (s *Server) handleAgentPresence(c *conn, tenant, sip string) {
 	// Publish to the shared Redis presence store the API + admin console read, and
 	// refresh its TTL while the socket is up (mirrors the legacy /agent/ws).
 	if pres := s.cfg.Presence; pres != nil {
-		// A presence socket can reconnect mid-call (network blip, token
-		// refresh): stay on_call, or team routing rings a busy agent.
-		// Likewise a wrap-up outlives the socket: stay wrap_up.
-		if s.agentOnCall(tenant, sip) {
-			pres.MarkOnCall(context.Background(), tenant, sip)
-			s.publishPresence(tenant, sip, presence.StatusOnCall, time.Time{})
-		} else if _, ok := s.agentWrapUp(tenant, sip); ok {
-			pres.MarkWrapUp(context.Background(), tenant, sip)
-			s.publishPresence(tenant, sip, presence.StatusWrapUp, time.Time{})
-		} else {
-			pres.MarkOnline(context.Background(), tenant, sip)
-			s.publishPresence(tenant, sip, presence.StatusOnline, time.Time{})
+		if !behind {
+			// A presence socket can reconnect mid-call (network blip, token
+			// refresh): stay on_call, or team routing rings a busy agent.
+			// Likewise a wrap-up outlives the socket: stay wrap_up.
+			if s.agentOnCall(tenant, sip) {
+				pres.MarkOnCall(context.Background(), tenant, sip)
+				s.publishPresence(tenant, sip, presence.StatusOnCall, time.Time{})
+			} else if _, ok := s.agentWrapUp(tenant, sip); ok {
+				pres.MarkWrapUp(context.Background(), tenant, sip)
+				s.publishPresence(tenant, sip, presence.StatusWrapUp, time.Time{})
+			} else {
+				pres.MarkOnline(context.Background(), tenant, sip)
+				s.publishPresence(tenant, sip, presence.StatusOnline, time.Time{})
+			}
 		}
 		stopRefresh := make(chan struct{})
 		go func() {
@@ -335,7 +359,7 @@ func (s *Server) handleAgentPresence(c *conn, tenant, sip string) {
 			s.log.Info("agent standby took over", "tenant", tenant, "sip", sip)
 			// Off this goroutine: the availability lookup can take seconds and
 			// must not hold up closing this socket.
-			go s.greetAgent(next, tenant, sip)
+			go s.greetAgent(next, tenant, sip, true)
 		}
 		_ = c.Close()
 		s.log.Info("agent offline", "tenant", tenant, "sip", sip)
@@ -358,8 +382,9 @@ func (s *Server) handleAgentPresence(c *conn, tenant, sip string) {
 
 // greetAgent tells a socket it now owns the agent's presence — on register, or
 // when a standby takes over from a closed owner — and replays what a page that
-// just became the active one needs: Away flag, a call to resume, a wrap-up.
-func (s *Server) greetAgent(c *conn, tenant, sip string) {
+// just became the active one needs: Away flag, a call to resume (only when
+// offerCall), a wrap-up.
+func (s *Server) greetAgent(c *conn, tenant, sip string, offerCall bool) {
 	_ = c.send(msg{Type: msgReady})
 	// Read after the caller registered c, so a change that lands meanwhile is
 	// either in this read or pushed to the socket by PushAvailability.
@@ -368,7 +393,7 @@ func (s *Server) greetAgent(c *conn, tenant, sip string) {
 	// slot so the SDK rejoins it within the grace window (handleWS reattaches it).
 	// phone/auto restore what the widget showed: a phone call hides screen
 	// share, and an outbound leg means the agent placed it (keeps the keypad).
-	if p := s.droppedAgentLeg(tenant, sip); p != nil {
+	if p := s.droppedAgentLeg(tenant, sip); offerCall && p != nil {
 		roomID := p.Room().ID()
 		s.mu.Lock()
 		_, outbound := s.outboundLegs[roomID]

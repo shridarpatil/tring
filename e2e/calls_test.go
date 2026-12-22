@@ -207,3 +207,60 @@ func TestInboundGotoFlowReachesLinkedFlow(t *testing.T) {
 		return nil
 	})
 }
+
+// TestCallSurvivesSocketDrop: an agent's /rtc socket drops mid-call while its
+// media connection stays up (an nginx restart in front of the gateway). The
+// SDK rejoins with its session token and resume_media; the gateway keeps the
+// SFU peer (joined says media_kept), and neither side's audio stops across the
+// gap. The socket stays down for a second, longer than the silence allowed,
+// so audio that depended on the socket would fail the check.
+func TestCallSurvivesSocketDrop(t *testing.T) {
+	const (
+		socketDown = time.Second
+		maxSilence = 500 * time.Millisecond
+	)
+	live(t, func(t *testing.T) error {
+		f := seed(t)
+		c, err := inboundCall(t, f)
+		if err != nil {
+			return err
+		}
+		a1 := c.a1
+		from := a1.JoinedAt().Add(settle)
+		hears(t, "agent", a1.Got(), a1.Rate(), from, FreqCustomer)
+		hears(t, "customer", c.customer.Got, 8000, from, FreqAgent1)
+		if t.Failed() {
+			return nil
+		}
+
+		start := time.Now()
+		dropAt := start.Add(time.Second) // a second of audio before the drop
+		time.Sleep(time.Until(dropAt))
+		a1.DropSocket()
+		time.Sleep(socketDown)
+		j := a1.Rejoin(10 * time.Second)
+		if !j.MediaKept {
+			t.Fatalf("joined after the rejoin = %+v, want media_kept", j)
+		}
+		rejoined := time.Now()
+		end := rejoined.Add(2 * time.Second)
+		time.Sleep(time.Until(end))
+		t.Logf("socket down %v (drop to joined)", rejoined.Sub(dropAt).Round(time.Millisecond))
+
+		agentGot := Main(Between(a1.Got().Since(start), start, end))
+		if err := CheckNoSilence(agentGot, start, end, maxSilence); err != nil {
+			t.Errorf("agent: %v", err)
+		}
+		if err := CheckNoSilence(c.customer.Got.Since(start), start, end, maxSilence); err != nil {
+			t.Errorf("customer: %v", err)
+		}
+		// Still each other after the rejoin, not something else in the room.
+		if fq, ok := Hears(Between(agentGot, rejoined, end), a1.Rate(), Freqs); !ok || fq != FreqCustomer {
+			t.Errorf("after the rejoin the agent hears %v (clear tone: %v), want the customer's %v Hz", fq, ok, FreqCustomer)
+		}
+		if fq, ok := Hears(Between(c.customer.Got.Since(rejoined), rejoined, end), 8000, Freqs); !ok || fq != FreqAgent1 {
+			t.Errorf("after the rejoin the customer hears %v (clear tone: %v), want agent one's %v Hz", fq, ok, FreqAgent1)
+		}
+		return nil
+	})
+}

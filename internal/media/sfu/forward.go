@@ -53,18 +53,18 @@ func (s *SFU) Join(roomID room.RoomID, pid room.ParticipantID, sig Signaler) (*P
 		pid:    pid,
 		roomID: roomID,
 		pc:     pc,
-		sig:    sig,
 		sfu:    s,
 		log:    s.log.With("room", roomID, "participant", pid),
 		subs:   make(map[room.ParticipantID]map[*webrtc.TrackLocalStaticRTP]*webrtc.RTPSender),
 		recv:   map[webrtc.RTPCodecType]*webrtc.RTPTransceiver{webrtc.RTPCodecTypeAudio: audio}, // recvonly audio added above
 	}
+	p.sig.Store(&signalerRef{sig})
 
 	pc.OnICECandidate(func(c *webrtc.ICECandidate) {
 		if c == nil {
 			return
 		}
-		if err := sig.SendCandidate(c.ToJSON()); err != nil {
+		if err := p.signaler().SendCandidate(c.ToJSON()); err != nil {
 			p.log.Warn("send candidate", "err", err)
 		}
 	})
@@ -88,7 +88,7 @@ func (s *SFU) Join(roomID room.RoomID, pid room.ParticipantID, sig Signaler) (*P
 			// NOT tear the publication down here: that's the room's job via the grace
 			// window (OnClosed → participant.Drop → eventual SFU.Leave on the left
 			// event). Tearing down here would defeat refresh resumption.
-			if s.currentPeer(roomID, pid) == p && p.OnClosed != nil {
+			if s.Current(roomID, pid) == p && p.OnClosed != nil {
 				p.OnClosed()
 			}
 		}
@@ -136,8 +136,8 @@ func (s *SFU) keyframeFor(track *webrtc.TrackLocalStaticRTP) func() {
 	return s.keyframe[track]
 }
 
-// currentPeer returns the peer currently registered for (room, pid), or nil.
-func (s *SFU) currentPeer(roomID room.RoomID, pid room.ParticipantID) *Peer {
+// Current returns pid's live peer in roomID, or nil.
+func (s *SFU) Current(roomID room.RoomID, pid room.ParticipantID) *Peer {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r := s.rooms[roomID]

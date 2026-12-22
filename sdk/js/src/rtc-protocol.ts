@@ -17,6 +17,8 @@
 //                     | wrap-up | wrap-up-end
 // Trickle ICE rides `ice` both ways. Resumption: the client stores
 // `session_token` from `joined` and re-sends it in a later `join`.
+// Optional flags (all omitted when false): `resume_media` on join, `media_kept`
+// on joined, `standby` on register.
 
 export const ClientMsgType = {
   Join: "join",
@@ -134,4 +136,11 @@ export interface RtcMessage {
   call_id?: string;
   ends_at?: string;
   require_disposition?: boolean;
+
+  // join (client → server): resume the media of a dropped socket's call;
+  // joined (server → client): media_kept says the server kept it;
+  // register (client → server): standby presence socket, takes no media
+  resume_media?: boolean;
+  media_kept?: boolean;
+  standby?: boolean;
 }

@@ -86,3 +86,35 @@ func TestMainPicksTheBusiestSource(t *testing.T) {
 		t.Fatalf("Main kept %d arrivals from %q, want the 50 from customer", len(got), got[0].Src)
 	}
 }
+
+// toned is paced arrivals carrying a 20 ms tone frame each.
+func toned(n int) []Arrival {
+	as := paced(n, 160)
+	var phase float64
+	for i := range as {
+		as[i].PCM = Tone(FreqCustomer, 8000, 160, &phase)
+	}
+	return as
+}
+
+func TestCheckNoSilence(t *testing.T) {
+	as := toned(100) // 2 s
+	from, to := as[0].At, as[len(as)-1].At.Add(20*time.Millisecond)
+	if err := CheckNoSilence(as, from, to, 500*time.Millisecond); err != nil {
+		t.Errorf("steady tone: %v", err)
+	}
+	gap := append(append([]Arrival(nil), as[:40]...), as[70:]...) // 600 ms with no packets
+	if err := CheckNoSilence(gap, from, to, 500*time.Millisecond); err == nil || !strings.Contains(err.Error(), "620ms") {
+		t.Errorf("600 ms without packets: err = %v, want one naming 620ms", err)
+	}
+	quiet := toned(100)
+	for i := 40; i < 70; i++ { // packets keep coming, but silent
+		quiet[i].PCM = make([]int16, 160)
+	}
+	if err := CheckNoSilence(quiet, from, to, 500*time.Millisecond); err == nil {
+		t.Error("600 ms of silent packets passed")
+	}
+	if err := CheckNoSilence(as[:50], from, to, 500*time.Millisecond); err == nil {
+		t.Error("audio that stopped for the window's last second passed")
+	}
+}

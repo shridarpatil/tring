@@ -252,3 +252,69 @@ func TestResumedAgentIsNotAnsweredTwice(t *testing.T) {
 		t.Fatalf("call marked answered %d times across a refresh, want 1 (events %v)", answered, h.cl.snapshot())
 	}
 }
+
+// waitNoOwner waits until the server has processed the agent's presence socket
+// closing, so the next register finds nobody owning alice's presence.
+func waitNoOwner(h *callHarness) {
+	h.t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		h.srv.mu.Lock()
+		owner := h.srv.agents[h.tenant.String()]["alice"]
+		h.srv.mu.Unlock()
+		if owner == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			h.t.Fatal("alice's presence socket still registered")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// A standby register is a live tab whose presence socket dropped (a proxy
+// restart), not a refreshed page: with no owner it takes the rings but is
+// not offered the agent's call, which another tab still holds and is
+// rejoining. Replaying resume-call here let it auto-accept and take the
+// owner tab's media.
+func TestStandbyRegisterIsNotOfferedTheCall(t *testing.T) {
+	t.Parallel()
+	h := newCallHarness(t)
+	dropCall(h)
+	_ = h.pres.Close()
+	waitNoOwner(h)
+
+	pres := h.dial()
+	h.send(pres, msg{Type: msgRegister, Standby: true})
+	h.readUntil(pres, msgReady)
+	_ = pres.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	for {
+		m, err := tryRead(pres)
+		if err != nil {
+			break // no resume-call: good
+		}
+		if m.Type == msgResumeCall {
+			t.Fatal("resume-call sent to a standby register")
+		}
+	}
+	if h.srv.droppedAgentLeg(h.tenant.String(), "alice") == nil {
+		t.Fatal("alice's call leg is no longer held: the test proved nothing")
+	}
+}
+
+// A plain register in the same situation is a refreshed page: it is still
+// told the call to rejoin.
+func TestPlainRegisterWithNoOwnerIsOfferedTheCall(t *testing.T) {
+	t.Parallel()
+	h := newCallHarness(t)
+	dropCall(h)
+	_ = h.pres.Close()
+	waitNoOwner(h)
+
+	pres := h.dial()
+	h.send(pres, msg{Type: msgRegister})
+	h.readUntil(pres, msgReady)
+	if m := h.readUntil(pres, msgResumeCall); m.Room != "r1" {
+		t.Fatalf("resume-call %+v, want room r1", m)
+	}
+}

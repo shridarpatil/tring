@@ -433,7 +433,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			_ = netConn.Close()
 			return
 		}
-		s.handleAgentPresence(c, tenant, princ.sip)
+		s.handleAgentPresence(c, tenant, princ.sip, first.Standby)
 		return
 	}
 	if first.Type != msgJoin {
@@ -466,9 +466,11 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	var joinTeam string                    // the team whose ring the agent answers
 	defer func() { joinClaim.Release() }() // failures before the participant owns it
 	freshJoin := true
+	byToken := false // reattached by the session token (not the agent-refresh path below)
 	if first.Token != "" {
 		if p, _ = s.rooms.Reattach(roomID, first.Token); p != nil {
 			freshJoin = false
+			byToken = true
 		}
 	}
 	// An agent rejoining the call that holds their dropped slot (a page refresh
@@ -479,6 +481,15 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 				freshJoin = false
 			}
 		}
+	}
+	// A client resuming its media is coming back to a call it was in, never
+	// starting one: if the slot is gone the call ended while its socket was
+	// down. Without this an agent's join would fall through and open a new,
+	// empty room. Joins without resume_media keep the fresh-join path below.
+	if p == nil && first.Token != "" && first.ResumeMedia {
+		_ = c.send(msg{Type: msgError, Reason: "call ended"})
+		_ = netConn.Close()
+		return
 	}
 	if p == nil { // fresh join, or reattach failed (expired) → new slot
 		// A fresh join may only start a new room, or — for an agent — answer a
@@ -543,17 +554,42 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	s.conns[p.ID()] = c
 	s.mu.Unlock()
 
-	peer, err := s.sfu.Join(roomID, p.ID(), c)
-	if err != nil {
-		s.log.Error("sfu join failed", "err", err, "room", roomID)
-		s.dropConn(p.ID())
-		p.Leave()
-		_ = netConn.Close()
-		return
+	// Keep the media connection: only a socket dropped, and the client still
+	// has its PeerConnection (resume_media) to the peer the SFU holds for this
+	// slot, which is still up. The new socket takes over that peer (Rebind,
+	// after joined below) instead of a fresh PC, so the call's audio never
+	// stops. Only a session-token reattach qualifies: the agent-refresh path
+	// is a new page whose PC is gone. The peer keeps its OnConnected/OnClosed,
+	// which close over this same participant.
+	var peer *sfu.Peer
+	if byToken && first.ResumeMedia {
+		if cur := s.sfu.Current(roomID, p.ID()); cur != nil && cur.Connected() {
+			peer = cur
+		}
+	}
+	mediaKept := peer != nil
+	if mediaKept {
+		// Reattach left the slot reconnecting, and a transport that never went
+		// down won't fire OnConnected to undo that. Re-check after marking: a
+		// transport lost in between already ran OnClosed against the
+		// reconnecting slot (a no-op), so drop it here as OnClosed would have.
+		p.MarkConnected()
+		if !peer.Connected() {
+			p.Drop()
+		}
+	} else {
+		peer, err = s.sfu.Join(roomID, p.ID(), c)
+		if err != nil {
+			s.log.Error("sfu join failed", "err", err, "room", roomID)
+			s.dropConn(p.ID())
+			p.Leave()
+			_ = netConn.Close()
+			return
+		}
+		peer.OnConnected = func() { p.MarkConnected() }
+		peer.OnClosed = func() { p.Drop() } // grace window; the left event tears down the SFU peer
 	}
 	c.peer = peer
-	peer.OnConnected = func() { p.MarkConnected() }
-	peer.OnClosed = func() { p.Drop() } // grace window; the left event tears down the SFU peer
 
 	// Mark the agent busy (presence store + the "free" check rings and transfers
 	// use) BEFORE telling them they've joined: the SDK reacts to joined, and a
@@ -573,6 +609,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		Participant: string(p.ID()),
 		Token:       p.Token(),
 		ICEServers:  s.iceServers(tenant),
+		MediaKept:   mediaKept,
 	})
 	if r, ok := s.rooms.Get(roomID); ok {
 		for _, other := range r.Participants() {
@@ -582,8 +619,14 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Kick off the initial server offer.
-	peer.Negotiate()
+	if mediaKept {
+		// Only now, so any offer it re-sends lands after joined: one that the
+		// dropped socket lost, or the tracks that changed while it was down.
+		peer.Rebind(c)
+	} else {
+		// Kick off the initial server offer.
+		peer.Negotiate()
+	}
 
 	// An agent joining a call a supervisor is already watching (a phone call is
 	// often watched from its IVR) must hear a whisper in progress and see the

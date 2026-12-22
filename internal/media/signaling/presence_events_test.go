@@ -210,7 +210,7 @@ func TestSupersededSocketCloseKeepsAgentOnline(t *testing.T) {
 	open := func() (net.Conn, chan struct{}) {
 		srv, cli := net.Pipe()
 		done := make(chan struct{})
-		go func() { s.handleAgentPresence(&conn{Conn: srv}, tenant, "alice"); close(done) }()
+		go func() { s.handleAgentPresence(&conn{Conn: srv}, tenant, "alice", false); close(done) }()
 		t.Cleanup(func() { _ = cli.Close() })
 		return cli, done
 	}
@@ -267,7 +267,7 @@ func TestSupersededSocketCloseAfterNewerMarksOffline(t *testing.T) {
 	open := func() (net.Conn, chan struct{}) {
 		srv, cli := net.Pipe()
 		done := make(chan struct{})
-		go func() { s.handleAgentPresence(&conn{Conn: srv}, tenant, "alice"); close(done) }()
+		go func() { s.handleAgentPresence(&conn{Conn: srv}, tenant, "alice", false); close(done) }()
 		t.Cleanup(func() { _ = cli.Close() })
 		return cli, done
 	}
