@@ -101,7 +101,7 @@ func TestWrapUpNotAvailable(t *testing.T) {
 		t.Cleanup(func() { forgetAll(e, []string{"1001"}) })
 
 		e.s.SetOnline(ctx, e.tenant, "1001", "gw-a")
-		e.s.SetWrapUp(ctx, e.tenant, "1001", "call-1", time.Minute)
+		e.s.SetWrapUp(ctx, e.tenant, "1001", "call-1", time.Time{}, false, time.Minute)
 		if e.s.Available(ctx, e.tenant, "1001") {
 			t.Error("wrap_up agent must not be Available")
 		}
@@ -130,7 +130,7 @@ func TestAvailableManyMatchesSingleReads(t *testing.T) {
 			e.s.SetOnline(ctx, e.tenant, sip, "gw-a")
 		}
 		e.s.SetOnCall(ctx, e.tenant, "busy", "gw-a")
-		e.s.SetWrapUp(ctx, e.tenant, "wrapping", "call-1", time.Minute)
+		e.s.SetWrapUp(ctx, e.tenant, "wrapping", "call-1", time.Time{}, false, time.Minute)
 
 		many, ok := e.s.AvailableMany(ctx, e.tenant, sips)
 		if !ok {

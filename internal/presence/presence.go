@@ -76,11 +76,14 @@ type Store struct {
 	// onCallTTL is how long an on-call entry lives without a refresh: TTL,
 	// shortened only by tests.
 	onCallTTL time.Duration
+	// onlineTTL is how long an online fact (and its entry in the tenant's
+	// online set) lives without a refresh: TTL, shortened only by tests.
+	onlineTTL time.Duration
 }
 
 // New wraps a cache. A nil cache yields a disabled store (Enabled() == false).
 func New(c *cache.Cache) *Store {
-	s := &Store{now: time.Now, onCallTTL: TTL}
+	s := &Store{now: time.Now, onCallTTL: TTL, onlineTTL: TTL}
 	if c != nil {
 		s.b = cacheBackend{c: c}
 	}
@@ -97,7 +100,7 @@ func NewMem() *Store {
 // let facts lapse without waiting. The store and its backend share the clock,
 // so key expiry and on-call scores agree.
 func NewMemAt(now func() time.Time) *Store {
-	return &Store{b: newMemBackend(now), now: now, onCallTTL: TTL}
+	return &Store{b: newMemBackend(now), now: now, onCallTTL: TTL, onlineTTL: TTL}
 }
 
 // Enabled reports whether presence tracking is active (Redis configured, or
@@ -192,19 +195,26 @@ func (s *Store) FreedAt(ctx context.Context, tenant, sip string) (time.Time, boo
 }
 
 // Forget drops every key held for an agent's SIP username (the online,
-// on-call and wrap-up facts, freed-at stamp, cached availability) once
-// that name no longer exists — a rename — so nothing reads a ghost agent under
+// on-call, wrap-up and resume facts, the wrap-up form, the agent's entry in
+// the tenant's online set, freed-at stamp, cached availability) once that
+// name no longer exists — a rename — so nothing reads a ghost agent under
 // it. Best-effort.
 func (s *Store) Forget(ctx context.Context, tenant, sip string) {
 	if !s.Enabled() {
 		return
 	}
-	for _, k := range []string{
+	keys := []string{
 		onlineKey(tenant, sip), onCallKey(tenant, sip), wrapUpKey(tenant, sip),
-		freedKey(tenant, sip), availabilityKey(tenant, sip),
-	} {
+		resumeKey(tenant, sip), freedKey(tenant, sip), availabilityKey(tenant, sip),
+	}
+	// The form's key names its call, which only the wrap-up key knows.
+	if callID, ok := s.b.get(ctx, wrapUpKey(tenant, sip)); ok {
+		keys = append(keys, wrapUpFormKey(tenant, sip, string(callID)))
+	}
+	for _, k := range keys {
 		_ = s.b.del(ctx, k)
 	}
+	_ = s.b.zrem(ctx, onlineSetKey(tenant), sip, s.now().UnixMilli())
 }
 
 // Status returns "online", "on_call", "wrap_up", or "offline", derived from

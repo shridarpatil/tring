@@ -85,7 +85,7 @@ func TestRingableTruthTable(t *testing.T) {
 				e.s.SetOnCall(ctx, e.tenant, sip, "gw-a")
 			}
 			if wrapUp {
-				e.s.SetWrapUp(ctx, e.tenant, sip, "call-1", time.Minute)
+				e.s.SetWrapUp(ctx, e.tenant, sip, "call-1", time.Time{}, false, time.Minute)
 			}
 			want[sip] = online && !onCall && !wrapUp
 		}
@@ -202,7 +202,7 @@ func TestWrapUpClearedOnlyForItsCall(t *testing.T) {
 		ctx := context.Background()
 		t.Cleanup(func() { forgetAll(e, []string{"1001"}) })
 		e.s.SetOnline(ctx, e.tenant, "1001", "gw-a")
-		e.s.SetWrapUp(ctx, e.tenant, "1001", "call-1", time.Minute)
+		e.s.SetWrapUp(ctx, e.tenant, "1001", "call-1", time.Time{}, false, time.Minute)
 		if err := e.s.ClearWrapUp(ctx, e.tenant, "1001", "call-2"); err != nil {
 			t.Fatalf("ClearWrapUp of another call's wrap-up = %v, want nil", err)
 		}
@@ -210,7 +210,7 @@ func TestWrapUpClearedOnlyForItsCall(t *testing.T) {
 
 		// A newer call's wrap-up replaces the first; the first's clear is stale.
 		wrapTTL := 400 * time.Millisecond
-		e.s.SetWrapUp(ctx, e.tenant, "1001", "call-2", wrapTTL)
+		e.s.SetWrapUp(ctx, e.tenant, "1001", "call-2", time.Time{}, false, wrapTTL)
 		e.s.ClearWrapUp(ctx, e.tenant, "1001", "call-1")
 		wantFacts(t, e, "1001", StatusWrapUp)
 
@@ -229,7 +229,7 @@ func TestFactsPrecedence(t *testing.T) {
 		// On a call beats everything, even with no online key: a call leg
 		// is busy whether or not the presence socket is up.
 		e.s.SetOnCall(ctx, e.tenant, "offline", "gw-a")
-		e.s.SetWrapUp(ctx, e.tenant, "offline", "call-1", time.Minute)
+		e.s.SetWrapUp(ctx, e.tenant, "offline", "call-1", time.Time{}, false, time.Minute)
 		wantFacts(t, e, "offline", StatusOnCall)
 		// Without the call, no online key is offline, wrap-up or not.
 		e.s.ClearOnCall(ctx, e.tenant, "offline", "gw-a")
@@ -238,11 +238,11 @@ func TestFactsPrecedence(t *testing.T) {
 		// On a call beats wrap-up.
 		e.s.SetOnline(ctx, e.tenant, "oncall", "gw-a")
 		e.s.SetOnCall(ctx, e.tenant, "oncall", "gw-a")
-		e.s.SetWrapUp(ctx, e.tenant, "oncall", "call-1", time.Minute)
+		e.s.SetWrapUp(ctx, e.tenant, "oncall", "call-1", time.Time{}, false, time.Minute)
 		wantFacts(t, e, "oncall", StatusOnCall)
 
 		e.s.SetOnline(ctx, e.tenant, "wrapup", "gw-a")
-		e.s.SetWrapUp(ctx, e.tenant, "wrapup", "call-1", time.Minute)
+		e.s.SetWrapUp(ctx, e.tenant, "wrapup", "call-1", time.Time{}, false, time.Minute)
 		wantFacts(t, e, "wrapup", StatusWrapUp)
 
 		e.s.SetOnline(ctx, e.tenant, "online", "gw-a")
@@ -267,7 +267,7 @@ func TestRingableManyAgentsOneRoundTrip(t *testing.T) {
 				e.s.SetOnCall(ctx, e.tenant, sip, "gw-b")
 			case 2:
 				if i%2 == 0 {
-					e.s.SetWrapUp(ctx, e.tenant, sip, "call-"+sip, time.Minute)
+					e.s.SetWrapUp(ctx, e.tenant, sip, "call-"+sip, time.Time{}, false, time.Minute)
 				}
 			}
 			want[sip] = online && i%3 != 1 && !(i%3 == 2 && i%2 == 0)
@@ -306,7 +306,7 @@ func TestDisabledStore(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s.SetOnline(ctx, "t1", "1001", "gw-a")
 			s.SetOnCall(ctx, "t1", "1001", "gw-a")
-			s.SetWrapUp(ctx, "t1", "1001", "call-1", time.Minute)
+			s.SetWrapUp(ctx, "t1", "1001", "call-1", time.Time{}, false, time.Minute)
 			// Nothing to clear is not a failure: no retry for a store that
 			// is off.
 			for name, err := range map[string]error{
@@ -363,7 +363,7 @@ func TestForgetRemovesFacts(t *testing.T) {
 		ctx := context.Background()
 		e.s.SetOnline(ctx, e.tenant, "1001", "gw-a")
 		e.s.SetOnCall(ctx, e.tenant, "1001", "gw-a")
-		e.s.SetWrapUp(ctx, e.tenant, "1001", "call-1", time.Minute)
+		e.s.SetWrapUp(ctx, e.tenant, "1001", "call-1", time.Time{}, false, time.Minute)
 		e.s.Forget(ctx, e.tenant, "1001")
 		wantFacts(t, e, "1001", StatusOffline)
 		// Online again under the same name: nothing of the old agent remains.
@@ -384,12 +384,12 @@ func TestMemDropsExpired(t *testing.T) {
 		sip := fmt.Sprintf("a%d", i)
 		s.SetOnline(ctx, "t1", sip, "gw-a")
 		s.SetOnCall(ctx, "t1", sip, "gw-a")
-		s.SetWrapUp(ctx, "t1", sip, "call", time.Minute)
+		s.SetWrapUp(ctx, "t1", sip, "call", time.Time{}, false, time.Minute)
 	}
 	clk.add(2*time.Minute + time.Second)
 	s.SetOnline(ctx, "t1", "fresh", "gw-a") // any write sweeps
-	if n := m.size(); n != 1 {
-		t.Errorf("in-process store holds %d keys after expiry, want 1", n)
+	if n := m.size(); n != 2 {              // fresh's online key and the tenant's online set
+		t.Errorf("in-process store holds %d keys after expiry, want 2", n)
 	}
 }
 
@@ -407,8 +407,13 @@ func TestMemConcurrentUse(t *testing.T) {
 				sip := fmt.Sprintf("a%d", i%10)
 				s.SetOnline(ctx, "t1", sip, holder)
 				s.SetOnCall(ctx, "t1", sip, holder)
-				s.SetWrapUp(ctx, "t1", sip, holder, time.Minute)
+				s.SetWrapUp(ctx, "t1", sip, holder, time.Time{}, false, time.Minute)
+				s.SetResume(ctx, "t1", sip, holder, Resume{Room: "r"}, time.Minute)
 				_, _ = s.Ringable(ctx, "t1", []string{sip, "a0"})
+				_, _ = s.OnlineAgents(ctx, "t1")
+				_, _ = s.ResumeFor(ctx, "t1", sip)
+				_, _ = s.WrapUpFor(ctx, "t1", sip)
+				s.ClearResume(ctx, "t1", sip, holder, "r")
 				_ = s.Facts(ctx, "t1", sip)
 				s.ClearOnCall(ctx, "t1", sip, holder)
 				s.ClearWrapUp(ctx, "t1", sip, holder)
@@ -428,6 +433,15 @@ func TestFactKeysAreTenantScoped(t *testing.T) {
 	}
 	if got := wrapUpKey("t1", "1001"); got != "presence:wrapup:t1:1001" {
 		t.Errorf("wrapUpKey = %q", got)
+	}
+	if got := onlineSetKey("t1"); got != "presence:onlineset:t1" {
+		t.Errorf("onlineSetKey = %q", got)
+	}
+	if got := resumeKey("t1", "1001"); got != "presence:resume:t1:1001" {
+		t.Errorf("resumeKey = %q", got)
+	}
+	if got := wrapUpFormKey("t1", "1001", "call-1"); got != "presence:wrapupform:t1:1001:call-1" {
+		t.Errorf("wrapUpFormKey = %q", got)
 	}
 }
 
@@ -463,10 +477,22 @@ func (failingBackend) compareDelete(context.Context, string, string) (bool, erro
 
 func (failingBackend) zrem(context.Context, string, string, int64) error { return errDown }
 
+func (failingBackend) compareDeleteAndZRem(context.Context, string, string, string, string, int64) (bool, error) {
+	return false, errDown
+}
+
+func (failingBackend) compareDeleteWith(context.Context, string, string, ...string) (bool, error) {
+	return false, errDown
+}
+
+func (failingBackend) compareJSONDelete(context.Context, string, map[string]string) (bool, error) {
+	return false, errDown
+}
+
 // A clear the store could not make reports it, so the gateway can retry it.
 func TestClearsReportAStoreFailure(t *testing.T) {
 	ctx := context.Background()
-	s := &Store{b: failingBackend{newMemBackend(time.Now)}, now: time.Now, onCallTTL: TTL}
+	s := &Store{b: failingBackend{newMemBackend(time.Now)}, now: time.Now, onCallTTL: TTL, onlineTTL: TTL}
 	if err := s.ClearOnline(ctx, "t1", "1001", "gw-a"); !errors.Is(err, errDown) {
 		t.Errorf("ClearOnline = %v, want the store's error", err)
 	}
@@ -475,5 +501,8 @@ func TestClearsReportAStoreFailure(t *testing.T) {
 	}
 	if err := s.ClearWrapUp(ctx, "t1", "1001", "call-1"); !errors.Is(err, errDown) {
 		t.Errorf("ClearWrapUp = %v, want the store's error", err)
+	}
+	if err := s.ClearResume(ctx, "t1", "1001", "gw-a", "room-1"); !errors.Is(err, errDown) {
+		t.Errorf("ClearResume = %v, want the store's error", err)
 	}
 }

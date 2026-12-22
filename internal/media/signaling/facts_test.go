@@ -61,8 +61,8 @@ func (r *factRecorder) ClearOnCall(ctx context.Context, tenant, sip, holder stri
 	return err
 }
 
-func (r *factRecorder) SetWrapUp(ctx context.Context, tenant, sip, callID string, ttl time.Duration) {
-	r.Store.SetWrapUp(ctx, tenant, sip, callID, ttl)
+func (r *factRecorder) SetWrapUp(ctx context.Context, tenant, sip, callID string, endsAt time.Time, require bool, ttl time.Duration) {
+	r.Store.SetWrapUp(ctx, tenant, sip, callID, endsAt, require, ttl)
 	r.record(ctx, "SetWrapUp", tenant, sip)
 }
 
@@ -497,9 +497,9 @@ func (f *stallingFacts) ClearOnCall(ctx context.Context, tenant, sip, holder str
 	return f.Store.ClearOnCall(ctx, tenant, sip, holder)
 }
 
-func (f *stallingFacts) SetWrapUp(ctx context.Context, tenant, sip, callID string, ttl time.Duration) {
+func (f *stallingFacts) SetWrapUp(ctx context.Context, tenant, sip, callID string, endsAt time.Time, require bool, ttl time.Duration) {
 	if !f.stall(ctx, sip) {
-		f.Store.SetWrapUp(ctx, tenant, sip, callID, ttl)
+		f.Store.SetWrapUp(ctx, tenant, sip, callID, endsAt, require, ttl)
 	}
 }
 

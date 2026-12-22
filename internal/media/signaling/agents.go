@@ -28,7 +28,7 @@ type factWriter interface {
 	ClearOnline(ctx context.Context, tenant, sip, holder string) error
 	SetOnCall(ctx context.Context, tenant, sip, holder string)
 	ClearOnCall(ctx context.Context, tenant, sip, holder string) error
-	SetWrapUp(ctx context.Context, tenant, sip, callID string, ttl time.Duration)
+	SetWrapUp(ctx context.Context, tenant, sip, callID string, endsAt time.Time, require bool, ttl time.Duration)
 	ClearWrapUp(ctx context.Context, tenant, sip, callID string) error
 }
 
@@ -249,7 +249,7 @@ func (s *Server) refreshFacts() {
 		stalled := false
 		if left := time.Until(x.w.endsAt); current && left > 0 {
 			stalled = s.writeFact(func(ctx context.Context) {
-				facts.SetWrapUp(ctx, tenant, sip, x.w.callID.String(), left+wrapUpFactSlack)
+				facts.SetWrapUp(ctx, tenant, sip, x.w.callID.String(), x.w.endsAt, x.w.require, left+wrapUpFactSlack)
 			})
 		}
 		fl.Unlock()

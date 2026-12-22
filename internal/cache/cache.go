@@ -329,6 +329,114 @@ func (c *Cache) Probe(ctx context.Context, keys, zsets []string, min int64) (exi
 	return exists, above, true
 }
 
+// ZRangeAbove returns the members of the sorted set at key scored strictly
+// above min. ok is false on a nil cache or a Redis error, so the caller can
+// tell "none" from "could not ask"; a missing key is an empty answer.
+func (c *Cache) ZRangeAbove(ctx context.Context, key string, min int64) ([]string, bool) {
+	if c == nil {
+		return nil, false
+	}
+	m, err := c.rdb.ZRangeByScore(ctx, key, &redis.ZRangeBy{
+		Min: "(" + strconv.FormatInt(min, 10), Max: "+inf",
+	}).Result()
+	if err != nil {
+		return nil, false
+	}
+	return m, true
+}
+
+// SetAndZAdd stores val at key with ttl and, in the same transaction, does what
+// ZAdd does for member of zset (add or rescore, prune at or below pruneMax,
+// expire the set in zttl), so a value and its entry in an index set are
+// written together.
+func (c *Cache) SetAndZAdd(ctx context.Context, key string, val []byte, ttl time.Duration,
+	zset, member string, score, pruneMax int64, zttl time.Duration) error {
+	if c == nil {
+		return errors.New("cache: redis not configured")
+	}
+	pipe := c.rdb.TxPipeline()
+	pipe.Set(ctx, key, val, ttl)
+	pipe.ZRemRangeByScore(ctx, zset, "-inf", strconv.FormatInt(pruneMax, 10))
+	pipe.ZAdd(ctx, zset, redis.Z{Score: float64(score), Member: member})
+	pipe.PExpire(ctx, zset, zttl)
+	_, err := pipe.Exec(ctx)
+	return err
+}
+
+// CompareDeleteAndZRem deletes key only while it holds owner and, in the same
+// script, removes member from zset only when that delete happened; members
+// scored at or below pruneMax are dropped either way. Being one script, no
+// other writer's SetAndZAdd can land between the delete and the removal and
+// leave its value without its index entry. deleted reports whether key was
+// owner's.
+func (c *Cache) CompareDeleteAndZRem(ctx context.Context, key, owner, zset, member string, pruneMax int64) (bool, error) {
+	if c == nil {
+		return false, errors.New("cache: redis not configured")
+	}
+	n, err := c.rdb.Eval(ctx, `
+redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', ARGV[3])
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  redis.call('DEL', KEYS[1])
+  redis.call('ZREM', KEYS[2], ARGV[2])
+  return 1
+end
+return 0`, []string{key, zset}, owner, member, pruneMax).Int()
+	return n == 1, err
+}
+
+// SetAll stores every value in vals with the same ttl in one transaction, so
+// keys that belong together appear and expire together. Best-effort like Set.
+func (c *Cache) SetAll(ctx context.Context, vals map[string][]byte, ttl time.Duration) {
+	if c == nil || len(vals) == 0 {
+		return
+	}
+	pipe := c.rdb.TxPipeline()
+	for k, v := range vals {
+		pipe.Set(ctx, k, v, ttl)
+	}
+	_, _ = pipe.Exec(ctx)
+}
+
+// CompareDeleteWith deletes key only while it holds owner and, in the same
+// script, deletes every key in also whatever key held: for keys that belong
+// to owner alone (their names say so), which are stale once owner is cleared
+// whether or not owner still holds key. deleted reports whether key was
+// owner's.
+func (c *Cache) CompareDeleteWith(ctx context.Context, key, owner string, also ...string) (bool, error) {
+	if c == nil {
+		return false, errors.New("cache: redis not configured")
+	}
+	n, err := c.rdb.Eval(ctx, `
+local n = 0
+if redis.call('GET', KEYS[1]) == ARGV[1] then n = redis.call('DEL', KEYS[1]) end
+for i = 2, #KEYS do redis.call('DEL', KEYS[i]) end
+return n`, append([]string{key}, also...), owner).Int()
+	return n == 1, err
+}
+
+// CompareJSONDelete deletes key only while its value is a JSON object whose
+// string fields named in want hold exactly those values, in one script. A
+// missing key or a value that is not such an object deletes nothing.
+func (c *Cache) CompareJSONDelete(ctx context.Context, key string, want map[string]string) (bool, error) {
+	if c == nil {
+		return false, errors.New("cache: redis not configured")
+	}
+	args := make([]any, 0, 2*len(want))
+	for f, v := range want {
+		args = append(args, f, v)
+	}
+	n, err := c.rdb.Eval(ctx, `
+local raw = redis.call('GET', KEYS[1])
+if not raw then return 0 end
+local ok, v = pcall(cjson.decode, raw)
+if not ok or type(v) ~= 'table' then return 0 end
+for i = 1, #ARGV, 2 do
+  if v[ARGV[i]] ~= ARGV[i + 1] then return 0 end
+end
+return redis.call('DEL', KEYS[1])`, []string{key}, args...).Int()
+	return n == 1, err
+}
+
 // Close releases the Redis connection pool. Safe on a nil cache.
 func (c *Cache) Close() error {
 	if c == nil {

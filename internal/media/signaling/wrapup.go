@@ -130,7 +130,7 @@ func (s *Server) startWrapUp(pid room.ParticipantID, leg agentLeg, d time.Durati
 	s.mu.Unlock()
 	facts := s.presenceFacts()
 	s.writeFact(func(ctx context.Context) {
-		facts.SetWrapUp(ctx, leg.tenant, leg.sip, w.callID.String(), d+wrapUpFactSlack)
+		facts.SetWrapUp(ctx, leg.tenant, leg.sip, w.callID.String(), w.endsAt, w.require, d+wrapUpFactSlack)
 	})
 	s.clearOnCall(leg.tenant, leg.sip)
 	fl.Unlock()
