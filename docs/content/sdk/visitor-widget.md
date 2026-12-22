@@ -24,7 +24,7 @@ visitor taps "Call"
   → GET  https://www.example.com/tring/visitor-credentials   (your backend, with the visitor's cookies)
         → POST https://tring.example.com/v1/guest-credentials (your backend → Tring, tenant API key)
         ← { gateway_url, flow_id, token, ice_servers }
-  → widget opens wss://<gateway>/rtc?token=…  → visitor joins the IVR flow
+  → widget opens wss://<your Tring api>/rtc?token=…  → visitor joins the IVR flow
 ```
 
 - The widget fetches credentials with a **GET** request that includes cookies (`credentials: "include"`), so your session cookie identifies the visitor.
@@ -62,13 +62,13 @@ These go on the `<script>` tag.
 | `data-button-label` | `Call support` | Text on the floating launcher. |
 | `data-title` | `Support` | Heading on the call sheet. Its first letter is used as the avatar. |
 | `data-render-button` | `true` | Set to `"false"` to hide the floating launcher. Calls then start only from `data-tring-call` elements. |
-| `data-gateway-url` | none | Gateway base URL to connect to without a credentials endpoint. See the caution below. |
+| `data-gateway-url` | none | The `/rtc` base URL (the api's public URL) to connect to without a credentials endpoint. See the caution below. |
 | `data-flow-id` | none | Flow UUID to use with `data-gateway-url`. |
 
 The `<script>` tag needs `data-credentials-url` or `data-gateway-url`. Without either, the widget logs an error to the console and doesn't render. If both are set, the values returned by the credentials endpoint win.
 
 :::caution
-`data-gateway-url` and `data-flow-id` connect without a token. The current media gateway (`/rtc`) rejects any connection without a valid token (HTTP 401 on the WebSocket upgrade), so this setup fails and the call sheet shows "signaling socket error". There is no attribute for a static token. Use `data-credentials-url`.
+`data-gateway-url` and `data-flow-id` connect without a token. `/rtc` rejects any connection without a valid token (HTTP 401 on the WebSocket upgrade), so this setup fails and the call sheet shows "signaling socket error". There is no attribute for a static token. Use `data-credentials-url`.
 :::
 
 ## Your credentials endpoint
@@ -94,7 +94,7 @@ Content-Type: application/json
 
 ```json
 {
-  "gateway_url": "https://gw.tring.example.com",
+  "gateway_url": "https://tring.example.com",
   "flow_id": "11111111-2222-3333-4444-555555555555",
   "token": "eyJ…",
   "ice_servers": [{ "urls": ["stun:stun.example.com:3478"] }]
@@ -307,7 +307,7 @@ Hooks you can target:
 | "no flow for this guest call — pass flow_id, or set a default flow in Settings" | You didn't send `flow_id`, and the tenant has no default flow. |
 | "flow not found or inactive" / "invalid flow_id" | The `flow_id` is wrong, belongs to another tenant, or the flow is inactive. |
 | "signaling socket error" or "token rejected" | You're using `data-gateway-url` without a token, the token expired (2 minutes), or a token was used twice (for example, a cached response). Mint a new one per call and send `Cache-Control: no-store`. |
-| Stuck on "Calling…", no audio | The browser can't reach the gateway over UDP. Check `TRING_GATEWAY_PUBLIC_URL` and `TRING_PUBLIC_IP`, and configure TURN for restrictive networks. |
+| Stuck on "Calling…", no audio | The browser can't reach the gateway's media ports over UDP. Check `TRING_GATEWAY_PUBLIC_URL` and `TRING_PUBLIC_IP`, and configure TURN for restrictive networks. |
 | No ringback or audio until you tap | The browser blocked autoplay. The Call tap normally unlocks it. Make sure calls start from a real click. |
 | Agent rings but the caller hears silence while waiting | Upload an audio file and select tenant or team **Hold music**. An empty setting provides no waiting music. |
 

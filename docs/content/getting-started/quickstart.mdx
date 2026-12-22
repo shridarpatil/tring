@@ -113,13 +113,13 @@ Follow the logs with `docker compose logs -f`. Stop everything with `docker comp
 For anything beyond localhost, the network settings are what people get wrong. Set at least these in `.env` (section 5 of `.env.example` explains each):
 
 ```bash
-TRING_GATEWAY_PUBLIC_URL=https://gw.example.com   # browser-reachable, must reach /rtc
+TRING_GATEWAY_PUBLIC_URL=https://tring.example.com   # the api's public URL: the api serves /rtc and relays it to the gateway
 TRING_PUBLIC_IP=203.0.113.10                      # public / Elastic IP of the gateway
 TRING_REDIS_ADDR=127.0.0.1:6379                   # required when gateway auth is on
 ```
 
 <Aside type="danger">
-Never expose FreeSWITCH's ESL port (`8021`), Postgres or Redis to the internet. Put TLS in front of the API and gateway, and only open the ports your trunk provider needs, from their IP ranges.
+Never expose FreeSWITCH's ESL port (`8021`), Postgres or Redis to the internet. Put TLS in front of the API: it serves `/rtc` and relays it to the gateway, so the gateway needs no public hostname and only its media UDP ports are public. Only open the ports your trunk provider needs, from their IP ranges.
 </Aside>
 
 ## Next steps

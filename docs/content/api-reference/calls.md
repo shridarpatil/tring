@@ -462,7 +462,7 @@ curl -sS -X POST "$TRING_URL/v1/calls/c0ffee00-6666-4a00-8f00-000000000004/super
 
 ```json
 {
-  "gateway_url": "https://gw.example.com",
+  "gateway_url": "https://tring.example.com",
   "room": "web-example-room-1",
   "token": "eyJhbGciOi...REDACTED",
   "ice_servers": [
@@ -473,7 +473,7 @@ curl -sS -X POST "$TRING_URL/v1/calls/c0ffee00-6666-4a00-8f00-000000000004/super
 
 | Field | Description |
 |---|---|
-| `gateway_url` | Browser-reachable media gateway base URL. |
+| `gateway_url` | Browser-reachable `/rtc` base URL: the api's public URL, which relays to a gateway. |
 | `room` | The room the token is pinned to. |
 | `token` | Supervisor token, valid for **2 minutes**: long enough to open the gateway connection. |
 | `ice_servers` | STUN/TURN servers for the browser, in `RTCIceServer` shape. |

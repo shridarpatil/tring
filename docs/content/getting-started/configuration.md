@@ -324,7 +324,7 @@ These are not in `.env.example` but are read by the binaries, Compose or FreeSWI
 
 - Replace every secret: `TRING_JWT_SECRET`, `TRING_ESL_PASSWORD`, `TRING_ADMIN_PASSWORD` (before first boot). `make .env` / `install.sh` generate these. The Postgres password in `TRING_DSN` is not generated; the compose file publishes Postgres on `127.0.0.1` only.
 - Set `TRING_SECRETS_KEY` so SIP passwords are encrypted at rest, and back it up outside the database backups. The api logs a warning on every start while it is empty.
-- Serve the api and gateway over HTTPS behind a TLS proxy; set `TRING_GATEWAY_PUBLIC_URL=https://…` and `TRING_TRUSTED_PROXIES` to the proxy's address.
+- Serve the api over HTTPS behind a TLS proxy (the gateway's `8087` stays private); set `TRING_GATEWAY_PUBLIC_URL=https://…` and `TRING_TRUSTED_PROXIES` to the proxy's address.
 - Set `TRING_PUBLIC_IP`, set `TRING_GATEWAY_UDP_MUX_PORT`, and open only the media ports you use.
 - Keep `TRING_GATEWAY_REQUIRE_AUTH=true` and `TRING_RTC_DEV_TOKENS=false`.
 - Keep ESL (`8021`), Postgres and Redis off the public internet.

@@ -21,7 +21,7 @@ The widget renders:
         data-token-url="/tring/agent-token"></script>
 ```
 
-`/tring/agent-token` is an endpoint on **your** backend. It checks that the agent is logged in, mints a token with your API key, and returns the JSON. The response also includes the gateway URL and ICE servers, so that one attribute is usually all you need.
+`/tring/agent-token` is an endpoint on **your** backend. It checks that the agent is logged in, mints a token with your API key, and returns the JSON. The response also includes the `/rtc` URL (`gateway_url`) and ICE servers, so that one attribute is usually all you need.
 
 ## Attributes
 
@@ -29,7 +29,7 @@ The widget renders:
 |---|---|
 | `data-token-url` | Your endpoint that returns `{ token, gateway_url?, ice_servers? }` for the logged-in agent. The widget fetches it with GET, with same-origin cookies (`credentials: "same-origin"`): once at start-up, again on every reconnect, and again before each transfer-list request. **Recommended.** |
 | `data-token` | A static agent JWT, for example rendered into a server-side page. It can't be refreshed: once it expires (5 minutes), reconnects fail until the page reloads. Use it with `data-gateway-url`. |
-| `data-gateway-url` | Gateway base URL, for example `https://gw.tring.example.com`. Optional with `data-token-url` (the token response carries `gateway_url`); required with `data-token`. If set, it overrides the response. |
+| `data-gateway-url` | The `/rtc` base URL (the api's public URL), for example `https://tring.example.com`. Optional with `data-token-url` (the token response carries `gateway_url`); required with `data-token`. If set, it overrides the response. |
 | `data-api-base` | Tring API base URL, used for the transfer target list. By default the widget derives it from its own `src` (it strips `/sdk/agent.js`). Set it only if you load `agent.js` from somewhere other than your Tring API, such as your own CDN. |
 
 The `<script>` tag needs `data-token` or `data-token-url`. Without either, the widget logs an error to the console and doesn't start.
@@ -49,7 +49,7 @@ Authorization: Bearer <tenant API key>
 {
   "token": "eyJ…",
   "expires_at": "2026-01-01T12:05:00Z",
-  "gateway_url": "https://gw.tring.example.com",
+  "gateway_url": "https://tring.example.com",
   "ice_servers": [{ "urls": ["stun:stun.example.com:3478"] }]
 }
 ```

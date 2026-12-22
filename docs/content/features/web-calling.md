@@ -51,7 +51,7 @@ The browser never holds your API key. Your backend calls Tring with the key and 
 
    ```json
    {
-     "gateway_url": "https://gw.example.com",
+     "gateway_url": "https://tring.example.com",
      "flow_id": "<flow-uuid>",
      "token": "<gateway call token>",
      "ice_servers": [{ "urls": "turns:turn.example.com:443", "username": "…", "credential": "…" }]

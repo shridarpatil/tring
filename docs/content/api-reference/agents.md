@@ -222,7 +222,7 @@ curl -sS "$TRING_URL/v1/agents/agent-1042/token" \
 {
   "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.example.signature",
   "expires_at": "2026-10-16T09:46:07.512843+05:30",
-  "gateway_url": "https://gw.example.com",
+  "gateway_url": "https://tring.example.com",
   "ice_servers": [
     { "urls": "stun:stun.example.com:3478" }
   ]
@@ -233,7 +233,7 @@ curl -sS "$TRING_URL/v1/agents/agent-1042/token" \
 |---|---|
 | `token` | The agent token (JWT). Valid for **5 minutes**. |
 | `expires_at` | When the token expires. |
-| `gateway_url` | Media gateway URL the widget connects to. Left out if `TRING_GATEWAY_PUBLIC_URL` isn't set. |
+| `gateway_url` | The `/rtc` base URL the widget connects to: the api's public URL, which relays to a gateway. Left out if `TRING_GATEWAY_PUBLIC_URL` isn't set. |
 | `ice_servers` | STUN/TURN servers in `RTCIceServer` format. Left out if none are configured. |
 
 Pass this response through unchanged from the endpoint your widget's `data-token-url` points at, and the widget needs no other configuration. The token is also accepted by the agent's own call-control routes (`/v1/sdk/*`). See [Authentication](/tring/api-reference/authentication/#agent-tokens).

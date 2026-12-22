@@ -80,7 +80,7 @@ Put the credential endpoints you build behind your own authentication. For anony
 - **A secure context.** The microphone needs HTTPS (`localhost` also counts). On plain `http://`, mobile Safari has no `navigator.mediaDevices` at all, and the SDK fails with "Microphone needs HTTPS".
 - **WebRTC, `getUserMedia` and WebSocket.** The bundles target Chrome 100+, Edge 100+, Firefox 100+ and Safari 15+.
 - **A user gesture for the microphone on iOS.** The visitor widget asks for the mic as soon as the visitor taps Call, before any network request, because iOS Safari only grants it while the tap is still active. Screen sharing (`getDisplayMedia`) also needs a click.
-- **Network access to the gateway.** The browser must reach `TRING_GATEWAY_PUBLIC_URL` over HTTPS/WSS (signaling) and UDP (media). Users on networks that block UDP need TURN, configured on the server; TURN servers reach the browser in the `ice_servers` field of the credential responses.
+- **Network access to the gateway.** The browser must reach `TRING_GATEWAY_PUBLIC_URL` (the api) over HTTPS/WSS (signaling) and the gateway's media ports over UDP. Users on networks that block UDP need TURN, configured on the server; TURN servers reach the browser in the `ice_servers` field of the credential responses.
 
 ## Production checklist
 

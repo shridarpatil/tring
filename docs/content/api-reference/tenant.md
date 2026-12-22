@@ -279,7 +279,7 @@ curl -sS -X POST "$TRING_URL/v1/guest-credentials" \
 
 ```json
 {
-  "gateway_url": "https://gw.example.com",
+  "gateway_url": "https://tring.example.com",
   "flow_id": "4c8b1f20-0000-4000-8000-0000000000f1",
   "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.example.signature",
   "ice_servers": [
@@ -295,7 +295,7 @@ curl -sS -X POST "$TRING_URL/v1/guest-credentials" \
 
 | Field | Description |
 |---|---|
-| `gateway_url` | The media gateway URL the browser connects to (`TRING_GATEWAY_PUBLIC_URL`). |
+| `gateway_url` | The `/rtc` base URL the browser connects to (`TRING_GATEWAY_PUBLIC_URL`): the api's public URL. |
 | `flow_id` | The flow the call is pinned to. |
 | `token` | The visitor call token. Valid for **2 minutes**, and only for **one** call. |
 | `ice_servers` | STUN/TURN servers in the browser's `RTCIceServer` format. TURN entries appear only if TURN is configured. With a TURN secret, each response gets its own short-lived TURN credential. |
