@@ -240,8 +240,6 @@ func TestUsersRenameSipOnCallPresence(t *testing.T) {
 	id := createAgentUser(t, h, admin, "ivy")
 	ctx := context.Background()
 	pres := presence.New(c)
-	// On a call is only reported for a connected agent.
-	pres.SetOnline(ctx, f.TenantID.String(), "ivy", "gw-test")
 	pres.SetOnCall(ctx, f.TenantID.String(), "ivy", "gw-test")
 	t.Cleanup(func() { pres.Forget(ctx, f.TenantID.String(), "ivy") })
 	if rec := doReq(t, h, "PATCH", "/v1/users/"+id.String(), admin, `{"sip_username":"ivy2"}`); rec.Code != http.StatusConflict {

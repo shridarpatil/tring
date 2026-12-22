@@ -23,7 +23,9 @@
 //     that ended the call, cleared only for that call.
 //
 // Ringable = online ∧ not on a call ∧ not in wrap-up, and the single status
-// (Status, Facts) is derived from the three rather than stored.
+// (Status, Facts) is derived from the three rather than stored: on_call
+// whenever a live on-call entry exists (even with no online fact), else
+// offline without the online fact, else wrap_up, else online.
 //
 // Backed by the generic internal/cache (Redis), or by an in-process store
 // (NewMem) with the same semantics for a gateway without Redis. A nil *Store —

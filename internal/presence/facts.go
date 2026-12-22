@@ -120,9 +120,11 @@ func (s *Store) Ringable(ctx context.Context, tenant string, sips []string) (rin
 	return ringable, true
 }
 
-// Facts returns the derived status of one agent: StatusOffline, StatusOnCall,
-// StatusWrapUp or StatusOnline, in that order of precedence after offline.
-// A store that cannot answer reads as offline.
+// Facts returns the derived status of one agent. On a call comes first, with
+// or without the online fact: a call leg is busy whether or not the agent's
+// presence socket is up, and the api's rename guard and dashboard rely on
+// seeing it. Then offline (no online fact), wrap-up, online. A store that
+// cannot answer reads as offline.
 func (s *Store) Facts(ctx context.Context, tenant, sip string) string {
 	if !s.Enabled() {
 		return StatusOffline
@@ -132,10 +134,10 @@ func (s *Store) Facts(ctx context.Context, tenant, sip string) string {
 		return StatusOffline
 	}
 	switch f := facts[0]; {
-	case !f.online:
-		return StatusOffline
 	case f.onCall:
 		return StatusOnCall
+	case !f.online:
+		return StatusOffline
 	case f.wrapUp:
 		return StatusWrapUp
 	}

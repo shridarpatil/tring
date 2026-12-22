@@ -215,9 +215,13 @@ func TestFactsPrecedence(t *testing.T) {
 		sips := []string{"offline", "oncall", "wrapup", "online"}
 		t.Cleanup(func() { forgetAll(e, sips) })
 
-		// Offline beats everything: no online key, whatever else is set.
+		// On a call beats everything, even with no online key: a call leg
+		// is busy whether or not the presence socket is up.
 		e.s.SetOnCall(ctx, e.tenant, "offline", "gw-a")
 		e.s.SetWrapUp(ctx, e.tenant, "offline", "call-1", time.Minute)
+		wantFacts(t, e, "offline", StatusOnCall)
+		// Without the call, no online key is offline, wrap-up or not.
+		e.s.ClearOnCall(ctx, e.tenant, "offline", "gw-a")
 		wantFacts(t, e, "offline", StatusOffline)
 
 		// On a call beats wrap-up.

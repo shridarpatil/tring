@@ -407,3 +407,18 @@ func TestStatusDerivedForTheAPI(t *testing.T) {
 		t.Fatalf("after close: status %q, want offline", got)
 	}
 }
+
+// A call leg makes the agent busy with or without a presence socket: the api
+// (rename guard, dashboard) reads on_call, and offline once the leg ends.
+func TestStatusOnCallWithoutPresenceSocket(t *testing.T) {
+	t.Parallel()
+	e := newFactsEnv(t)
+	p := e.join()
+	if got := e.status(); got != presence.StatusOnCall {
+		t.Fatalf("leg up, no presence socket: status %q, want on_call", got)
+	}
+	e.s.releaseAgentLeg(p.ID())
+	if got := e.status(); got != presence.StatusOffline {
+		t.Fatalf("leg ended, no presence socket: status %q, want offline", got)
+	}
+}
