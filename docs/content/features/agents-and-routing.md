@@ -59,7 +59,7 @@ Two separate things decide whether an agent can be rung:
 
 | | Controlled by | Meaning |
 |---|---|---|
-| **Presence** | The agent's browser | The widget holds a presence socket to the gateway. Connected and idle is `online`; in a call is `on_call`; filling in the [wrap-up](#call-wrap-up) after a call is `wrap_up`; disconnected is `offline`. Stored in Redis with a 30-second TTL, refreshed every 10 seconds, so a crashed browser drops out within 30 seconds. |
+| **Presence** | The agent's browser | The widget holds a presence socket to the gateway. Connected and idle is `online`; filling in the [wrap-up](#call-wrap-up) after a call is `wrap_up`; disconnected is `offline`. `on_call` follows the call itself: an agent with a live call leg is `on_call` even if their socket has dropped. The online fact is stored in Redis with a 30-second TTL, refreshed every 10 seconds, so a crashed browser drops out within 30 seconds. The on-call and wrap-up facts are separate keys; see [agent state in Redis](/tring/architecture/state-and-ha/#agent-state-in-redis). |
 | **Availability** | Your backend | `available_for_calls`. Set it with `POST /v1/agents/{id}/availability` and `{"available": false}` when the agent goes on break. |
 
 ```bash
@@ -75,7 +75,9 @@ Each change updates the live dashboard. An agent who is connected but unavailabl
 Unavailable agents are never rung, whatever the target: a team, "all available agents", or one specific agent. They're also left out of the agent widget's transfer picker, and a blind transfer to one is refused straight away.
 :::
 
-Presence needs Redis (`TRING_REDIS_ADDR`). Without it, the console cannot show who is online.
+An agent's idle time restarts when their call ends (or their wrap-up ends, if they have one) and when they come back from Away.
+
+Presence is kept in Redis (`TRING_REDIS_ADDR`). A process that runs the gateway role keeps it in memory when there is no Redis, so the console still shows who is online. An api-only process without Redis cannot show who is online.
 
 ## Call wrap-up
 

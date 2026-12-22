@@ -30,7 +30,8 @@ Wherever a path has `{id}` on this page, you can pass either the agent's UUID **
 | `status` | Meaning |
 |---|---|
 | `online` | Connected and available. Can be rung. |
-| `on_call` | Connected and busy on a call. |
+| `on_call` | Busy on a call. Reported even if the agent's socket has dropped, as long as a call leg is live. |
+| `wrap_up` | Connected, filling in the post-call wrap-up. Not rung. |
 | `away` | Connected, but `available_for_calls` is `false`. |
 | `offline` | Not connected. |
 | `unknown` | Only in the legacy SIP mode: Tring couldn't reach FreeSWITCH to check. |

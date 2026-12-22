@@ -20,7 +20,7 @@ The `tring` container (REST API and console) holds no calls. To restart or upgra
 From this release the gateway decides whether to ring an agent from three Redis facts (online, on a call, in wrap-up) instead of its own memory. See [agent state in Redis](/tring/architecture/state-and-ha/#agent-state-in-redis).
 
 1. Restart the api and the gateway together, outside call hours (`docker compose pull && docker compose up -d`).
-2. For up to 30 s after the restart the console can show agents offline, until their sockets reconnect and write the new keys. Nobody is rung in that window.
+2. For up to 30 s after the restart the console can show agents offline, until their sockets reconnect and write the new keys. An agent is rung again as soon as their socket reconnects.
 3. The old `presence:agent:*` keys are no longer read and expire by themselves.
 4. A wrap-up now survives a gateway restart (the agent stays in wrap-up for the remaining time plus 10 s).
 5. If Redis is unreachable, nobody is rung until it is back.

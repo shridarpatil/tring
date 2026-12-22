@@ -199,7 +199,7 @@ each participant's audio to the others.
 8. **The ring.** Each online agent already holds a quiet **presence socket**
    (registered at login). To ring them the gateway just **pushes an `incoming`
    message** down those sockets and their widget rings — no phone network, just a
-   message on an open connection. The gateway rings an agent only if Redis says they are online, not on a call, not in wrap-up and not Away (and no other ring has them reserved), and if their presence socket is on this gateway; a fact it cannot read means no ring (see [agent state in Redis](/tring/architecture/state-and-ha/#agent-state-in-redis)). Rings up to 30s, else `no_answer`.
+   message on an open connection. Whether an agent can be rung is read from shared state in Redis; see [agent state in Redis](/tring/architecture/state-and-ha/#agent-state-in-redis). Rings up to 30s, else `no_answer`.
 9. **An agent accepts.** Their browser grabs its mic and opens its own `join` into
    the **same room** (same handshake as step 5). First to answer wins; the rest
    stop ringing.
