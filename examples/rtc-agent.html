@@ -22,10 +22,12 @@
 <p><small>Go online here, then place a call from <code>rtc-test.html</code> into a
 flow whose Transfer node targets this agent (by <b>agent_sip</b> = your name, or a
 team you're in). You'll be rung; Accept to join the caller. Requires the gateway
-with <code>TRING_RTC_DEV_TOKENS=true</code>.</small></p>
+with <code>TRING_RTC_DEV_TOKENS=true</code>. The page fetches
+<code>/rtc/dev-token</code> from the gateway port (8087); it is not served on the
+api's port.</small></p>
 
 <label>Gateway base URL</label>
-<input id="base" value="http://localhost:8088" />
+<input id="base" value="http://localhost:8087" />
 <label>Your agent name (sip)</label>
 <input id="name" value="agent" />
 

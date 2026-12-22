@@ -362,7 +362,9 @@ func startGateway(d *deps) (*gatewayRole, error) {
 		}
 	}()
 	go func() {
-		logger.Info("gateway listening", "addr", g.srv.Addr)
+		// Both addresses, so a gateway the api can't reach (another box, a
+		// custom port, a stale advertise) is diagnosable from this one line.
+		logger.Info("gateway listening", "addr", g.srv.Addr, "rtc_advertise", k.String("gateway_rtc_advertise"))
 		if err := g.srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("gateway serve failed", "err", err)
 			os.Exit(1)

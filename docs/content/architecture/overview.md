@@ -137,6 +137,10 @@ has stopped to the front of the queue. There is one path for one gateway or
 many, and no fallback: without Redis or the api, callers ring to the park
 limit.
 
+This release does not yet make more than one gateway work: agents are rung
+only by the gateway their presence socket is on, so a call pulled by another
+gateway cannot ring them.
+
 Outbound PSTN is originated through the same plug. **Swapping/adding a
 channel** = implementing `room.Plug` in a sibling package; nothing in
 `internal/media` changes.

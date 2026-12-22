@@ -23,11 +23,13 @@
 <p><small>Open this in two tabs (or two browsers), use the same <b>room</b> and
 different <b>names</b>, and Join in each. You should hear the other tab.
 Requires the gateway running with <code>TRING_RTC_DEV_TOKENS=true</code>.
+The page fetches <code>/rtc/dev-token</code> from the gateway port (8087); it
+is not served on the api's port.
 For live debugging, share the <b>screen or app window with the problem</b> — the
 picker excludes this call tab so it can't mirror back into the call.</small></p>
 
 <label>Gateway base URL</label>
-<input id="base" value="http://localhost:8088" />
+<input id="base" value="http://localhost:8087" />
 <label>Room</label>
 <input id="room" value="demo" />
 <label>Your name</label>

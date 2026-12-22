@@ -95,10 +95,11 @@ and a lost folder loses nothing.
 | Gateway restart/crash | all its calls drop (media is in-process); the SDK's rejoin is refused (`call ended`) or times out at 28 s, and the call ends; **CDRs stuck `answered`**; presence self-heals (TTL) | ⚠️ orphaned CDRs |
 | Orchestrator restart | FS-path calls drop; **masking pool lost** (active masked calls misroute) | ❌ masking loss |
 | Deploy (`docker compose up`) | hard kill mid-call | ❌ no drain |
-| Add a 2nd gateway | calls/agents split across processes with no affinity → broken | ❌ no routing story |
+| Add a 2nd gateway | the api relays each call's `/rtc` sockets to the gateway holding the call, but an agent is rung only by the gateway their presence socket is on, so this release does not yet make more than one gateway work | ❌ not yet supported |
 | Gateway down, inbound phone call arrives | caller keeps ringing in FreeSWITCH (parked); answered when a gateway is back, else ends at `TRING_PARK_SECONDS` and is recorded as missed | ✅ handled (inbound queue) |
 | Gateway dies holding a call it pulled but had not answered | its heartbeat expires (15 s); the api puts the call back at the front of the queue | ✅ handled |
 | Redis or api down | inbound phone calls ring unanswered to the park limit (no fallback); a caller who hangs up while Redis is down leaves no missed-call record | ⚠️ accepted |
+| Redis unreachable from the api (Redis configured) | the api cannot find a gateway for a new `/rtc` socket (a new call, answering a ring, a rejoin), so it closes it with 1013 and the SDK retries; sockets already relayed are not affected | ⚠️ accepted |
 
 ## 5. The posture (decisions)
 
