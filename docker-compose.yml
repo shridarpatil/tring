@@ -144,6 +144,12 @@ services:
   # browsers without NAT hairpinning. The app reaches the gateway's control
   # port on loopback (TRING_GATEWAY_CONTROL_URL).
   #
+  # Browsers open /rtc on the app (TRING_GATEWAY_PUBLIC_URL = the app's URL),
+  # which relays each socket to the gateway holding the call:
+  #   TRING_GATEWAY_CIDRS          addresses the app relays (and sends calls) to
+  #   TRING_GATEWAY_RTC_ADVERTISE  where the gateway says its /rtc is: here
+  #                                127.0.0.1:8087, both on host networking
+  #
   # For dev hot-reload, stop both and `go run` on the host instead:
   #   `docker compose stop tring tring-gateway && make run`.
   tring: &tring

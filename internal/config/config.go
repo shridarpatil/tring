@@ -81,10 +81,11 @@ var defaults = map[string]any{
 	// Off = Indian mobile numbers only. Off by default: anyone holding an API
 	// key or agent login can place calls, and the carrier bills the operator.
 	"dial_allow_international": false,
-	// WebRTC media gateway (ADR-001): browser-facing HTTP signaling + media.
-	// gateway_public_url is the browser-reachable base URL of the gateway the
-	// API hands to visitors in a mint response (override per environment).
-	"gateway_public_url": "http://localhost:8087",
+	// gateway_public_url is the browser-reachable base URL of /rtc, which the
+	// api serves and relays to the gateway holding each call; the api hands it
+	// to browsers in token and mint responses (override per environment). The
+	// gateway's own gateway_addr is private: only the api reaches it.
+	"gateway_public_url": "http://localhost:8085",
 	// console_public_url is the browser-reachable base URL of the api/console;
 	// the SSO callback is {console_public_url}/v1/console/sso/callback and must
 	// match the redirect URI registered at the IdP.
@@ -101,7 +102,7 @@ var defaults = map[string]any{
 	// gateway_control_addr is the gateway's loopback-only listener for the
 	// API's control calls (POST /control/connect, two-number connect), and
 	// gateway_control_url is where the API reaches it. Kept off gateway_addr,
-	// which browsers reach.
+	// which serves /rtc to the api's relay.
 	"gateway_control_addr": "127.0.0.1:8089",
 	"gateway_control_url":  "http://127.0.0.1:8089",
 

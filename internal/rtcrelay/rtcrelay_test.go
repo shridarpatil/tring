@@ -743,3 +743,20 @@ func TestNoGoroutineLeft(t *testing.T) {
 		t.Fatalf("goroutines: %d after, %d before\n%s", n, start, buf[:runtime.Stack(buf, true)])
 	}
 }
+
+// TestClientIP: behind trusted proxies the api's realIP leaves a bare IP in
+// RemoteAddr, which must still reach the gateway as X-Forwarded-For.
+func TestClientIP(t *testing.T) {
+	for remote, want := range map[string]string{
+		"192.0.2.1:4000":  "192.0.2.1",
+		"203.0.113.7":     "203.0.113.7",
+		"[2001:db8::1]:9": "2001:db8::1",
+		"2001:db8::1":     "2001:db8::1",
+		"not an ip":       "",
+		"":                "",
+	} {
+		if got := clientIP(remote); got != want {
+			t.Errorf("clientIP(%q) = %q, want %q", remote, got, want)
+		}
+	}
+}

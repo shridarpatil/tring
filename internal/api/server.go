@@ -59,9 +59,13 @@ type Config struct {
 	// credential lifetime is the tenant's max_call_seconds (see turnTTLFor).
 	TURNSecret string
 
-	// GatewayPublicURL is the browser-reachable base URL of the media gateway,
-	// returned to visitors in a guest mint response (ADR-001 M5).
+	// GatewayPublicURL is the browser-reachable base URL of /rtc, returned to
+	// visitors in a guest mint response (ADR-001 M5). The api serves /rtc
+	// itself (RTC) and relays it to the gateways.
 	GatewayPublicURL string
+	// RTC serves /rtc: the relay to the gateway holding the socket's room
+	// (internal/rtcrelay). nil = /rtc is not served here (404).
+	RTC http.Handler
 	// GatewayControlURL is where the API reaches the gateway's loopback control
 	// listener (two-number connect, POST /v1/calls/connect).
 	GatewayControlURL string
@@ -147,6 +151,7 @@ type Server struct {
 	// visitors in a guest mint response.
 	gatewayPublicURL  string
 	gatewayControlURL string       // gateway control listener base URL (connect)
+	rtc               http.Handler // /rtc relay; nil = not served
 	gatewayHTTP       *http.Client // for gatewayControlURL
 
 	// tts pre-renders IVR node prompt text to an audio file on flow save. nil →
@@ -251,6 +256,7 @@ func NewServer(cfg Config) *Server {
 		presence:          presence.New(cfg.Cache),
 		gatewayPublicURL:  cfg.GatewayPublicURL,
 		gatewayControlURL: strings.TrimRight(cfg.GatewayControlURL, "/"),
+		rtc:               cfg.RTC,
 		gatewayHTTP:       &http.Client{Timeout: 10 * time.Second},
 		tts:               cfg.TTS,
 		campaignLimits:    cfg.CampaignLimits,
@@ -688,7 +694,20 @@ func (s *Server) Router() http.Handler {
 		})
 	}
 
-	return r
+	if s.rtc == nil {
+		return r
+	}
+	// /rtc goes around the chi stack: the request logger logs the URI, which
+	// carries ?token=; a WebSocket has no body to limit and must outlive the
+	// 30 s timeout. realIP stays so the relay forwards the client's address.
+	rtc := realIP(s.trustedProxies)(s.rtc)
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/rtc" {
+			rtc.ServeHTTP(w, req)
+			return
+		}
+		r.ServeHTTP(w, req)
+	})
 }
 
 // withQuery appends the request's query string to a fixed redirect path.

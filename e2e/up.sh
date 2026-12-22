@@ -18,6 +18,10 @@
 #                                   webhooks may go to loopback (the tests'
 #                                   own receiver).
 #
+# Browsers (the tests' fake agents) reach /rtc on the api, which relays it to
+# the gateway: TRING_GATEWAY_PUBLIC_URL is the api's URL, set in the compose
+# override too so a .env written before the relay still goes through it.
+#
 # Ports default to the stock ones. On a box where they're taken:
 #   TRING_E2E_API_PORT (8085), TRING_E2E_REDIS_PORT (6379).
 set -eu
@@ -36,7 +40,7 @@ if [ ! -f .env ]; then
 		-e "s|^TRING_REDIS_PASSWORD=.*|TRING_REDIS_PASSWORD=$(rand)|" \
 		-e "s|^TRING_ADMIN_PASSWORD=.*|TRING_ADMIN_PASSWORD=$(rand)|" \
 		-e "s|^TRING_REDIS_ADDR=.*|TRING_REDIS_ADDR=127.0.0.1:$REDIS_PORT|" \
-		-e "s|^TRING_GATEWAY_PUBLIC_URL=.*|TRING_GATEWAY_PUBLIC_URL=http://127.0.0.1:8087|" \
+		-e "s|^TRING_GATEWAY_PUBLIC_URL=.*|TRING_GATEWAY_PUBLIC_URL=http://127.0.0.1:$API_PORT|" \
 		.env.example >.env
 	cat >>.env <<EOF
 
@@ -76,6 +80,7 @@ if [ -n "${E2E_SPLIT:-}" ]; then
   tring:
     environment:
       TRING_OUTBOUND_ALLOW_CIDRS: 127.0.0.0/8
+      TRING_GATEWAY_PUBLIC_URL: http://127.0.0.1:$API_PORT
   tring-gateway:
     stop_grace_period: 40s
     environment:
@@ -97,6 +102,8 @@ else
   tring:
     command: !reset []
     stop_grace_period: 345s
+    environment:
+      TRING_GATEWAY_PUBLIC_URL: http://127.0.0.1:$API_PORT
 EOF
 fi
 compose="docker compose -f docker-compose.yml -f .e2e.compose.yml"

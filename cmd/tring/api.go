@@ -26,6 +26,7 @@ import (
 	"github.com/shridarpatil/tring/internal/inq"
 	tringmigrate "github.com/shridarpatil/tring/internal/migrate"
 	"github.com/shridarpatil/tring/internal/queries"
+	"github.com/shridarpatil/tring/internal/rtcrelay"
 	"github.com/shridarpatil/tring/internal/safehttp"
 	"github.com/shridarpatil/tring/internal/tts"
 	"github.com/shridarpatil/tring/internal/webhook"
@@ -39,8 +40,9 @@ type apiRole struct {
 	db           *db.DB
 	campaignDone chan struct{}
 	gwSyncDone   chan struct{}
-	queueDone    chan struct{} // inbound queue work; nil without Redis
-	soundsDone   chan struct{} // one-time copy of existing sounds to the database
+	relay        *rtcrelay.Relay // /rtc sockets relayed to the gateways
+	queueDone    chan struct{}   // inbound queue work; nil without Redis
+	soundsDone   chan struct{}   // one-time copy of existing sounds to the database
 }
 
 // openDB migrates, connects and runs first-boot bootstrap: what both the api
@@ -134,6 +136,18 @@ func startAPI(d *deps, o options) (*apiRole, error) {
 		WithHTTPClient(safehttp.NewClient(d.outboundAllow, webhook.DeliveryTimeout)).
 		WithCache(d.cache).WithSecrets(d.secrets)
 
+	// /rtc: browsers reach the api, which relays each socket to the gateway
+	// holding its room. Without Redis there are no heartbeats to find one by.
+	if d.rdb == nil && o.apiOnly {
+		logger.Error("redis unavailable: /rtc cannot be relayed to a gateway")
+	}
+	a.relay = rtcrelay.New(rtcrelay.Config{
+		JWTSecret: []byte(k.String("jwt_secret")),
+		Locator:   rtcLocator(d.rdb, !o.apiOnly, k.String("gateway_rtc_advertise")),
+		Allow:     gatewayAllow,
+		Logger:    logger,
+	})
+
 	apiSrv := api.NewServer(api.Config{
 		DB:                database,
 		CampaignLimits:    campaign.Limits{Concurrent: k.Int("campaign_max_concurrent"), PerTenant: k.Int("campaign_tenant_concurrent"), StartsPerSecond: k.Int("campaign_starts_per_second"), TotalCalls: k.Int("campaign_total_call_capacity"), ReservedCalls: k.Int("campaign_reserved_calls")},
@@ -148,6 +162,7 @@ func startAPI(d *deps, o options) (*apiRole, error) {
 		TURNSecret:        k.String("turn_secret"),
 		GatewayPublicURL:  k.String("gateway_public_url"),
 		GatewayControlURL: k.String("gateway_control_url"),
+		RTC:               a.relay,
 		ConsolePublicURL:  k.String("console_public_url"),
 		AudioDir:          k.String("audio_dir"),
 		RecordingsDir:     k.String("recordings_dir"),
@@ -250,6 +265,8 @@ func (a *apiRole) shutdown(ctx context.Context) {
 	a.d.log.Info("api shutting down")
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
+	// First: Shutdown neither waits for nor closes the hijacked /rtc sockets.
+	a.relay.Close()
 	_ = a.srv.Shutdown(ctx)
 	a.close()
 }
@@ -285,6 +302,51 @@ func gatewayCIDRs(v string) ([]netip.Prefix, error) {
 	}
 	return allow, nil
 }
+
+// rtcLocator picks where /rtc sockets are relayed. With Redis it follows the
+// gateways' heartbeats, even to this process's own gateway, so one api or
+// many find gateways the same way. Without Redis there are no heartbeats: a
+// process running both roles relays to its own gateway at advertise, and an
+// api alone has nowhere to send them.
+func rtcLocator(rdb *redis.Client, hasGateway bool, advertise string) rtcrelay.Locator {
+	switch {
+	case rdb != nil:
+		return beatLocator{rdb}
+	case hasGateway:
+		return fixedLocator{addr: advertise}
+	default:
+		return fixedLocator{err: errors.New("redis unavailable: no gateway to relay /rtc to")}
+	}
+}
+
+// locateTimeout bounds one Redis lookup for a socket being relayed.
+const locateTimeout = 2 * time.Second
+
+// beatLocator finds gateways through their heartbeats (internal/gwbeat).
+type beatLocator struct{ rdb *redis.Client }
+
+func (l beatLocator) Room(ctx context.Context, room string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, locateTimeout)
+	defer cancel()
+	g, err := gwbeat.Locate(ctx, l.rdb, room)
+	return g.RTC, err
+}
+
+func (l beatLocator) Presence(ctx context.Context) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, locateTimeout)
+	defer cancel()
+	g, err := gwbeat.Presence(ctx, l.rdb)
+	return g.RTC, err
+}
+
+// fixedLocator sends every socket to addr, or fails every one with err.
+type fixedLocator struct {
+	addr string
+	err  error
+}
+
+func (l fixedLocator) Room(context.Context, string) (string, error) { return l.addr, l.err }
+func (l fixedLocator) Presence(context.Context) (string, error)     { return l.addr, l.err }
 
 // liveGateways reports the gateways with a current heartbeat (internal/gwbeat),
 // for the queue sweep that returns a dead gateway's calls to the queue.

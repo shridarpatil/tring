@@ -262,7 +262,7 @@ func (r *Relay) connect(req *http.Request, token, room string, first []byte, bro
 	}
 
 	hdr := http.Header{"Authorization": {"Bearer " + token}}
-	if ip, _, err := net.SplitHostPort(req.RemoteAddr); err == nil {
+	if ip := clientIP(req.RemoteAddr); ip != "" {
 		hdr.Set("X-Forwarded-For", ip)
 	}
 	d := ws.Dialer{
@@ -312,6 +312,19 @@ func (r *Relay) connect(req *http.Request, token, room string, first []byte, bro
 	}
 	_ = gw.SetDeadline(time.Time{})
 	return gw, addr, nil
+}
+
+// clientIP is the address in RemoteAddr: host:port from the listener, or a
+// bare IP once the api's realIP has put the client behind a trusted proxy
+// there. "" when it is neither.
+func clientIP(remote string) string {
+	if ap, err := netip.ParseAddrPort(remote); err == nil {
+		return ap.Addr().String()
+	}
+	if a, err := netip.ParseAddr(remote); err == nil {
+		return a.String()
+	}
+	return ""
 }
 
 // allowDial is the dialer's Control hook: it runs on the IP about to be
