@@ -7,6 +7,12 @@
 //
 // A set, tring:gw:ids, lists the IDs so readers find the keys without scanning
 // Redis; an ID whose key has expired is dropped from it.
+//
+// Two more keys let the api find the gateway holding a call room (rooms.go):
+// tring:gw:<id>:rooms, the set of rooms gateway id holds, replaced whole on
+// every beat so it cannot drift; and tring:gw:room:<room>, a short-lived claim
+// written when a room is first sent to a gateway, covering the gap before that
+// gateway's next beat lists it.
 package gwbeat
 
 import (
@@ -32,9 +38,10 @@ const idsKey = "tring:gw:ids"
 // Info is what a gateway announces about itself.
 type Info struct {
 	ID       string `json:"id"`
-	Calls    int    `json:"calls"`    // live calls
-	Max      int    `json:"max"`      // phone calls it takes at once (0: no limit known)
-	Draining bool   `json:"draining"` // shutting down: takes no new calls
+	Calls    int    `json:"calls"`         // live calls
+	Max      int    `json:"max"`           // phone calls it takes at once (0: no limit known)
+	Draining bool   `json:"draining"`      // shutting down: takes no new calls
+	RTC      string `json:"rtc,omitempty"` // private host:port of this gateway's /rtc; empty: cannot be relayed to
 }
 
 // NewID returns a fresh gateway ID. A gateway takes a new one on every start,
@@ -44,26 +51,20 @@ func NewID() string { return uuid.NewString() }
 // Key is the Redis key holding id's beat.
 func Key(id string) string { return "tring:gw:" + id + ":alive" }
 
-// Run beats every Every with what info returns until ctx ends, then deletes
-// the key so the gateway is gone at once rather than after TTL. It blocks.
-func Run(ctx context.Context, rdb *redis.Client, info func() Info) {
+// Run beats every Every with what info and rooms return until ctx ends, then
+// deletes the keys so the gateway is gone at once rather than after TTL. It
+// blocks.
+func Run(ctx context.Context, rdb *redis.Client, info func() Info, rooms func() []string) {
 	t := time.NewTicker(Every)
 	defer t.Stop()
 	for {
 		i := info()
-		raw, _ := json.Marshal(i) // plain fields can't fail to marshal
-		wctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		_, _ = rdb.TxPipelined(wctx, func(p redis.Pipeliner) error {
-			p.Set(wctx, Key(i.ID), raw, TTL)
-			p.SAdd(wctx, idsKey, i.ID)
-			return nil
-		})
-		cancel()
+		beat(ctx, rdb, i, rooms())
 		select {
 		case <-ctx.Done():
 			dctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			_, _ = rdb.TxPipelined(dctx, func(p redis.Pipeliner) error {
-				p.Del(dctx, Key(i.ID)) // best-effort: the TTL removes it anyway
+				p.Del(dctx, Key(i.ID), RoomsKey(i.ID)) // best-effort: the TTL removes it anyway
 				p.SRem(dctx, idsKey, i.ID)
 				return nil
 			})
@@ -72,6 +73,29 @@ func Run(ctx context.Context, rdb *redis.Client, info func() Info) {
 		case <-t.C:
 		}
 	}
+}
+
+// beat writes one heartbeat and, in the same transaction, replaces the room
+// set with rooms. Replacing rather than editing means a missed beat can't
+// leave a room listed that the gateway no longer holds.
+func beat(ctx context.Context, rdb *redis.Client, i Info, rooms []string) {
+	raw, _ := json.Marshal(i) // plain fields can't fail to marshal
+	wctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	_, _ = rdb.TxPipelined(wctx, func(p redis.Pipeliner) error {
+		p.Set(wctx, Key(i.ID), raw, TTL)
+		p.SAdd(wctx, idsKey, i.ID)
+		p.Del(wctx, RoomsKey(i.ID))
+		if len(rooms) > 0 {
+			args := make([]any, len(rooms))
+			for n, r := range rooms {
+				args[n] = r
+			}
+			p.SAdd(wctx, RoomsKey(i.ID), args...)
+			p.Expire(wctx, RoomsKey(i.ID), TTL)
+		}
+		return nil
+	})
 }
 
 // Live lists the live gateways, dropping IDs whose beat has expired.

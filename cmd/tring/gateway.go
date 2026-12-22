@@ -295,7 +295,7 @@ func startGateway(d *deps) (*gatewayRole, error) {
 			gwbeat.Run(qctx, d.rdb, func() gwbeat.Info {
 				calls, draining := sig.Load()
 				return gwbeat.Info{ID: gatewayID, Calls: calls, Max: phoneMax, Draining: draining}
-			})
+			}, func() []string { return nil })
 		})
 	}
 	if inbound != nil {
