@@ -106,7 +106,7 @@ func TestServeSurvivesRedisError(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
-		Serve(ctx, rdb, "gw-a", answer(200, ""), func() (func(), bool) { return func() {}, true }, nil, slog.New(counter))
+		Serve(ctx, rdb, "gw-a", answer(200, ""), func() (func(), bool) { return func() {}, true }, slog.New(counter))
 		close(done)
 	}()
 	time.Sleep(2500 * time.Millisecond)
@@ -133,7 +133,7 @@ func TestServeWaitsForRunningJob(t *testing.T) {
 			close(started)
 			<-release
 			w.WriteHeader(http.StatusCreated)
-		}), func() (func(), bool) { return func() {}, true }, nil, quietLog())
+		}), func() (func(), bool) { return func() {}, true }, quietLog())
 		close(done)
 	}()
 	type result struct {
@@ -242,7 +242,7 @@ func TestReservationCapsPulls(t *testing.T) {
 		mu.Lock()
 		running--
 		mu.Unlock()
-	}), take, nil)
+	}), take)
 	defer close(release)
 
 	results := make(chan Reply, n)
@@ -281,28 +281,67 @@ func TestReservationCapsPulls(t *testing.T) {
 	}
 }
 
-// A drain that begins while the shared pop is blocked: the job the pop then
-// hands over goes back for another gateway, unrun, instead of being refused.
-func TestDrainDuringPopHandsJobOn(t *testing.T) {
-	rdb := testRedis(t)
-	ctx := context.Background()
-	beat(t, rdb, gwbeat.Info{ID: "gw-a"})
-	var openA atomic.Bool
-	openA.Store(true)
-	var checks atomic.Int32
-	h, called := never(t)
-	serveWith(t, rdb, "gw-a", h,
-		func() (func(), bool) { return func() {}, openA.Load() },
-		func() bool { checks.Add(1); return openA.Load() })
-	// Both of gw-a's loops are blocked in their pops.
+// slots is a take hook with a limit, counting refusals.
+type slots struct {
+	mu      sync.Mutex
+	limit   int
+	held    int
+	refused atomic.Int32
+}
+
+func (s *slots) take() (func(), bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.held >= s.limit {
+		s.refused.Add(1)
+		return nil, false
+	}
+	s.held++
+	return sync.OnceFunc(func() { s.mu.Lock(); s.held--; s.mu.Unlock() }), true
+}
+
+// waitPopsBlocked returns once n pops are blocked on the test Redis.
+func waitPopsBlocked(t *testing.T, rdb *redis.Client, n int) {
+	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
-	for strings.Count(rdb.ClientList(ctx).Val(), "cmd=blpop") < 2 {
+	for strings.Count(rdb.ClientList(context.Background()).Val(), "cmd=blpop") < n {
 		if time.Now().After(deadline) {
-			t.Fatal("gw-a's pops never blocked")
+			t.Fatalf("fewer than %d pops ever blocked", n)
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	openA.Store(false) // the drain begins
+}
+
+// A pop that is only waiting holds no slot: with a limit of one, an inbound
+// call can take it while the gateway waits for control jobs.
+func TestIdlePullHoldsNoSlot(t *testing.T) {
+	rdb := testRedis(t)
+	sl := &slots{limit: 1}
+	h, _ := never(t)
+	serveWith(t, rdb, "gw-a", h, sl.take)
+	waitPopsBlocked(t, rdb, 2) // gw-a's shared and own pops
+	release, ok := sl.take()
+	if !ok {
+		t.Fatal("the idle shared pop is holding the only slot")
+	}
+	release()
+}
+
+// The slot goes while the pop is blocked (an inbound call took it, or a drain
+// began): the job the pop then hands over goes back unrun, and a gateway with
+// room runs it.
+func TestSlotTakenDuringPopHandsJobOn(t *testing.T) {
+	rdb := testRedis(t)
+	beat(t, rdb, gwbeat.Info{ID: "gw-a"})
+	sl := &slots{limit: 1}
+	h, called := never(t)
+	serveWith(t, rdb, "gw-a", h, sl.take)
+	waitPopsBlocked(t, rdb, 2)
+	inbound, ok := sl.take() // an inbound call takes the only slot
+	if !ok {
+		t.Fatal("slot not free")
+	}
+	defer inbound()
 
 	res := make(chan error, 1)
 	var got Reply
@@ -311,8 +350,9 @@ func TestDrainDuringPopHandsJobOn(t *testing.T) {
 		got, err = NewClient(rdb).Any(ctxFor(t, 5*time.Second), "/control/call", "tok", []byte(`{}`))
 		res <- err
 	}()
-	for checks.Load() == 0 {
-		if time.Now().After(deadline.Add(2 * time.Second)) {
+	deadline := time.Now().Add(3 * time.Second)
+	for sl.refused.Load() == 0 { // gw-a popped the job and found no slot
+		if time.Now().After(deadline) {
 			t.Fatal("gw-a never popped the job")
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -322,6 +362,36 @@ func TestDrainDuringPopHandsJobOn(t *testing.T) {
 		t.Fatalf("reply = %+v, %v; want 201 from gw-b", got, err)
 	}
 	if called.Load() != 0 {
-		t.Fatal("the draining gateway ran the job")
+		t.Fatal("the gateway with no slot ran the job")
+	}
+}
+
+// Two gateways that each pass the room check but then fail to reserve (the
+// slot keeps going elsewhere) hand one job back and forth no faster than one
+// pause per put-back.
+func TestFullGatewaysDoNotSpin(t *testing.T) {
+	rdb := testRedis(t)
+	var putBacks atomic.Int32
+	flaky := func() func() (func(), bool) {
+		var n atomic.Int32
+		return func() (func(), bool) {
+			if n.Add(1)%2 == 0 { // every reservation after a pop fails
+				putBacks.Add(1)
+				return nil, false
+			}
+			return func() {}, true // every room check passes
+		}
+	}
+	h, called := never(t)
+	serveWith(t, rdb, "gw-a", h, flaky())
+	serveWith(t, rdb, "gw-b", h, flaky())
+	pushJob(t, rdb, Job{ID: "hot", Path: "/control/call", Body: json.RawMessage(`{}`), Expires: redisNowMs(t, rdb) + 10000})
+	time.Sleep(time.Second)
+	// One put-back per gateway per fullPause (250 ms) at most, plus the first.
+	if n := putBacks.Load(); n < 1 || n > 10 {
+		t.Fatalf("put-backs in 1s = %d, want 1..10", n)
+	}
+	if called.Load() != 0 {
+		t.Fatal("a gateway with no slot ran the job")
 	}
 }

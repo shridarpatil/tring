@@ -479,7 +479,7 @@ func TestControlThroughQueue(t *testing.T) {
 	h := s.ControlHandler()
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
-	wg.Go(func() { ctlq.Serve(ctx, rdb, "gw-queue", h, s.ReserveCall, s.TakingCalls, s.log) })
+	wg.Go(func() { ctlq.Serve(ctx, rdb, "gw-queue", h, s.ReserveCall, s.log) })
 	wg.Go(func() {
 		gwbeat.Run(ctx, rdb, func() gwbeat.Info {
 			calls, draining := s.Load()
@@ -520,5 +520,30 @@ func TestControlThroughQueue(t *testing.T) {
 	rep, err = c.Any(rctx, "/control/connect", tok, []byte(bad))
 	if err != nil || rep.Status != direct.Code {
 		t.Fatalf("connect: %+v, %v; want %d", rep, err, direct.Code)
+	}
+}
+
+// A gateway waiting for control jobs holds no phone slot: with room for one
+// call, an inbound pull still finds that slot free.
+func TestIdleControlQueueLeavesSlotForInbound(t *testing.T) {
+	rdb := testRedis(t)
+	sf, err := sfu.New(sfu.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := New(Config{SFU: sf, Inbound: &Inbound{Max: 1}})
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Go(func() { ctlq.Serve(ctx, rdb, "gw-idle", s.ControlHandler(), s.ReserveCall, s.log) })
+	t.Cleanup(func() { cancel(); wg.Wait() })
+	deadline := time.Now().Add(3 * time.Second)
+	for strings.Count(rdb.ClientList(context.Background()).Val(), "cmd=blpop") < 2 {
+		if time.Now().After(deadline) {
+			t.Fatal("the control queue's pops never blocked")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !s.CanTakeCall() {
+		t.Fatal("an idle control queue is holding the only phone slot")
 	}
 }

@@ -295,9 +295,6 @@ func TestReserveCallSharesThePhoneLimit(t *testing.T) {
 	if _, ok := s.ReserveCall(); ok {
 		t.Fatal("reserved while draining")
 	}
-	if s.TakingCalls() {
-		t.Fatal("TakingCalls = true while draining")
-	}
 
 	free := New(Config{SFU: sf}) // no inbound queue: no phone limit known
 	for range 10 {

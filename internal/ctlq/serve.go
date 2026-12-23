@@ -34,23 +34,25 @@ const (
 
 // Serve runs the gateway side until ctx ends, then waits for running jobs.
 //
-// It pulls from the shared new-call list only while take grants a slot: the
-// slot is reserved before the pop, so a burst of queued jobs can't all land
-// on one gateway, and held until the job's handler returns. take's release
-// must be safe to call more than once. open reports whether the gateway
-// still takes new calls at all (false once it drains; nil means always): it
-// is asked again after a pop, because a drain can begin while the pop is
-// blocked, and a job handed over then goes back unrun for another gateway.
-// The reservation already covers room, so open need only say "not draining".
+// take reserves a phone slot for one new call: ok is false when the gateway
+// is full or draining, and release (safe to call more than once) frees it.
+// The shared new-call list is pulled only while take would succeed (a trial
+// reservation, released at once, so a waiting pop holds no slot). Once the
+// pop hands over a job, take is called for real before the next pop and the
+// slot is held until the job's handler returns. If that fails (an inbound
+// call took the slot, or a drain began, while the pop was blocked), the job
+// goes back unrun for another gateway. One hook covers both questions, room
+// and still open, because a failed reservation means the same thing for
+// either.
 //
 // It reads gateway id's own list always, with no reservation: those jobs
 // concern calls the gateway already holds.
-func Serve(ctx context.Context, rdb *redis.Client, id string, h http.Handler, take func() (release func(), ok bool), open func() bool, log *slog.Logger) {
+func Serve(ctx context.Context, rdb *redis.Client, id string, h http.Handler, take func() (release func(), ok bool), log *slog.Logger) {
 	s := &server{rdb: rdb, h: h, log: log}
 	var loops sync.WaitGroup
 	loops.Add(2)
-	go func() { defer loops.Done(); s.loop(ctx, CallsKey, take, open) }()
-	go func() { defer loops.Done(); s.loop(ctx, GatewayKey(id), nil, nil) }()
+	go func() { defer loops.Done(); s.loop(ctx, CallsKey, take) }()
+	go func() { defer loops.Done(); s.loop(ctx, GatewayKey(id), nil) }()
 	loops.Wait()
 	s.jobs.Wait() // no loop is left to Add
 }
@@ -64,8 +66,18 @@ type server struct {
 
 func noRelease() {}
 
-// loop pops jobs from key until ctx ends. A nil take or open means always.
-func (s *server) loop(ctx context.Context, key string, take func() (func(), bool), open func() bool) {
+// hasRoom asks take whether a reservation would succeed now, without
+// keeping one.
+func hasRoom(take func() (func(), bool)) bool {
+	release, ok := take()
+	if ok {
+		release()
+	}
+	return ok
+}
+
+// loop pops jobs from key until ctx ends. A nil take means no slot is needed.
+func (s *server) loop(ctx context.Context, key string, take func() (func(), bool)) {
 	p := &popper{rdb: s.rdb}
 	defer p.close()
 	stopped := make(chan struct{})
@@ -73,18 +85,12 @@ func (s *server) loop(ctx context.Context, key string, take func() (func(), bool
 	go p.unblockOnStop(ctx, stopped)
 
 	for ctx.Err() == nil {
-		release := noRelease
-		if take != nil {
-			r, ok := take()
-			if !ok {
-				pause(ctx, fullPause)
-				continue
-			}
-			release = sync.OnceFunc(r)
+		if take != nil && !hasRoom(take) {
+			pause(ctx, fullPause)
+			continue
 		}
 		raw, ok, err := p.pop(ctx, key)
 		if err != nil {
-			release()
 			if ctx.Err() != nil {
 				return
 			}
@@ -93,20 +99,24 @@ func (s *server) loop(ctx context.Context, key string, take func() (func(), bool
 			continue
 		}
 		if !ok {
-			release()
 			continue
 		}
 		var job Job
 		if err := json.Unmarshal([]byte(raw), &job); err != nil || job.ID == "" {
-			release()
 			s.log.Error("ctlq: dropping unreadable job", "key", key, "error", err)
 			continue
 		}
-		if open != nil && !open() {
-			s.putBack(key, raw, job)
-			release()
-			pause(ctx, fullPause)
-			continue
+		release := noRelease
+		if take != nil {
+			r, ok := take()
+			if !ok {
+				s.putBack(key, raw, job)
+				// Not straight back to the pop: two full gateways would pass
+				// the job between them in a tight loop.
+				pause(ctx, fullPause)
+				continue
+			}
+			release = sync.OnceFunc(r)
 		}
 		// A job popped as ctx ends still runs: it has left the list, and
 		// dropping it would leave the api waiting for nothing.
@@ -119,8 +129,8 @@ func (s *server) loop(ctx context.Context, key string, take func() (func(), bool
 	}
 }
 
-// putBack returns a job this gateway was handed but will not run (its drain
-// began while the pop was blocked) to the head of key, byte for byte, so the
+// putBack returns a job this gateway was handed but has no slot for to the
+// head of key, byte for byte, so the
 // api's LREM still matches it. It never ran, so this is not a retry. A job
 // too close to its deadline, or one that can't be put back, is dropped: the
 // api then times out.
@@ -129,14 +139,14 @@ func (s *server) putBack(key, raw string, job Job) {
 	defer cancel()
 	left, err := s.timeLeft(ctx, job)
 	if err != nil || left < minLeft {
-		s.log.Warn("ctlq: draining; dropping a job too close to its deadline to hand on", "job", job.ID, "error", err)
+		s.log.Warn("ctlq: no slot; dropping a job too close to its deadline to hand on", "job", job.ID, "error", err)
 		return
 	}
 	if err := s.rdb.LPush(ctx, key, raw).Err(); err != nil {
-		s.log.Error("ctlq: draining; could not hand a job back, dropping it", "job", job.ID, "error", err)
+		s.log.Error("ctlq: no slot; could not hand a job back, dropping it", "job", job.ID, "error", err)
 		return
 	}
-	s.log.Info("ctlq: draining; handed a job back", "job", job.ID, "path", job.Path)
+	s.log.Info("ctlq: no slot; handed a job back", "job", job.ID, "path", job.Path)
 }
 
 // timeLeft is how long job has before its deadline, on the Redis clock.

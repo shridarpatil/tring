@@ -63,16 +63,16 @@ func beat(t *testing.T, rdb *redis.Client, info gwbeat.Info) {
 // canTake says so (and never drains).
 func serve(t *testing.T, rdb *redis.Client, id string, h http.Handler, canTake func() bool) {
 	t.Helper()
-	serveWith(t, rdb, id, h, func() (func(), bool) { return func() {}, canTake() }, nil)
+	serveWith(t, rdb, id, h, func() (func(), bool) { return func() {}, canTake() })
 }
 
-// serveWith runs Serve with take and open until the test ends, and waits for
-// it to return so a leftover gateway can't take the next test's jobs.
-func serveWith(t *testing.T, rdb *redis.Client, id string, h http.Handler, take func() (func(), bool), open func() bool) {
+// serveWith runs Serve with take until the test ends, and waits for it to
+// return so a leftover gateway can't take the next test's jobs.
+func serveWith(t *testing.T, rdb *redis.Client, id string, h http.Handler, take func() (func(), bool)) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { Serve(ctx, rdb, id, h, take, open, quietLog()); close(done) }()
+	go func() { Serve(ctx, rdb, id, h, take, quietLog()); close(done) }()
 	t.Cleanup(func() { cancel(); <-done })
 }
 

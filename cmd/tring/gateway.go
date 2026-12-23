@@ -316,9 +316,9 @@ func startGateway(d *deps) (*gatewayRole, error) {
 	// comes after the drain: a draining gateway pulls nothing new (ReserveCall
 	// and CanTakeCall refuse) but still beats, still records missed calls and
 	// still serves its own control list, so its remaining calls can be
-	// transferred until the last one ends. A new call takes a phone slot
-	// before it is pulled from either queue (ReserveCall, inbound pulls), and
-	// both count against the same limit. The presence refresh too: it keeps the agents on
+	// transferred until the last one ends. Both queues pull a new call only
+	// while a phone slot is free and take the slot as soon as the call is in
+	// hand (ReserveCall, inbound pulls): one limit for both. The presence refresh too: it keeps the agents on
 	// draining calls busy.
 	qctx, stopQueue := context.WithCancel(context.Background())
 	g.stopQueue = stopQueue
@@ -331,7 +331,7 @@ func startGateway(d *deps) (*gatewayRole, error) {
 			}, sig.HeldRooms)
 		})
 		g.queueDone.Go(func() {
-			ctlq.Serve(qctx, d.rdb, gatewayID, sig.ControlHandler(), sig.ReserveCall, sig.TakingCalls, logger)
+			ctlq.Serve(qctx, d.rdb, gatewayID, sig.ControlHandler(), sig.ReserveCall, logger)
 		})
 		logger.Info("control queues: pulling", "gateway", gatewayID)
 	}

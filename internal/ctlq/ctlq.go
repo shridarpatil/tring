@@ -3,8 +3,11 @@
 //
 // There are two kinds of queue. A request that starts a new call (connect,
 // call, campaign) goes on one shared list, tring:ctl:calls; a gateway pulls it
-// only after reserving a phone slot for it, the same way gateways pull inbound
-// calls (internal/inq), so load spreads by capacity with no picker. A request
+// while it has a free phone slot, the same way gateways pull inbound calls
+// (internal/inq), so load spreads by capacity with no picker. It reserves the
+// slot as soon as the pop hands it a job, before it pops again, so a burst
+// can't land past its capacity; a pop that is only waiting holds nothing, so
+// an idle gateway doesn't keep its last slot from inbound calls. A request
 // about something a gateway may already hold (a transfer) goes to every live
 // gateway's own list, tring:ctl:gw:<id>, which that gateway reads whether or
 // not it has room. A gateway runs each job through its control HTTP handler
@@ -18,10 +21,11 @@
 // gateway drops a job that is past or close to its deadline without replying,
 // and a job that fails (bad request, panicking handler) gets its error as the
 // reply. The one job that goes back on a list is one that never ran: a
-// gateway whose drain began while its pop was blocked puts the job it was
-// handed back at the head of the shared list, unrun and unchanged (so the
-// api's LREM still finds it), for a gateway that still takes calls. Nothing
-// about it has happened yet, so it cannot be dialled twice.
+// gateway that finds, once its pop hands it a job, that it can't reserve a
+// slot for it (an inbound call took the last one, or its drain began, while
+// the pop was blocked) puts the job back at the head of the shared list,
+// unrun and unchanged (so the api's LREM still finds it), for a gateway with
+// room. Nothing about it has happened yet, so it cannot be dialled twice.
 //
 // Every job carries its deadline as a Redis-clock time (Unix ms), and the
 // gateway checks it against the Redis clock too: the api and the gateways may

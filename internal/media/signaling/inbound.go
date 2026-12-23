@@ -99,13 +99,14 @@ func (s *Server) CanTakeCall() bool {
 	return !s.draining.Load() && (s.cfg.Inbound == nil || s.inboundSlot())
 }
 
-// TakingCalls reports whether this gateway still takes new calls: false once
-// it drains. It says nothing about room; ReserveCall does.
-func (s *Server) TakingCalls() bool { return !s.draining.Load() }
-
-// ReserveCall holds a phone slot for a new-call control job (internal/ctlq)
-// before it is pulled; ok is false while draining or full. With no phone
-// limit configured (no inbound queue) it always succeeds while not draining.
+// ReserveCall holds a phone slot for a new-call control job (internal/ctlq);
+// ok is false while draining or full. ctlq also calls it as a trial, released
+// at once, to decide whether to pull at all, and for real as soon as a job is
+// in hand. The limit is the one inbound pulls count against: phone calls in
+// progress in either direction, since each holds one of the plug's RTP ports
+// (so outbound calls count as much as inbound ones), inbound calls pulled and
+// on their way, and these reservations. With no phone limit configured (no
+// inbound queue) it always succeeds while not draining.
 //
 // The job's handler takes no slot of its own: it counts its call with
 // startPortCall, which refuses only while draining, so a reservation never
