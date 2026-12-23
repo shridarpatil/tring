@@ -93,8 +93,8 @@ Accept/Decline. See `examples/demo-portal/` for a runnable backend (`/agent/orig
 
 ### Connection lifecycle & page navigation ⚠️
 
-The agent's gateway connection (presence WebSocket + any active call's
-`RTCPeerConnection`) lives in the **page's JavaScript context**. That has a hard
+The agent's connection (the presence WebSocket, held by the Tring api, plus any
+active call's `RTCPeerConnection`) lives in the **page's JavaScript context**. That has a hard
 consequence integrators must design around:
 
 | Navigation | Connection | Active call |
@@ -109,7 +109,7 @@ automatically** (a brief offline blip; presence TTL is 30s), but **any call in
 progress drops**. A page *refresh* mid-call drops the call for the same reason.
 
 > The SDK auto-reconnects the presence socket across *transient* network drops
-> (Wi-Fi blips, gateway redeploys, token expiry) **within a live page** — keepalive
+> (Wi-Fi blips, api redeploys, token expiry) **within a live page** — keepalive
 > + backoff, re-minting the token each attempt. That does **not** cover page
 > navigation, which is a different JS context entirely.
 

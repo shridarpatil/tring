@@ -8,7 +8,7 @@ Use the JavaScript API when the drop-in widgets don't fit, for example when you 
 
 | Export | For |
 |---|---|
-| [`Tring`](#tring) | **Agents.** Connects to the gateway, keeps the agent online, and gives you a [`Call`](#call) to answer, control and hang up. It can't place calls. |
+| [`Tring`](#tring) | **Agents.** Connects to your Tring api, keeps the agent online, and gives you a [`Call`](#call) to answer, control and hang up. It can't place calls. |
 | [`TringGuest`](#tringguest) | **Visitors.** Places one call into an IVR flow, using credentials from your backend. |
 | [`RtcCall`](#rtccall), [`RtcAgent`](#rtcagent) | The low-level clients for the gateway's `/rtc` protocol that the two classes above are built on. |
 | `ClientMsgType`, `ServerMsgType` | The protocol's message type names (see [The /rtc protocol](#the-rtc-protocol)). |
@@ -57,7 +57,7 @@ If a listener throws, the error is logged as `[tring] listener error:` and the o
 
 ## Tring
 
-The agent client. It connects to the gateway, registers the agent as online, and gives you a [`Call`](#call) whenever a call rings this agent.
+The agent client. It connects to your Tring api (`/rtc`), registers the agent as online, and gives you a [`Call`](#call) whenever a call rings this agent.
 
 ### `Tring.init(opts)`
 
@@ -71,7 +71,7 @@ At start-up, `init` checks microphone permission and immediately stops the tempo
 
 | Option | Type | Default | Meaning |
 |---|---|---|---|
-| `gatewayUrl` | `string` | (required) | The `/rtc` base URL, which is your Tring api's public URL, for example `https://tring.example.com`. The api relays the socket to a gateway. The SDK changes `http(s)` to `ws(s)` and connects to `/rtc`. |
+| `gatewayUrl` | `string` | (required) | The `/rtc` base URL, which is your Tring api's public URL, for example `https://tring.example.com`. The api holds the agent's presence socket and relays call sockets to a gateway. The SDK changes `http(s)` to `ws(s)` and connects to `/rtc`. |
 | `getToken` | `() => Promise<string>` | | Returns a fresh agent JWT. It's called on every connect and reconnect, and again for each accepted call. **Preferred**, and it wins over `token`. |
 | `token` | `string` | | A static agent JWT from `GET /v1/agents/{id}/token`. It expires after 5 minutes, after which reconnects and new calls fail. |
 | `autoAnswer` | `boolean` | `true` | Answer ringing calls automatically. Set it to `false` to show your own Accept/Decline UI. |

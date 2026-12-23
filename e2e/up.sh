@@ -24,10 +24,12 @@
 #
 # Ports default to the stock ones. On a box where they're taken:
 #   TRING_E2E_API_PORT (8085), TRING_E2E_REDIS_PORT (6379).
-# The stack uses .env's TRING_DSN, the compose Postgres (tring-db) that a
-# local `make run` also uses. TRING_E2E_DSN points the api and the gateway at
-# another database instead, so the tests' tenants, calls and migrations stay
-# out of a developer's own data.
+# Without TRING_E2E_DSN the stack uses .env's TRING_DSN: it applies the
+# migrations to that database and creates the tests' tenants, calls and trunks
+# in it. On a developer machine that is their own dev database (the compose
+# Postgres, tring-db, that a local `make run` also uses). Set TRING_E2E_DSN to
+# point the api and the gateway at another database instead, so the tests'
+# data and migrations stay out of the developer's own.
 set -eu
 cd "$(dirname "$0")/.."
 
