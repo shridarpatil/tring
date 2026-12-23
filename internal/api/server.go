@@ -78,7 +78,9 @@ type Config struct {
 	RTC http.Handler
 	// Control carries control requests (connect, click-to-call, campaign
 	// dispatch, transfer) to the gateways over the Redis queues. nil without
-	// Redis: every control request fails (502), with no fallback.
+	// Redis: every control request fails, with no fallback: a REST request
+	// answers 502, and a campaign dispatch (which has no HTTP answer) leaves
+	// its attempt queued for the worker's next pass.
 	Control GatewayControl
 
 	// TTS synthesizes IVR node prompt text to an audio file at flow-save time

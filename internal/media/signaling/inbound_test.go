@@ -269,12 +269,12 @@ func TestReserveCallSharesThePhoneLimit(t *testing.T) {
 	s.pulled.pending = map[string]*time.Timer{"pulled-1": nil} // one pull on its way
 	s.pulled.mu.Unlock()
 
-	r1, ok1 := s.ReserveCall()
-	r2, ok2 := s.ReserveCall()
+	r1, ok1 := s.ReserveCall("/control/call")
+	r2, ok2 := s.ReserveCall("/control/call")
 	if !ok1 || !ok2 {
 		t.Fatalf("reservations with two of four slots used: %v %v", ok1, ok2)
 	}
-	if _, ok := s.ReserveCall(); ok {
+	if _, ok := s.ReserveCall("/control/call"); ok {
 		t.Fatal("reserved a fifth slot of four")
 	}
 	if s.inboundSlot() || s.CanTakeCall() {
@@ -282,23 +282,23 @@ func TestReserveCallSharesThePhoneLimit(t *testing.T) {
 	}
 	r1()
 	r1() // idempotent: frees one slot, not two
-	r3, ok := s.ReserveCall()
+	r3, ok := s.ReserveCall("/control/call")
 	if !ok {
 		t.Fatal("no slot after a release")
 	}
-	if _, ok := s.ReserveCall(); ok {
+	if _, ok := s.ReserveCall("/control/call"); ok {
 		t.Fatal("a second release of the same reservation freed another slot")
 	}
 	r2()
 	r3()
 	s.draining.Store(true)
-	if _, ok := s.ReserveCall(); ok {
+	if _, ok := s.ReserveCall("/control/call"); ok {
 		t.Fatal("reserved while draining")
 	}
 
 	free := New(Config{SFU: sf}) // no inbound queue: no phone limit known
 	for range 10 {
-		if _, ok := free.ReserveCall(); !ok {
+		if _, ok := free.ReserveCall("/control/connect"); !ok {
 			t.Fatal("no limit configured, yet a reservation was refused")
 		}
 	}

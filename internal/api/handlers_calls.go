@@ -160,8 +160,9 @@ func (s *Server) gatewayPlace(ctx context.Context, tenantID uuid.UUID, path stri
 // the gateway's).
 var errControlRequest = errors.New("build control request")
 
-// controlTimeout bounds a control request whose context has no deadline: the
-// old HTTP client's timeout, so callers wait no longer than they did.
+// controlTimeout bounds every control request (a shorter deadline the caller
+// set is kept): the old HTTP client's timeout, so callers wait no longer than
+// they did.
 const controlTimeout = 10 * time.Second
 
 // gatewayPost sends one control request to the gateways over the control
@@ -189,11 +190,11 @@ func (s *Server) gatewayPost(ctx context.Context, tenantID uuid.UUID, path strin
 	if err != nil {
 		return ctlq.Reply{}, fmt.Errorf("%w: %w", errControlRequest, err)
 	}
-	if _, ok := ctx.Deadline(); !ok {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, controlTimeout)
-		defer cancel()
-	}
+	// Always: the REST routes already carry the 30 s request timeout, which
+	// would otherwise let a job wait 29 s and then dial. An earlier deadline
+	// (the campaign worker's 3 s) is kept.
+	ctx, cancel := context.WithTimeout(ctx, controlTimeout)
+	defer cancel()
 	if all {
 		return s.control.All(ctx, path, tok, body)
 	}

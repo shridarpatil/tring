@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -63,12 +65,12 @@ func beat(t *testing.T, rdb *redis.Client, info gwbeat.Info) {
 // canTake says so (and never drains).
 func serve(t *testing.T, rdb *redis.Client, id string, h http.Handler, canTake func() bool) {
 	t.Helper()
-	serveWith(t, rdb, id, h, func() (func(), bool) { return func() {}, canTake() })
+	serveWith(t, rdb, id, h, func(string) (func(), bool) { return func() {}, canTake() })
 }
 
 // serveWith runs Serve with take until the test ends, and waits for it to
 // return so a leftover gateway can't take the next test's jobs.
-func serveWith(t *testing.T, rdb *redis.Client, id string, h http.Handler, take func() (func(), bool)) {
+func serveWith(t *testing.T, rdb *redis.Client, id string, h http.Handler, take func(string) (func(), bool)) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -282,21 +284,32 @@ func TestAllDrainingGatewayStillAsked(t *testing.T) {
 	}
 }
 
+// One gateway answers while another (say, a dead one whose heartbeat is
+// still listed) stays silent: the answer comes back at once, not at the
+// deadline, the silent gateway's job is off its list by then, and the waits
+// left behind end within one waitChunk.
 func TestAllSilentGatewayButAnswerFound(t *testing.T) {
 	rdb := testRedis(t)
 	beat(t, rdb, gwbeat.Info{ID: "gw-a"})
 	beat(t, rdb, gwbeat.Info{ID: "gw-b"})
 	serve(t, rdb, "gw-b", answer(http.StatusAccepted, `{}`), yes)
 	start := time.Now()
-	rep, err := NewClient(rdb).All(ctxFor(t, 1300*time.Millisecond), "/control/transfer", "tok", []byte(`{}`))
+	rep, err := NewClient(rdb).All(ctxFor(t, 5*time.Second), "/control/transfer", "tok", []byte(`{}`))
 	if err != nil || rep.Status != http.StatusAccepted {
 		t.Fatalf("reply = %+v, %v; want 202", rep, err)
 	}
-	if el := time.Since(start); el < 1250*time.Millisecond {
-		t.Fatalf("All returned after %v, before the deadline: it did not wait for the silent gateway", el)
+	if el := time.Since(start); el > time.Second {
+		t.Fatalf("All returned after %v: it waited for the silent gateway", el)
 	}
 	if n, _ := rdb.LLen(context.Background(), GatewayKey("gw-a")).Result(); n != 0 {
 		t.Fatalf("LLEN gw-a = %d, want 0: the unread job is still queued", n)
+	}
+	deadline := time.Now().Add(waitChunk + time.Second)
+	for clientWaits() > 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d reply waits still running %v after All returned", clientWaits(), waitChunk+time.Second)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
@@ -449,15 +462,24 @@ func TestPastDeadlineQueuesNothing(t *testing.T) {
 	}
 }
 
-func TestAllLowestNonNotFoundWins(t *testing.T) {
+// clientWaits counts goroutines inside Client.askRaw: All's waits on
+// gateways that had not answered.
+func clientWaits() int {
+	buf := make([]byte, 1<<20)
+	buf = buf[:runtime.Stack(buf, true)]
+	return strings.Count(string(buf), "ctlq.(*Client).askRaw(")
+}
+
+// A 404 from one gateway does not hide another's answer, error or not.
+func TestAllNotFoundDoesNotHideAnAnswer(t *testing.T) {
 	rdb := testRedis(t)
 	beat(t, rdb, gwbeat.Info{ID: "gw-a"})
 	beat(t, rdb, gwbeat.Info{ID: "gw-b"})
-	serve(t, rdb, "gw-a", answer(http.StatusConflict, `{"error":"busy"}`), yes)
-	serve(t, rdb, "gw-b", answer(http.StatusAccepted, `{}`), yes)
+	serve(t, rdb, "gw-a", answer(http.StatusNotFound, `{}`), yes)
+	serve(t, rdb, "gw-b", answer(http.StatusConflict, `{"error":"busy"}`), yes)
 	rep, err := NewClient(rdb).All(ctxFor(t, 5*time.Second), "/control/transfer", "tok", []byte(`{}`))
-	if err != nil || rep.Status != http.StatusAccepted {
-		t.Fatalf("reply = %+v, %v; want 202 (the lower of 409 and 202)", rep, err)
+	if err != nil || rep.Status != http.StatusConflict || string(rep.Body) != `{"error":"busy"}` {
+		t.Fatalf("reply = %d %q, %v; want gw-b's 409", rep.Status, rep.Body, err)
 	}
 }
 

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -210,40 +212,87 @@ func TestControlRouting(t *testing.T) {
 	}
 }
 
-// deadlineControl records the deadline each request carried.
+// deadlineControl records the time left on each request's deadline, by
+// path.
 type deadlineControl struct {
 	fakeGatewayControl
-	left time.Duration
-	has  bool
+	mu   sync.Mutex
+	left map[string]time.Duration // path → time left; absent: no deadline
+}
+
+func (d *deadlineControl) note(ctx context.Context, path string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if dl, ok := ctx.Deadline(); ok {
+		d.left[path] = time.Until(dl)
+	}
 }
 
 func (d *deadlineControl) Any(ctx context.Context, path, token string, body []byte) (ctlq.Reply, error) {
-	dl, ok := ctx.Deadline()
-	d.has, d.left = ok, time.Until(dl)
+	d.note(ctx, path)
 	return d.fakeGatewayControl.Any(ctx, path, token, body)
 }
 
-// TestControlDeadline: a request context without a deadline is bounded to
-// 10 s (the old HTTP client's timeout); a caller's shorter deadline (the
-// campaign worker's 3 s) is kept.
+func (d *deadlineControl) All(ctx context.Context, path, token string, body []byte) (ctlq.Reply, error) {
+	d.note(ctx, path)
+	return d.fakeGatewayControl.All(ctx, path, token, body)
+}
+
+// TestControlDeadline: every control request is bounded to 10 s, even inside
+// the REST routes' 30 s request timeout (connect, click-to-call, transfer,
+// through the real router); a caller's shorter deadline (the campaign
+// worker's 3 s) is kept.
 func TestControlDeadline(t *testing.T) {
 	f := dbtest.Setup(t)
+	ctx := context.Background()
+	if _, err := f.DB.Pool.Exec(ctx, `INSERT INTO users (tenant_id, sip_username) VALUES ($1, 'Administrator')`, f.TenantID); err != nil {
+		t.Fatalf("seed agent: %v", err)
+	}
+	me := f.AddUser(t, "agent", "me@example.com")
+	if _, err := f.DB.Pool.Exec(ctx, `
+		INSERT INTO calls (tenant_id, direction, status, from_number, to_number, leg_id, source, room_id, agent_id, answered_at)
+		VALUES ($1, 'inbound', 'answered', '+919800000001', 'Support', $2, 'web', $3, $4, now())`,
+		f.TenantID, uuid.NewString(), f.TenantID.String()+"/room-1", me); err != nil {
+		t.Fatalf("seed call: %v", err)
+	}
 	s := newTestServer(f)
-	gw := &deadlineControl{fakeGatewayControl: fakeGatewayControl{status: http.StatusAccepted}}
+	gw := &deadlineControl{fakeGatewayControl: fakeGatewayControl{status: http.StatusCreated, reply: placedReply(t, uuid.New())}, left: map[string]time.Duration{}}
 	s.control = gw
-	if _, err := s.gatewayPost(context.Background(), f.TenantID, "/control/connect", nil); err != nil {
+
+	rec := httptest.NewRecorder()
+	s.Router().ServeHTTP(rec, authedRequest(t, s, f, "POST", "/v1/calls/connect",
+		`{"agent_number":"9876543210","client_number":"9812345678"}`))
+	rec = httptest.NewRecorder()
+	s.Router().ServeHTTP(rec, authedRequest(t, s, f, "POST", "/v1/calls",
+		`{"agent_id":"Administrator","to":"9812345678"}`))
+	tok, _, err := s.IssueAgentToken(me, f.TenantID, "me@example.com", time.Hour)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if !gw.has || gw.left <= 9*time.Second || gw.left > 10*time.Second {
-		t.Fatalf("no caller deadline: has=%v left=%v, want about 10s", gw.has, gw.left)
+	// Not doReq: it gives the request its own 2 s deadline.
+	req := httptest.NewRequest("POST", "/v1/sdk/calls/transfer", strings.NewReader(`{"to_team":"sales"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+tok)
+	s.Router().ServeHTTP(httptest.NewRecorder(), req)
+
+	gw.mu.Lock()
+	for _, path := range []string{"/control/connect", "/control/call", "/control/transfer"} {
+		left, ok := gw.left[path]
+		if !ok || left <= 9*time.Second || left > 10*time.Second {
+			t.Errorf("%s: deadline %v away (set %v), want about 10s", path, left, ok)
+		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	gw.mu.Unlock()
+
+	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	if _, err := s.gatewayPost(ctx, f.TenantID, "/control/campaign", nil); err != nil {
+	if _, err := s.gatewayPost(cctx, f.TenantID, "/control/campaign", nil); err != nil {
 		t.Fatal(err)
 	}
-	if !gw.has || gw.left > 3*time.Second {
-		t.Fatalf("caller deadline: has=%v left=%v, want at most 3s", gw.has, gw.left)
+	gw.mu.Lock()
+	defer gw.mu.Unlock()
+	if left, ok := gw.left["/control/campaign"]; !ok || left > 3*time.Second {
+		t.Fatalf("campaign: deadline %v away (set %v), want at most 3s", left, ok)
 	}
 }
 

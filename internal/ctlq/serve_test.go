@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -106,7 +107,7 @@ func TestServeSurvivesRedisError(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
-		Serve(ctx, rdb, "gw-a", answer(200, ""), func() (func(), bool) { return func() {}, true }, slog.New(counter))
+		Serve(ctx, rdb, "gw-a", answer(200, ""), func(string) (func(), bool) { return func() {}, true }, slog.New(counter))
 		close(done)
 	}()
 	time.Sleep(2500 * time.Millisecond)
@@ -133,7 +134,7 @@ func TestServeWaitsForRunningJob(t *testing.T) {
 			close(started)
 			<-release
 			w.WriteHeader(http.StatusCreated)
-		}), func() (func(), bool) { return func() {}, true }, quietLog())
+		}), func(string) (func(), bool) { return func() {}, true }, quietLog())
 		close(done)
 	}()
 	type result struct {
@@ -222,7 +223,7 @@ func TestReservationCapsPulls(t *testing.T) {
 	beat(t, rdb, gwbeat.Info{ID: "gw-a"})
 	var mu sync.Mutex
 	held, running, peak := 0, 0, 0
-	take := func() (func(), bool) {
+	take := func(string) (func(), bool) {
 		mu.Lock()
 		defer mu.Unlock()
 		if held >= k {
@@ -281,30 +282,64 @@ func TestReservationCapsPulls(t *testing.T) {
 	}
 }
 
-// slots is a take hook with a limit, counting refusals.
+// slots is a take hook with a limit. A call with path "" is Serve's trial
+// before a pop; one with a job's path is the real reservation after a pop.
+// They are counted apart so a test can tell a refused trial (nothing popped)
+// from a refused real reservation (a job in hand).
 type slots struct {
-	mu      sync.Mutex
-	limit   int
-	held    int
-	refused atomic.Int32
+	mu          sync.Mutex
+	limit       int
+	held        int
+	trials      atomic.Int32
+	realRefused atomic.Int32
 }
 
-func (s *slots) take() (func(), bool) {
+func (s *slots) take(path string) (func(), bool) {
+	if path == "" {
+		s.trials.Add(1)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.held >= s.limit {
-		s.refused.Add(1)
+		if path != "" {
+			s.realRefused.Add(1)
+		}
 		return nil, false
 	}
 	s.held++
 	return sync.OnceFunc(func() { s.mu.Lock(); s.held--; s.mu.Unlock() }), true
 }
 
-// waitPopsBlocked returns once n pops are blocked on the test Redis.
+// blockedPops counts the clients blocked in BLPOP on this test's Redis DB.
+// CLIENT LIST shows every client's last command on the whole server, so a
+// line counts only when it is in this DB and flagged blocked (b).
+func blockedPops(rdb *redis.Client) int {
+	db := "db=" + strconv.Itoa(rdb.Options().DB)
+	n := 0
+	for _, line := range strings.Split(rdb.ClientList(context.Background()).Val(), "\n") {
+		var inDB, blocked, blpop bool
+		for _, f := range strings.Fields(line) {
+			switch {
+			case f == db:
+				inDB = true
+			case strings.HasPrefix(f, "flags="):
+				blocked = strings.Contains(strings.TrimPrefix(f, "flags="), "b")
+			case f == "cmd=blpop":
+				blpop = true
+			}
+		}
+		if inDB && blocked && blpop {
+			n++
+		}
+	}
+	return n
+}
+
+// waitPopsBlocked returns once n pops are blocked on the test's DB.
 func waitPopsBlocked(t *testing.T, rdb *redis.Client, n int) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
-	for strings.Count(rdb.ClientList(context.Background()).Val(), "cmd=blpop") < n {
+	for blockedPops(rdb) < n {
 		if time.Now().After(deadline) {
 			t.Fatalf("fewer than %d pops ever blocked", n)
 		}
@@ -320,7 +355,10 @@ func TestIdlePullHoldsNoSlot(t *testing.T) {
 	h, _ := never(t)
 	serveWith(t, rdb, "gw-a", h, sl.take)
 	waitPopsBlocked(t, rdb, 2) // gw-a's shared and own pops
-	release, ok := sl.take()
+	if sl.trials.Load() == 0 {
+		t.Fatal("the shared pop blocked without asking for room")
+	}
+	release, ok := sl.take("/control/call")
 	if !ok {
 		t.Fatal("the idle shared pop is holding the only slot")
 	}
@@ -328,16 +366,20 @@ func TestIdlePullHoldsNoSlot(t *testing.T) {
 }
 
 // The slot goes while the pop is blocked (an inbound call took it, or a drain
-// began): the job the pop then hands over goes back unrun, and a gateway with
-// room runs it.
+// began): the job the pop then hands over goes back on the list unrun, and a
+// gateway with room runs it.
 func TestSlotTakenDuringPopHandsJobOn(t *testing.T) {
 	rdb := testRedis(t)
+	ctx := context.Background()
 	beat(t, rdb, gwbeat.Info{ID: "gw-a"})
 	sl := &slots{limit: 1}
 	h, called := never(t)
 	serveWith(t, rdb, "gw-a", h, sl.take)
 	waitPopsBlocked(t, rdb, 2)
-	inbound, ok := sl.take() // an inbound call takes the only slot
+	if sl.trials.Load() == 0 {
+		t.Fatal("the shared pop blocked without asking for room")
+	}
+	inbound, ok := sl.take("inbound") // an inbound call takes the only slot
 	if !ok {
 		t.Fatal("slot not free")
 	}
@@ -351,9 +393,18 @@ func TestSlotTakenDuringPopHandsJobOn(t *testing.T) {
 		res <- err
 	}()
 	deadline := time.Now().Add(3 * time.Second)
-	for sl.refused.Load() == 0 { // gw-a popped the job and found no slot
+	for sl.realRefused.Load() == 0 { // gw-a popped the job and found no slot
 		if time.Now().After(deadline) {
 			t.Fatal("gw-a never popped the job")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	for { // and put it back: the job is on the list again, unrun
+		if n, _ := rdb.LLen(ctx, CallsKey).Result(); n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("gw-a never put the job back")
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -372,19 +423,16 @@ func TestSlotTakenDuringPopHandsJobOn(t *testing.T) {
 func TestFullGatewaysDoNotSpin(t *testing.T) {
 	rdb := testRedis(t)
 	var putBacks atomic.Int32
-	flaky := func() func() (func(), bool) {
-		var n atomic.Int32
-		return func() (func(), bool) {
-			if n.Add(1)%2 == 0 { // every reservation after a pop fails
-				putBacks.Add(1)
-				return nil, false
-			}
-			return func() {}, true // every room check passes
+	flaky := func(path string) (func(), bool) {
+		if path != "" { // every reservation after a pop fails
+			putBacks.Add(1)
+			return nil, false
 		}
+		return func() {}, true // every room check passes
 	}
 	h, called := never(t)
-	serveWith(t, rdb, "gw-a", h, flaky())
-	serveWith(t, rdb, "gw-b", h, flaky())
+	serveWith(t, rdb, "gw-a", h, flaky)
+	serveWith(t, rdb, "gw-b", h, flaky)
 	pushJob(t, rdb, Job{ID: "hot", Path: "/control/call", Body: json.RawMessage(`{}`), Expires: redisNowMs(t, rdb) + 10000})
 	time.Sleep(time.Second)
 	// One put-back per gateway per fullPause (250 ms) at most, plus the first.

@@ -99,36 +99,43 @@ func (s *Server) CanTakeCall() bool {
 	return !s.draining.Load() && (s.cfg.Inbound == nil || s.inboundSlot())
 }
 
-// ReserveCall holds a phone slot for a new-call control job (internal/ctlq);
-// ok is false while draining or full. ctlq also calls it as a trial, released
-// at once, to decide whether to pull at all, and for real as soon as a job is
-// in hand. The limit is the one inbound pulls count against: phone calls in
-// progress in either direction, since each holds one of the plug's RTP ports
-// (so outbound calls count as much as inbound ones), inbound calls pulled and
-// on their way, and these reservations. With no phone limit configured (no
-// inbound queue) it always succeeds while not draining.
+// ReserveCall holds the phone slots a new-call control job (internal/ctlq)
+// will need: two for a connect call (path /control/connect: two phone legs),
+// one for anything else; ctlq calls it with path "" as a trial, released at
+// once, to decide whether to pull at all (any job needs one), and for real
+// with the job's path as soon as the job is in hand. ok is false while
+// draining or without enough free slots. The limit is the one inbound pulls
+// count against: phone ports in use by calls in progress in either direction
+// (so outbound calls count as much as inbound ones, a connect call as two),
+// inbound calls pulled and on their way, and these reservations. With no
+// phone limit configured (no inbound queue) it always succeeds while not
+// draining.
 //
 // The job's handler takes no slot of its own: it counts its call with
-// startPortCall, which refuses only while draining, so a reservation never
+// startPortCall(s), which refuses only while draining, so a reservation never
 // makes its own job's handler refuse. ctlq releases the reservation when the
-// handler returns, by which time a placed call is in portCalls and keeps the
-// slot taken for as long as it runs. release may be called more than once.
-func (s *Server) ReserveCall() (release func(), ok bool) {
+// handler returns, by which time a placed call is in portCalls and keeps its
+// slots taken for as long as it runs. release may be called more than once.
+func (s *Server) ReserveCall(path string) (release func(), ok bool) {
 	if s.draining.Load() {
 		return nil, false
 	}
 	if s.cfg.Inbound == nil {
 		return func() {}, true
 	}
+	n := 1
+	if path == "/control/connect" {
+		n = connectPorts
+	}
 	s.pulled.mu.Lock()
 	defer s.pulled.mu.Unlock()
-	if s.usedSlotsLocked() >= s.cfg.Inbound.Max {
+	if s.usedSlotsLocked()+n > s.cfg.Inbound.Max {
 		return nil, false
 	}
-	s.pulled.reserved++
+	s.pulled.reserved += n
 	return sync.OnceFunc(func() {
 		s.pulled.mu.Lock()
-		s.pulled.reserved--
+		s.pulled.reserved -= n
 		s.pulled.mu.Unlock()
 	}), true
 }
@@ -140,13 +147,14 @@ func (s *Server) inboundSlot() bool {
 	return s.usedSlotsLocked() < s.cfg.Inbound.Max
 }
 
-// usedSlotsLocked counts the phone slots in use: phone calls in progress in
-// either direction (portCalls, counted from the call's start, where
-// pstnCalls only lists a call once it is answered and never lists connect or
-// click-to-call ones), pulled calls on their way, and control-job
-// reservations. Callers hold s.pulled.mu. A pulled call is counted twice for
-// the moment between its INVITE starting a port call and admitPulled taking
-// it off pending: the safe side.
+// usedSlotsLocked counts the phone slots in use: ports held by phone calls
+// in progress in either direction (portCalls, counted from the call's start,
+// two for a connect call; pstnCalls would not do: it lists a call only once
+// it is answered and never lists connect or click-to-call ones), pulled
+// calls on their way, and control-job reservations. Callers hold
+// s.pulled.mu. A pulled call is counted twice for the moment between its
+// INVITE starting a port call and admitPulled taking it off pending: the
+// safe side.
 func (s *Server) usedSlotsLocked() int {
 	return int(s.portCalls.Load()) + len(s.pulled.pending) + s.pulled.reserved
 }

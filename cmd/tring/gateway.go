@@ -318,8 +318,9 @@ func startGateway(d *deps) (*gatewayRole, error) {
 	// still serves its own control list, so its remaining calls can be
 	// transferred until the last one ends. Both queues pull a new call only
 	// while a phone slot is free and take the slot as soon as the call is in
-	// hand (ReserveCall, inbound pulls): one limit for both. The presence refresh too: it keeps the agents on
-	// draining calls busy.
+	// hand (ReserveCall, inbound pulls): one limit for both. The presence
+	// refresh runs until shutdown too: it keeps the agents on draining calls
+	// busy.
 	qctx, stopQueue := context.WithCancel(context.Background())
 	g.stopQueue = stopQueue
 	g.queueDone.Go(func() { sig.RunPresenceRefresh(qctx) })

@@ -43,7 +43,12 @@
 // handler that places its call in the last moment before the deadline, within
 // about one Redis round trip of it (the api's deadline and the Redis-clock one
 // are matched at the TIME read), whose reply then lands after the api stopped
-// waiting. Callers treat ErrNoReply as "outcome unknown", not "not dialled".
+// waiting. Those bounds hold for a request that runs to its deadline. One
+// that ends early (the CRM's client disconnects) gives up long before the
+// deadline: if a gateway holds the job at that moment, between its pop and a
+// put-back, the api's LREM misses it, the job goes back on the list live, and
+// another gateway can run it at any time up to the deadline. Callers treat
+// ErrNoReply as "outcome unknown", not "not dialled".
 //
 // It needs Redis 6 or newer: the api's wait uses BLPOP with a fractional
 // timeout. And a client whose read timeout is at least a second (waitChunk):
@@ -61,7 +66,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -118,11 +122,11 @@ type Reply struct {
 
 // ErrNoGateway means no live gateway could take the request, so nothing was
 // queued.
-var ErrNoGateway = errors.New("ctlq: no gateway") // nothing alive to take it
+var ErrNoGateway = errors.New("ctlq: no gateway")
 
 // ErrNoReply means the deadline passed (or the context ended) without a
 // reply. The job may still have run: see the package comment.
-var ErrNoReply = errors.New("ctlq: no reply") // deadline passed
+var ErrNoReply = errors.New("ctlq: no reply")
 
 // Client is the api side: it queues jobs and waits for their replies.
 type Client struct{ rdb *redis.Client }
@@ -160,12 +164,16 @@ func (c *Client) Any(ctx context.Context, path, token string, body []byte) (Repl
 }
 
 // All asks every live gateway, draining ones included (they still hold
-// calls), about something one of them may hold, and waits for every reply
-// until ctx's deadline (10 s if it has none). The first reply that is not a
-// 404 wins (the lowest status if there are several); if every gateway
-// answered 404, that 404 is the reply. Otherwise, some gateway stayed silent
-// (no reply, a job that could not be queued, or a reply with no real status)
-// and none claimed the request, so the outcome is unknown: ErrNoReply.
+// calls), about something one of them may hold, until ctx's deadline (10 s
+// if it has none). Only one gateway holds a given call, so the first reply
+// that is neither a 404 nor below 100 (not a real status) is the answer: All
+// returns it at once and takes the other gateways' unread jobs back off their
+// lists, leaving any late replies to expire. This matters after a gateway
+// restarts: its old heartbeat stays listed for up to gwbeat.TTL, and waiting
+// for that silent gateway would hold the answer until the deadline. If every
+// gateway answered 404, that 404 is the reply. Otherwise some gateway stayed
+// silent (no reply, a job that could not be queued, or no real status) and
+// none claimed the request, so the outcome is unknown: ErrNoReply.
 func (c *Client) All(ctx context.Context, path, token string, body []byte) (Reply, error) {
 	ctx, cancel := withDeadline(ctx)
 	defer cancel()
@@ -184,25 +192,33 @@ func (c *Client) All(ctx context.Context, path, token string, body []byte) (Repl
 		return Reply{}, err
 	}
 	type answer struct {
+		i   int
 		rep Reply
 		err error
 	}
-	answers := make([]answer, len(live))
-	var wg sync.WaitGroup
+	keys := make([]string, len(live))
+	raws := make([][]byte, len(live))
+	// Buffered for every gateway: a wait that ends after All returned still
+	// has somewhere to put its answer, so it can't block.
+	answers := make(chan answer, len(live))
 	for i, g := range live {
-		wg.Add(1)
+		keys[i] = GatewayKey(g.ID)
+		job := newJob(path, token, body, expires)
+		if raws[i], err = json.Marshal(job); err != nil {
+			return Reply{}, fmt.Errorf("ctlq: encode job: %w", err)
+		}
 		go func() {
-			defer wg.Done()
-			rep, err := c.ask(ctx, GatewayKey(g.ID), gatewayTTL, newJob(path, token, body, expires))
-			answers[i] = answer{rep, err}
+			rep, err := c.askRaw(ctx, keys[i], gatewayTTL, job.ID, raws[i])
+			answers <- answer{i, rep, err}
 		}()
 	}
-	wg.Wait()
 
-	var best, notFound *Reply
+	done := make([]bool, len(live))
+	var notFound *Reply
 	var silent error
-	for i := range answers {
-		a := &answers[i]
+	for range live {
+		a := <-answers
+		done[a.i] = true
 		if a.err == nil && a.rep.Status < 100 {
 			a.err = ErrNoReply // not an HTTP status: no answer to go by
 		}
@@ -215,13 +231,19 @@ func (c *Client) All(ctx context.Context, path, token string, body []byte) (Repl
 			if notFound == nil {
 				notFound = &a.rep
 			}
-		case best == nil || a.rep.Status < best.Status:
-			best = &a.rep
+		default:
+			// The answer. The other waits end with ctx (cancel, deferred)
+			// within one waitChunk; their jobs come off the lists now, so
+			// no gateway runs a request that has been answered.
+			for i := range live {
+				if !done[i] {
+					c.unqueue(keys[i], raws[i])
+				}
+			}
+			return a.rep, nil
 		}
 	}
 	switch {
-	case best != nil:
-		return *best, nil
 	case silent == nil:
 		return *notFound, nil
 	case errors.Is(silent, ErrNoReply):
@@ -268,6 +290,11 @@ func (c *Client) ask(ctx context.Context, key string, ttl time.Duration, job Job
 	if err != nil {
 		return Reply{}, fmt.Errorf("ctlq: encode job: %w", err)
 	}
+	return c.askRaw(ctx, key, ttl, job.ID, raw)
+}
+
+// askRaw is ask for a job already encoded as raw, whose ID is id.
+func (c *Client) askRaw(ctx context.Context, key string, ttl time.Duration, id string, raw []byte) (Reply, error) {
 	if _, err := c.rdb.TxPipelined(ctx, func(p redis.Pipeliner) error {
 		p.RPush(ctx, key, raw)
 		if ttl > 0 {
@@ -281,7 +308,7 @@ func (c *Client) ask(ctx context.Context, key string, ttl time.Duration, job Job
 		c.unqueue(key, raw)
 		return Reply{}, fmt.Errorf("ctlq: queue job: %w", err)
 	}
-	if rep, ok := c.wait(ctx, replyKey(job.ID)); ok {
+	if rep, ok := c.wait(ctx, replyKey(id)); ok {
 		return rep, nil
 	}
 	c.unqueue(key, raw)

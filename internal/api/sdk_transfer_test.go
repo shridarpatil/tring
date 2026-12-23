@@ -110,8 +110,8 @@ func TestSdkTransferGoesThroughGateway(t *testing.T) {
 		gw.mu.Lock()
 		gw.err = err
 		gw.mu.Unlock()
-		if rec := doReq(t, s.Router(), "POST", "/v1/sdk/calls/transfer", tok, `{"to_sip":"bob"}`); rec.Code != http.StatusBadGateway {
-			t.Errorf("%v: got %d %s, want 502", err, rec.Code, rec.Body)
+		if rec := doReq(t, s.Router(), "POST", "/v1/sdk/calls/transfer", tok, `{"to_sip":"bob"}`); rec.Code != http.StatusBadGateway || errorOf(t, rec) != "media gateway unavailable" {
+			t.Errorf("%v: got %d %s, want 502 media gateway unavailable", err, rec.Code, rec.Body)
 		}
 	}
 
