@@ -43,6 +43,32 @@ func rtcAdvertise(set, listen, redisAddr string, localAddr func(hostport string)
 	return net.JoinHostPort(ip.String(), port)
 }
 
+// sipAdvertise is the IP a gateway gives FreeSWITCH for its phone legs: where
+// a pulled call's SIP is sent and where its RTP goes. set
+// (fsplug_sip_advertise) wins when given. Otherwise the gateway works it out
+// as the local address this machine uses to reach FreeSWITCH (fsSIP,
+// fsplug_fs_sip), so gateways started from one image and one config each
+// give their own: loopback when FreeSWITCH shares the box, the private
+// address when it does not. A wrong address here is silent, a call that
+// connects with no audio, so a route that cannot be read falls back to
+// loopback, which only ever reaches a FreeSWITCH on the same box.
+//
+// localAddr is as in rtcAdvertise.
+func sipAdvertise(set, fsSIP string, localAddr func(hostport string) (netip.Addr, error)) string {
+	if set != "" {
+		return set
+	}
+	if localAddr == nil {
+		localAddr = localAddrFor
+	}
+	if fsSIP != "" {
+		if a, err := localAddr(fsSIP); err == nil && a.IsValid() && !a.IsUnspecified() {
+			return a.Unmap().String()
+		}
+	}
+	return "127.0.0.1"
+}
+
 // localAddrFor reports the local IP the kernel would use to reach hostport.
 // Connecting a UDP socket sends nothing; it only makes the kernel choose the
 // route. IPv4 first: the relay and gateway_cidrs are written for it.
