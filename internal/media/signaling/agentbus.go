@@ -7,6 +7,11 @@ package signaling
 // that is the same gateway: there is one path. A decline read from a presence
 // socket comes back the same way (agent.decline → DeclineFromBus on the
 // ringing gateway).
+//
+// Each ring and cancel is also recorded as the agent's last ring
+// (presence.SetRings / CancelRings) just before it is published, so a socket
+// that registers mid-ring, after a publish that reached no socket, still
+// settles the popup (agentsock reconcileRing).
 
 import (
 	"context"
@@ -15,6 +20,7 @@ import (
 
 	"github.com/shridarpatil/tring/internal/events"
 	"github.com/shridarpatil/tring/internal/media/room"
+	"github.com/shridarpatil/tring/internal/presence"
 )
 
 // busPublishTimeout bounds publishing one batch of bus messages. A publish is
@@ -50,12 +56,14 @@ func (s *Server) toAgent(tenant, sip, kind string, m msg, expires time.Time) {
 }
 
 // toAgents publishes outs in order under one busPublishTimeout: a stalled bus
-// costs the batch that long at most, and what is left of it is lost. Never call
-// it with s.mu held.
+// costs the batch that long at most, and what is left of it is lost. The
+// rings and cancels among them are recorded as the agents' last rings first
+// (recordRings). Never call it with s.mu held.
 func (s *Server) toAgents(tenant string, outs []agentOut) {
 	if len(outs) == 0 {
 		return
 	}
+	s.recordRings(tenant, outs)
 	bus := s.cfg.Bus
 	ctx, cancel := context.WithTimeout(context.Background(), s.publishTimeout())
 	defer cancel()
@@ -73,6 +81,62 @@ func (s *Server) toAgents(tenant string, outs []agentOut) {
 			d.ExpiresMS = o.expires.UnixMilli()
 		}
 		bus.Publish(ctx, tenant, events.TypeAgentDeliver, d)
+	}
+}
+
+// ringFactSlack is how long past its expiry a ring fact is kept: a socket
+// registering just after the expiry still reads the ring and withdraws it.
+const ringFactSlack = 60 * time.Second
+
+// recordRings writes the last-ring facts for the rings and cancels in outs,
+// before any of them is published: a ring's fact is set (SetRings), a
+// cancel's marked cancelled if the agent's last ring is still for that room
+// (CancelRings). Since each ring or cancel for an agent goes through here
+// before its publish, on the path that publishes the next one, the fact never
+// lags what was published to the agent.
+//
+// A ring-all to many agents is one write, not one per agent: consecutive outs
+// of the same kind for the same ring are written together, so a batch (all
+// rings, or all cancels, of one room) costs one store round trip, under its
+// own factWriteTimeout bound, ahead of the publish bound. A failed write is
+// logged and the messages still go out: the fact only serves a socket that
+// was not there for the publish.
+func (s *Server) recordRings(tenant string, outs []agentOut) {
+	facts := s.presenceFacts()
+	var failed error
+	s.writeFact(func(ctx context.Context) {
+		for i := 0; i < len(outs); {
+			o := outs[i]
+			if (o.kind != events.KindRing && o.kind != events.KindCancel) || o.m.Room == "" ||
+				(o.kind == events.KindRing && o.expires.IsZero()) {
+				i++
+				continue
+			}
+			sips := []string{o.sip}
+			j := i + 1
+			for ; j < len(outs); j++ {
+				n := outs[j]
+				if n.kind != o.kind || n.m.Room != o.m.Room || !n.expires.Equal(o.expires) {
+					break
+				}
+				sips = append(sips, n.sip)
+			}
+			i = j
+			var err error
+			if o.kind == events.KindRing {
+				err = facts.SetRings(ctx, tenant, sips,
+					presence.Ring{Room: o.m.Room, ExpiresMS: o.expires.UnixMilli()},
+					time.Until(o.expires)+ringFactSlack)
+			} else {
+				err = facts.CancelRings(ctx, tenant, sips, o.m.Room)
+			}
+			if err != nil {
+				failed = err
+			}
+		}
+	})
+	if failed != nil {
+		s.log.Warn("ring fact write failed", "tenant", tenant, "err", failed)
 	}
 }
 

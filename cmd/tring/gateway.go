@@ -290,6 +290,10 @@ func startGateway(d *deps) (*gatewayRole, error) {
 	g.hub.On(events.TypeAgentDecline, sig.DeclineFromBus)
 	d.local.On(events.TypeAgentDeliver, agents.Deliver)
 	d.local.On(events.TypeAgentDecline, sig.DeclineFromBus)
+	// The api's kick of a renamed or deleted agent, for whichever process
+	// holds their sockets.
+	g.hub.On(events.TypeAgentKick, agents.KickFromBus)
+	d.local.On(events.TypeAgentKick, agents.KickFromBus)
 	go g.hub.Run(context.Background())
 
 	// FreeSWITCH SIP plug (internal/fsplug) — inbound PSTN calls over

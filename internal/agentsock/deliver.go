@@ -90,3 +90,33 @@ func (h *Holder) publishDecline(tenant, sip, roomName string) {
 	defer cancel()
 	h.cfg.Bus.Publish(ctx, tenant, events.TypeAgentDecline, events.AgentDecline{SIP: sip, Room: roomName})
 }
+
+// KickFromBus handles an agent.kick bus message: wired to the hub's (or the
+// in-process bus's) On(events.TypeAgentKick). The api renamed or deleted the
+// agent, so their sockets here, the owner and the standbys, are closed: each
+// one's read then fails and its cleanup deregisters it, and the owner's marks
+// the agent offline. Closing makes the SDK reconnect with a fresh token
+// carrying the new name, an ordinary drop. A no-op on a holder without the
+// agent's sockets; the tenant is the bus channel's.
+//
+// The closes run off the bus's handler goroutine, and not through the
+// sockets' delivery queues: a socket that stopped reading has its writer stuck
+// in a write to it, and the close is what unsticks that write. Closing can
+// itself block (a TLS close writes an alert).
+func (h *Holder) KickFromBus(tenant string, data json.RawMessage) {
+	k, err := events.DecodeAgentKick(data)
+	if err != nil {
+		h.log.Warn("agent bus: dropped a malformed kick", "tenant", tenant)
+		return
+	}
+	socks := h.takeForKick(tenant, k.SIP)
+	if len(socks) == 0 {
+		return
+	}
+	go func() {
+		for _, c := range socks {
+			_ = c.Close()
+		}
+		h.log.Info("agent kicked", "tenant", tenant, "sip", k.SIP)
+	}()
+}

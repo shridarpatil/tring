@@ -215,3 +215,98 @@ func TestGreetReadsFacts(t *testing.T) {
 		t.Fatalf("dave was sent %+v, want only ready", got)
 	}
 }
+
+// setRing records sip's last ring as the ringing gateway does.
+func (e *env) setRing(sip string, r presence.Ring) {
+	e.t.Helper()
+	if err := e.store.SetRing(context.Background(), e.ts(), sip, r, time.Minute); err != nil {
+		e.t.Fatalf("SetRing: %v", err)
+	}
+}
+
+// A socket that registers after its ring was cancelled (the cancel went out
+// while no socket was here, say the holding process restarted) is told to
+// withdraw that popup, after ready and without a new incoming. So is one whose
+// ring's expiry has passed with no cancel recorded.
+func TestReconnectMidRingWithdrawsCancelledRing(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.setRing("alice", presence.Ring{Room: "r-cancelled", ExpiresMS: time.Now().Add(time.Minute).UnixMilli()})
+	if err := e.store.CancelRing(context.Background(), e.ts(), "alice", "r-cancelled"); err != nil {
+		t.Fatal(err)
+	}
+	e.setRing("bob", presence.Ring{Room: "r-expired", ExpiresMS: time.Now().Add(-time.Second).UnixMilli()})
+
+	alice := e.open("alice", false)
+	if m := alice.wait(wire.MsgCancelRing); m.Room != "r-cancelled" {
+		t.Fatalf("alice cancel %+v, want r-cancelled", m)
+	}
+	// A reconnect after a socket drop registers as a standby; with no owner
+	// left it owns the agent and reconciles too.
+	bob := e.open("bob", true)
+	if m := bob.wait(wire.MsgCancelRing); m.Room != "r-expired" {
+		t.Fatalf("bob cancel %+v, want r-expired", m)
+	}
+	for _, c := range []*client{alice, bob} {
+		if got := c.msgs(); got[0].Type != wire.MsgReady {
+			t.Fatalf("first message %+v, want ready", got[0])
+		}
+		if c.count(wire.MsgIncoming) != 0 || c.count(wire.MsgCancelRing) != 1 {
+			t.Fatalf("messages %+v, want one cancel and no incoming", c.msgs())
+		}
+	}
+	// A standby joining behind a live owner takes no rings and reconciles
+	// nothing.
+	behind := e.open("alice", true)
+	behind.wait(wire.MsgSuperseded)
+	behind.none(wire.MsgCancelRing, 30*time.Millisecond)
+	if alice.count(wire.MsgCancelRing) != 1 {
+		t.Fatalf("the owner was reconciled again: %+v", alice.msgs())
+	}
+}
+
+// A socket that registers while its ring is still live keeps the SDK's popup
+// (no cancel now, no incoming re-sent) and withdraws it at the ring's expiry,
+// as if the ring had just been delivered to it.
+func TestReconnectMidRingArmsExpiry(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	expires := time.Now().Add(300 * time.Millisecond)
+	e.setRing("alice", presence.Ring{Room: "r-live", ExpiresMS: expires.UnixMilli()})
+
+	alice := e.open("alice", false)
+	alice.wait(wire.MsgReady)
+	m := alice.wait(wire.MsgCancelRing)
+	if m.Room != "r-live" {
+		t.Fatalf("cancel %+v, want r-live", m)
+	}
+	if now := time.Now(); now.Before(expires) {
+		t.Fatalf("withdrew the live ring %v before its expiry", expires.Sub(now))
+	}
+	if alice.count(wire.MsgIncoming) != 0 {
+		t.Fatalf("re-sent the ring: %+v", alice.msgs())
+	}
+}
+
+// A standby that takes over from a closed owner reconciles: it may still show
+// a popup from when it owned the rings, whose cancel went to the newer owner.
+func TestPromotedStandbyWithdrawsCancelledRing(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	a := e.open("alice", false)
+	a.wait(wire.MsgReady)
+	b := e.open("alice", false)
+	b.wait(wire.MsgReady)
+	a.wait(wire.MsgSuperseded)
+	e.setRing("alice", presence.Ring{Room: "r1", ExpiresMS: time.Now().Add(time.Minute).UnixMilli()})
+	if err := e.store.CancelRing(context.Background(), e.ts(), "alice", "r1"); err != nil {
+		t.Fatal(err)
+	}
+	a.none(wire.MsgCancelRing, 0)
+
+	b.close()
+	a.waitN(wire.MsgReady, 2)
+	if m := a.wait(wire.MsgCancelRing); m.Room != "r1" {
+		t.Fatalf("cancel %+v, want r1", m)
+	}
+}

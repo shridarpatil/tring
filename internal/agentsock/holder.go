@@ -66,6 +66,7 @@ type store interface {
 	Status(ctx context.Context, tenant, sip string) string
 	Available(ctx context.Context, tenant, sip string) bool
 	ResumeFor(ctx context.Context, tenant, sip string) (presence.Resume, bool)
+	RingFor(ctx context.Context, tenant, sip string) (presence.Ring, bool)
 	WrapUpFor(ctx context.Context, tenant, sip string) (presence.WrapUpForm, bool)
 	LookupAvailability(ctx context.Context, db presence.AvailabilityResolver, tenant, sip string) (available, ok bool, err error)
 	MarkFreed(ctx context.Context, tenant, sip string) time.Time
@@ -269,15 +270,16 @@ func (h *Holder) Serve(nc net.Conn, tenantID uuid.UUID, sip string, standby bool
 		// refreshed page: it has no call to resume, and the agent's call is
 		// another tab's, rejoining on its own. Offering it here would let this
 		// tab auto-accept and take that tab's media.
-		h.greet(c, tenant, sip, !standby)
+		h.takeOver(c, tenant, sip, !standby)
 		// A presence socket can reconnect mid-call (network blip, token
 		// refresh) or mid-wrap-up, on whichever gateway: the dashboard keeps
 		// showing that.
 		h.publish(tenant, sip, h.registerStatus(tenant, sip), time.Time{})
 	}
 
-	// superseded is set on disconnect when a newer, still-live socket (another
-	// tab/device) owns the agent: this one must not mark them offline.
+	// superseded is set on disconnect when this socket no longer owns the
+	// agent (a newer tab/device does, or a kick or Close took it out of the
+	// registry): this one must not mark them offline (deregister).
 	// Deferred funcs run LIFO, so the registry defer below sets it before the
 	// online defer reads it.
 	var superseded bool
@@ -374,9 +376,12 @@ func (h *Holder) deregister(c *sock, tenant, sip string) (superseded bool) {
 		if sb := h.standbys[k]; len(sb) > 0 {
 			h.standbys[k] = slices.DeleteFunc(sb, func(o *sock) bool { return o == c })
 		}
-		// Only a live replacement owns presence. If it has already gone,
-		// nobody does: mark offline here.
-		superseded = h.owners[k] != nil
+		// A socket that does not own the agent never clears their online
+		// fact: while it stood by, an owner was registered (an owner closing
+		// promotes a standby), and a standby a kick or Close took out of the
+		// registry closes with its owner, whose own close clears the fact.
+		// Clearing here too would publish the agent offline twice.
+		superseded = true
 	}
 	if len(h.standbys[k]) == 0 {
 		delete(h.standbys, k)
@@ -387,7 +392,7 @@ func (h *Holder) deregister(c *sock, tenant, sip string) (superseded bool) {
 		h.log.Info("agent standby took over", "tenant", tenant, "sip", sip)
 		// Off this goroutine: the availability lookup can take seconds and
 		// must not hold up closing this socket.
-		go h.greet(next, tenant, sip, true)
+		go h.takeOver(next, tenant, sip, true)
 	}
 	_ = c.Close()
 	h.log.Info("agent offline", "tenant", tenant, "sip", sip)
@@ -422,27 +427,19 @@ func (h *Holder) clearOnline(tenant, sip string) {
 	}
 }
 
-// Kick closes the agent's presence sockets (the api deleted or renamed them):
-// each one's read then fails and its cleanup deregisters the agent and marks
-// them offline.
-func (h *Holder) Kick(tenantID uuid.UUID, sip string) {
-	tenant := tenantID.String()
+// takeForKick returns the agent's sockets for a kick to close, standbys
+// first, and drops the standbys from the registry: one must not take over
+// under the stale identity when the owner's close would promote it.
+func (h *Holder) takeForKick(tenant, sip string) []*sock {
 	k := agentKey(tenant, sip)
 	h.mu.Lock()
-	c := h.owners[k]
-	// Standbys go too, or one would take over under the stale identity. Dropped
-	// from the list first so the owner's close can't promote one meanwhile.
-	standbys := h.standbys[k]
+	defer h.mu.Unlock()
+	socks := h.standbys[k]
 	delete(h.standbys, k)
-	h.mu.Unlock()
-	for _, sb := range standbys {
-		_ = sb.Close()
+	if c := h.owners[k]; c != nil {
+		socks = append(socks, c)
 	}
-	if c == nil {
-		return
-	}
-	_ = c.Close()
-	h.log.Info("agent kicked", "tenant", tenant, "sip", sip)
+	return socks
 }
 
 // Close closes every socket this holder has, and refuses new ones. Each

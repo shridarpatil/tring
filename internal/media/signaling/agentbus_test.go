@@ -609,3 +609,78 @@ func TestNewRefusesHolderWithoutItsBus(t *testing.T) {
 	}()
 	New(Config{SFU: sf, Agents: agentsock.New(agentsock.Config{})})
 }
+
+// ringFactBus is a recordingBus that reads the agent's last-ring fact as each
+// delivery is published, so a test sees what a socket registering at that
+// moment would read.
+type ringFactBus struct {
+	*recordingBus
+	store *presence.Store
+	mu    sync.Mutex
+	seen  []ringSeen
+}
+
+type ringSeen struct {
+	d    events.AgentDeliver
+	ring presence.Ring
+	ok   bool
+}
+
+func (b *ringFactBus) Publish(ctx context.Context, tenant, typ string, data any) {
+	if d, ok := data.(events.AgentDeliver); ok && typ == events.TypeAgentDeliver {
+		r, found := b.store.RingFor(ctx, tenant, d.SIP)
+		b.mu.Lock()
+		b.seen = append(b.seen, ringSeen{d, r, found})
+		b.mu.Unlock()
+	}
+	b.recordingBus.Publish(ctx, tenant, typ, data)
+}
+
+// Every ring and cancel the gateway publishes is recorded as the agent's last
+// ring before it goes out: a socket that registers after the publish reads a
+// fact at least as new as what was published.
+func TestRingFactPrecedesItsPublish(t *testing.T) {
+	t.Parallel()
+	store := presence.NewMem()
+	bus := &ringFactBus{recordingBus: newRecordingBus(t), store: store}
+	sf, err := sfu.New(sfu.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := New(Config{SFU: sf, Bus: bus, Presence: store, HolderID: gwA,
+		JWTSecret: []byte(testControlSecret), Availability: fakeAvailability{true}})
+	wireBus(bus, s)
+	tenant := uuid.NewString()
+	alice := addSocket(t, s, tenant, "alice")
+	bob := addSocket(t, s, tenant, "bob")
+
+	ctx := context.Background()
+	members := func(context.Context) []string { return []string{"alice", "bob"} }
+	_, eff, cleanup := s.Prepare(ctx, tenant+"/call-f", ivrdrive.Target{Team: "sales"}, false, members, "ring_all", "")
+	defer cleanup()
+	if _, err := eff.Ring(ctx, []string{"alice", "bob"}, 5*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	waitFrame(t, alice, msgCancelRing, "call-f")
+	waitFrame(t, bob, msgCancelRing, "call-f")
+
+	bus.mu.Lock()
+	seen := append([]ringSeen(nil), bus.seen...)
+	bus.mu.Unlock()
+	kinds := map[string]int{}
+	for _, x := range seen {
+		var m msg
+		_ = json.Unmarshal(x.d.Msg, &m)
+		kinds[x.d.Kind]++
+		want := presence.Ring{Room: m.Room, ExpiresMS: x.ring.ExpiresMS, Cancelled: x.d.Kind == events.KindCancel}
+		if x.d.Kind == events.KindRing {
+			want.ExpiresMS = x.d.ExpiresMS
+		}
+		if !x.ok || x.ring != want || m.Room != "call-f" {
+			t.Errorf("publishing %s for %s: fact %+v (ok=%v), want %+v", x.d.Kind, x.d.SIP, x.ring, x.ok, want)
+		}
+	}
+	if kinds[events.KindRing] != 2 || kinds[events.KindCancel] != 2 {
+		t.Fatalf("published %v, want a ring and a cancel each", kinds)
+	}
+}

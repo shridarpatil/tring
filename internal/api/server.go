@@ -97,9 +97,11 @@ type Config struct {
 
 	// Hub fans gateway events to connected SSE dashboards (nil = live streaming
 	// off; the snapshot still serves). Events publishes api-originated events
-	// (agent.status) onto the same bus.
+	// (agent.status, agent.kick) onto the same bus: the Redis publisher, or,
+	// in one process without Redis, the gateway's in-process bus. nil → not
+	// published.
 	Hub    *events.Hub
-	Events *events.Publisher
+	Events events.Sink
 
 	// Webhooks delivers the call.wrapped_up webhook when an agent saves or a CRM
 	// patches a wrap-up (nil = off). *webhook.Notifier implements it.
@@ -195,7 +197,7 @@ type Server struct {
 	belowMin belowMinTracker
 
 	hub    *events.Hub
-	events *events.Publisher
+	events events.Sink
 
 	// trustedProxies are the CIDRs whose X-Forwarded-For entries we believe.
 	// Empty = trust none. See realIP.
@@ -238,6 +240,9 @@ type iceServer struct {
 func NewServer(cfg Config) *Server {
 	if cfg.CampaignLimits.Concurrent == 0 {
 		cfg.CampaignLimits = campaign.DefaultLimits()
+	}
+	if cfg.Events == nil {
+		cfg.Events = (*events.Publisher)(nil) // publishes nothing
 	}
 	logger := cfg.Logger
 	if logger == nil {

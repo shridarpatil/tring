@@ -8,6 +8,53 @@ import (
 	"github.com/shridarpatil/tring/internal/presence"
 )
 
+// takeOver runs when c becomes the agent's owning socket, on register or when
+// a standby takes over from a closed owner: greet it, then settle the last
+// ring (reconcileRing).
+func (h *Holder) takeOver(c *sock, tenant, sip string, offerCall bool) {
+	h.greet(c, tenant, sip, offerCall)
+	h.reconcileRing(c, tenant, sip)
+}
+
+// reconcileRing settles the popup a socket that just took the agent over may
+// still show from the agent's last ring: one whose cancel (or expiry) passed
+// while no socket here received it (the holder restarted, a network blip) is
+// withdrawn with an incoming-cancel; one still live gets its expiry armed, as
+// if it had just been delivered here. The SDK treats a cancel for a room it
+// shows no popup for as a no-op, and no incoming is re-sent: a socket only
+// withdraws popups, never raises one.
+//
+// A promoted standby reconciles too: it may still show a popup from when it
+// owned the rings, whose cancel went to the newer owner.
+//
+// It goes through c's delivery queue, so it runs after every delivery already
+// queued for c and reads the fact then: every ring and cancel the gateway
+// published before that read is in the fact (the gateway writes it first),
+// so the fact is at least as new as anything c was sent. The read waits on
+// the store there, never on the register path, so it holds up nothing but
+// c's later deliveries.
+func (h *Holder) reconcileRing(c *sock, tenant, sip string) {
+	h.mu.Lock()
+	var ob *outbox
+	if h.owners[agentKey(tenant, sip)] == c {
+		ob = h.outboxLocked(c)
+	}
+	h.mu.Unlock()
+	if ob == nil {
+		return // closed, or superseded already: the new owner reconciles
+	}
+	it := outboxItem{lastRing: func() (presence.Ring, bool) {
+		ctx, cancel := h.readCtx()
+		defer cancel()
+		return h.store.RingFor(ctx, tenant, sip)
+	}}
+	select {
+	case ob.q <- it:
+	default:
+		h.log.Warn("agent bus: socket queue full, dropping a ring reconcile", "tenant", tenant)
+	}
+}
+
 // greet tells a socket it now owns the agent's presence — on register, or
 // when a standby takes over from a closed owner — and replays what a page that
 // just became the active one needs: Away flag, a call to resume (only when

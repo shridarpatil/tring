@@ -11,6 +11,7 @@ import (
 
 	"github.com/shridarpatil/tring/internal/callcdr"
 	"github.com/shridarpatil/tring/internal/dbtest"
+	"github.com/shridarpatil/tring/internal/events"
 	"github.com/shridarpatil/tring/internal/presence"
 )
 
@@ -38,20 +39,7 @@ func TestUsersRenameSip(t *testing.T) {
 	admin := tokenFor(t, s, f, f.UserID, f.UserEmail, "admin")
 	id := createAgentUser(t, h, admin, "bbo")
 
-	var kicked struct {
-		path string
-		sip  string
-	}
-	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			SIP string `json:"sip"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		kicked.path, kicked.sip = r.URL.Path, body.SIP
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	defer gw.Close()
-	s.gatewayControlURL = gw.URL
+	kicked := kickRecorder(t, s)
 
 	path := "/v1/users/" + id.String()
 	if rec := doReq(t, h, "PATCH", path, admin, `{"sip_username":"bad name!"}`); rec.Code != http.StatusBadRequest {
@@ -65,23 +53,16 @@ func TestUsersRenameSip(t *testing.T) {
 	if got.SipUsername != "bob" || got.DisplayName != "Bob" {
 		t.Errorf("row = %+v, want sip bob / name Bob", got.userRow)
 	}
-	if kicked.path != "/control/agent-kick" || kicked.sip != "bbo" {
-		t.Errorf("gateway kick = %+v, want /control/agent-kick for bbo", kicked)
+	if len(*kicked) != 1 || (*kicked)[0] != "bbo" {
+		t.Errorf("kicked %v, want [bbo]", *kicked)
 	}
 
 	// Unchanged name: no rename, no kick.
-	kicked.path = ""
 	if rec := doReq(t, h, "PATCH", path, admin, `{"sip_username":"bob"}`); rec.Code != http.StatusOK {
 		t.Errorf("same sip = %d %s", rec.Code, rec.Body)
 	}
-	if kicked.path != "" {
-		t.Errorf("same sip kicked the agent")
-	}
-
-	// A gateway that's down doesn't fail the rename.
-	s.gatewayControlURL = "http://127.0.0.1:1"
-	if rec := doReq(t, h, "PATCH", path, admin, `{"sip_username":"bob2"}`); rec.Code != http.StatusOK {
-		t.Errorf("rename with gateway down = %d %s", rec.Code, rec.Body)
+	if len(*kicked) != 1 {
+		t.Errorf("same sip kicked the agent: %v", *kicked)
 	}
 }
 
@@ -154,24 +135,50 @@ func TestUsersRenameSipReportsFlows(t *testing.T) {
 	}
 }
 
-// kickRecorder stands in for the gateway control listener and records the
-// SIP usernames it was asked to kick.
+// kickSink records what the api publishes: the SIP usernames it kicked
+// (agent.kick) and, after each, the event types that followed.
+type kickSink struct {
+	t      *testing.T
+	kicked *[]string
+	types  []string
+}
+
+func (k *kickSink) Publish(_ context.Context, tenant, typ string, data any) {
+	k.types = append(k.types, typ)
+	if typ != events.TypeAgentKick {
+		return
+	}
+	d, ok := data.(events.AgentKick)
+	if !ok {
+		k.t.Errorf("agent.kick published as %T", data)
+		return
+	}
+	*k.kicked = append(*k.kicked, d.SIP)
+}
+
+// kickRecorder records the SIP usernames the api kicks over the events bus
+// (agent.kick), and fails the test on any gateway control request: a kick
+// reaches whichever process holds the agent's sockets, not one gateway.
 func kickRecorder(t *testing.T, s *Server) *[]string {
 	t.Helper()
-	var kicked []string
+	kicked := &[]string{}
+	sink := &kickSink{t: t, kicked: kicked}
+	s.events = sink
 	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			SIP string `json:"sip"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		if r.URL.Path == "/control/agent-kick" {
-			kicked = append(kicked, body.SIP)
-		}
+		t.Errorf("gateway control request %s %s", r.Method, r.URL.Path)
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	t.Cleanup(gw.Close)
 	s.gatewayControlURL = gw.URL
-	return &kicked
+	t.Cleanup(func() {
+		// Each kick is followed by the old name going offline.
+		for i, typ := range sink.types {
+			if typ == events.TypeAgentKick && (i+1 >= len(sink.types) || sink.types[i+1] != events.TypeAgentPresence) {
+				t.Errorf("published %v: a kick not followed by the presence offline", sink.types)
+			}
+		}
+	})
+	return kicked
 }
 
 // SIP usernames are case-preserved (POST /v1/agents keeps case), so an edit

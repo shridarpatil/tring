@@ -264,6 +264,13 @@ func (e *env) addConn(sip string, nc net.Conn) *sock {
 	return c
 }
 
+// owner is sip's owning socket on e's holder, nil when none.
+func (e *env) owner(sip string) *sock {
+	e.h.mu.Lock()
+	defer e.h.mu.Unlock()
+	return e.h.owners[agentKey(e.ts(), sip)]
+}
+
 // client is a presence socket the holder serves over a pipe: every message the
 // holder sends on it is read in the background and kept.
 type client struct {
@@ -756,35 +763,104 @@ func TestRegisterWithStoreDown(t *testing.T) {
 	e.waitStatus("alice", presence.StatusOnline)
 }
 
-// A kick closes the agent's owner and standbys; they go offline. Another
-// agent is left alone.
-func TestKickClosesEverySocketOfTheAgent(t *testing.T) {
+// kickData is an agent.kick payload for sip.
+func kickData(sip string) json.RawMessage { return mustJSON(events.AgentKick{SIP: sip}) }
+
+// A kick travels on the bus to every holder: the one with the agent's sockets
+// closes the owner and the standby, and the agent goes offline once. Another
+// holder, another agent and another tenant's agent of that name are left alone.
+func TestKickReachesTheHolder(t *testing.T) {
 	t.Parallel()
-	e := newEnv(t)
-	owner := e.open("alice", false)
+	bus := newRecordingBus(t)
+	store := presence.NewMem()
+	tenant := uuid.New()
+	newHolder := func(id string) *env {
+		sink := &captureSink{}
+		h := New(Config{Presence: store, HolderID: id, Events: sink, Bus: bus, Availability: fakeAvailability{true}})
+		bus.On(events.TypeAgentKick, h.KickFromBus)
+		return &env{t: t, h: h, store: store, bus: bus, sink: sink, tenant: tenant}
+	}
+	a, b := newHolder("gw-a"), newHolder("gw-b")
+	owner := a.open("alice", false)
 	owner.wait(wire.MsgReady)
-	standby := e.open("alice", true)
+	standby := a.open("alice", true)
 	standby.wait(wire.MsgSuperseded)
-	bob := e.open("bob", false)
+	carol := a.open("carol", false)
+	carol.wait(wire.MsgReady)
+	bob := b.open("bob", false)
 	bob.wait(wire.MsgReady)
 
-	e.h.Kick(uuid.New(), "alice") // another tenant's alice
-	owner.none(wire.MsgSuperseded, 20*time.Millisecond)
-	select {
-	case <-owner.done:
-		t.Fatal("a kick for another tenant closed alice's socket")
-	default:
-	}
-
-	e.h.Kick(e.tenant, "alice")
+	bus.Publish(context.Background(), uuid.NewString(), events.TypeAgentKick, events.AgentKick{SIP: "alice"}) // another tenant's alice
+	bus.Publish(context.Background(), tenant.String(), events.TypeAgentKick, json.RawMessage(`{"sip":""}`))   // malformed
+	bus.Publish(context.Background(), tenant.String(), events.TypeAgentKick, events.AgentKick{SIP: "alice"})
 	owner.waitDone()
 	standby.waitDone()
 	if owner.count(wire.MsgReady) != 1 || standby.count(wire.MsgReady) != 0 {
 		t.Fatal("a kicked agent's standby took over")
 	}
-	e.waitStatus("alice", presence.StatusOffline)
-	if got := e.status("bob"); got != presence.StatusOnline {
-		t.Fatalf("bob after alice's kick: %q, want online", got)
+	a.waitStatus("alice", presence.StatusOffline)
+	time.Sleep(30 * time.Millisecond) // a second offline would come from the standby's close
+	offline := 0
+	for _, st := range a.sink.snapshot() {
+		if st == presence.StatusOffline {
+			offline++
+		}
+	}
+	if offline != 1 {
+		t.Fatalf("published %v, want offline once", a.sink.snapshot())
+	}
+	for _, st := range b.sink.snapshot() {
+		if st != presence.StatusOnline {
+			t.Fatalf("the other holder published %v, want only bob online", b.sink.snapshot())
+		}
+	}
+	for _, c := range []*client{carol, bob} {
+		select {
+		case <-c.done:
+			t.Fatal("a kick for alice closed another agent's socket")
+		default:
+		}
+	}
+	if a.status("carol") != presence.StatusOnline || b.status("bob") != presence.StatusOnline {
+		t.Fatal("a kick for alice took another agent offline")
+	}
+}
+
+// stuckConn is a socket whose reads and writes block until it is closed, as
+// a peer that stopped reading.
+type stuckConn struct {
+	fakeConn
+	once   sync.Once
+	closed chan struct{}
+}
+
+func (s *stuckConn) Write([]byte) (int, error) { <-s.closed; return 0, net.ErrClosed }
+func (s *stuckConn) Read([]byte) (int, error)  { <-s.closed; return 0, io.EOF }
+func (s *stuckConn) Close() error              { s.once.Do(func() { close(s.closed) }); return nil }
+
+// A kick closes a socket that stopped reading, its delivery queue full and its
+// writer stuck: the close does not wait behind the queue.
+func TestKickClosesAStalledSocket(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	sc := &stuckConn{closed: make(chan struct{})}
+	done := make(chan struct{})
+	go func() { e.h.Serve(sc, e.tenant, "alice", false); close(done) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for e.owner("alice") == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("alice never registered")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	for range outboxSize + 5 {
+		e.h.Deliver(e.ts(), deliverData("alice", events.KindCancel, wire.Msg{Type: wire.MsgCancelRing, Room: "r"}, time.Time{}))
+	}
+	e.h.KickFromBus(e.ts(), kickData("alice"))
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("a kicked socket that stopped reading stayed open")
 	}
 }
 

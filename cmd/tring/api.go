@@ -170,7 +170,7 @@ func startAPI(d *deps, o options) (*apiRole, error) {
 		Cache:             d.cache,
 		Presence:          d.presence,
 		Hub:               a.hub,
-		Events:            d.pub,
+		Events:            d.agentBus(), // agent.kick must reach the gateway's holder without Redis too
 		Webhooks:          notifier,
 		TrustedProxies:    csv(k.String("trusted_proxies")),
 		OutboundAllow:     d.outboundAllow,

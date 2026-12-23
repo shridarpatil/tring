@@ -390,18 +390,18 @@ func (s *Server) afterSipRename(ctx context.Context, tenantID uuid.UUID, u userR
 }
 
 // retireSip clears a SIP username that no longer names a user (renamed or
-// deleted) out of the gateway: its cached lookup and presence keys, and the
-// live presence socket, kicked so a renamed agent's SDK reconnects under the
-// new name. Dashboards see the name go offline. Best-effort.
+// deleted): its cached lookup and presence keys, and its live presence
+// sockets, kicked over the bus (agent.kick) so a renamed agent's SDK
+// reconnects under the new name, whichever process holds them. Dashboards see
+// the name go offline. Best-effort.
 func (s *Server) retireSip(ctx context.Context, tenantID uuid.UUID, sip string) {
 	tenant := tenantID.String()
 	s.invalidateAgentCache(ctx, tenantID, sip)
-	if s.gatewayControlURL != "" {
-		if err := s.gatewayControl(ctx, tenantID, "/control/agent-kick", map[string]string{"sip": sip}); err != nil {
-			// The socket stays up under the old name until it next drops.
-			s.log.Warn("agent kick failed", "sip", sip, "err", err)
-		}
-	}
+	// Not retried when it is lost: the socket stays up under the old name
+	// until it next drops, and the token check refuses its reconnect.
+	kctx, cancel := context.WithTimeout(ctx, kickPublishTimeout)
+	s.events.Publish(kctx, tenant, events.TypeAgentKick, events.AgentKick{SIP: sip})
+	cancel()
 	// After the kick, so a presence refresh racing it can't leave a marker.
 	s.presence.Forget(ctx, tenant, sip)
 	s.events.Publish(ctx, tenant, events.TypeAgentPresence, map[string]any{
@@ -409,6 +409,10 @@ func (s *Server) retireSip(ctx context.Context, tenantID uuid.UUID, sip string) 
 		"status":       presence.StatusOffline,
 	})
 }
+
+// kickPublishTimeout bounds publishing an agent.kick: a stalled Redis must not
+// hold up the rename or delete.
+const kickPublishTimeout = 500 * time.Millisecond
 
 // invalidateAgentCache drops the gateway's cached reads of an agent by SIP
 // username — id + label (callcdr) and role + manager flag (flowstore, for

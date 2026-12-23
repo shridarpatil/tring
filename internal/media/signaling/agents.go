@@ -30,6 +30,8 @@ type factWriter interface {
 	ClearWrapUp(ctx context.Context, tenant, sip, callID string) error
 	SetResume(ctx context.Context, tenant, sip, holder string, r presence.Resume, ttl time.Duration)
 	ClearResume(ctx context.Context, tenant, sip, holder, room string) error
+	SetRings(ctx context.Context, tenant string, sips []string, r presence.Ring, ttl time.Duration) error
+	CancelRings(ctx context.Context, tenant string, sips []string, room string) error
 }
 
 // presenceFacts returns where the presence facts are written.

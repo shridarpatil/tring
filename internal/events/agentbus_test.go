@@ -12,6 +12,7 @@ func TestAgentBusContractFrozen(t *testing.T) {
 	for got, want := range map[string]string{
 		TypeAgentDeliver: "agent.deliver",
 		TypeAgentDecline: "agent.decline",
+		TypeAgentKick:    "agent.kick",
 		KindRing:         "ring",
 		KindCancel:       "cancel",
 		KindWrapUp:       "wrap-up",
@@ -28,6 +29,10 @@ func TestAgentBusContractFrozen(t *testing.T) {
 	b, _ = json.Marshal(AgentDecline{SIP: "a1", Room: "r1"})
 	if want := `{"sip":"a1","room":"r1"}`; string(b) != want {
 		t.Errorf("decline = %s", b)
+	}
+	b, _ = json.Marshal(AgentKick{SIP: "a1"})
+	if want := `{"sip":"a1"}`; string(b) != want {
+		t.Errorf("kick = %s", b)
 	}
 }
 
@@ -70,6 +75,25 @@ func TestDecodeAgentDeclineRejects(t *testing.T) {
 	}
 }
 
+func TestDecodeAgentKick(t *testing.T) {
+	for name, in := range map[string]string{
+		"empty sip":   `{"sip":""}`,
+		"missing sip": `{}`,
+		"long sip":    `{"sip":"` + strings.Repeat("a", 257) + `"}`,
+		"malformed":   `{"sip":`,
+		"not object":  `"a"`,
+	} {
+		if _, err := DecodeAgentKick(json.RawMessage(in)); err == nil {
+			t.Errorf("%s: want error", name)
+		}
+	}
+	okSIP := strings.Repeat("a", 256)
+	got, err := DecodeAgentKick(json.RawMessage(`{"sip":"` + okSIP + `"}`))
+	if err != nil || got != (AgentKick{SIP: okSIP}) {
+		t.Fatalf("valid: %+v, %v", got, err)
+	}
+}
+
 // The api's Forward list (cmd/tring/api.go) is every type dashboards receive;
 // the agent types must stay out of it and so reach no SSE client.
 func TestHubDoesNotForwardAgentTypes(t *testing.T) {
@@ -82,6 +106,7 @@ func TestHubDoesNotForwardAgentTypes(t *testing.T) {
 	sub := h.Subscribe("t1")
 	h.handle("t1", Event{Type: TypeAgentDeliver, Data: json.RawMessage(`{"sip":"a","kind":"ring","msg":{}}`)})
 	h.handle("t1", Event{Type: TypeAgentDecline, Data: json.RawMessage(`{"sip":"a","room":"r"}`)})
+	h.handle("t1", Event{Type: TypeAgentKick, Data: json.RawMessage(`{"sip":"a"}`)})
 	select {
 	case f := <-sub.Frames():
 		t.Fatalf("agent event reached an SSE subscriber: %q", f)

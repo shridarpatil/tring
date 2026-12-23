@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/shridarpatil/tring/internal/agentsock/wire"
+	"github.com/shridarpatil/tring/internal/presence"
 )
 
 // The bus handlers run on one goroutine shared by every message (the hub's
@@ -31,6 +32,9 @@ type outboxItem struct {
 	// it or waits on Redis (an availability push), kept in order with the
 	// deliveries and off the bus's handler goroutine.
 	run func()
+	// lastRing, when set, is done in m's place: it reads the agent's last
+	// ring, which the queue then withdraws or arms (Holder.reconcileRing).
+	lastRing func() (presence.Ring, bool)
 }
 
 // outboxLocked returns c's delivery queue, starting it if c has none yet (a
@@ -87,6 +91,19 @@ func runOutbox(c *sock, ob *outbox) {
 		case it := <-ob.q:
 			if it.run != nil {
 				it.run()
+				break
+			}
+			if it.lastRing != nil {
+				r, ok := it.lastRing()
+				if !ok {
+					break
+				}
+				if r.Cancelled || time.Now().UnixMilli() >= r.ExpiresMS {
+					delete(rings, r.Room)
+					_ = c.Send(wire.Msg{Type: wire.MsgCancelRing, Room: r.Room})
+				} else {
+					rings[r.Room] = time.UnixMilli(r.ExpiresMS)
+				}
 				break
 			}
 			switch it.m.Type {

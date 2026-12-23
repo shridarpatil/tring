@@ -206,6 +206,7 @@ func (s *Store) Forget(ctx context.Context, tenant, sip string) {
 	keys := []string{
 		onlineKey(tenant, sip), onCallKey(tenant, sip), wrapUpKey(tenant, sip),
 		resumeKey(tenant, sip), freedKey(tenant, sip), availabilityKey(tenant, sip),
+		ringKey(tenant, sip),
 	}
 	// The form's key names its call, which only the wrap-up key knows.
 	if callID, ok := s.b.get(ctx, wrapUpKey(tenant, sip)); ok {

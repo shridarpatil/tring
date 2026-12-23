@@ -8,13 +8,16 @@ import (
 
 // Bus message types between the gateway that owns a call and the process that
 // holds an agent's presence socket. They are never added to a Hub Forward list:
-// they carry /rtc payloads meant for one agent's browser, not for dashboards.
+// they are addressed to one agent's sockets, not to dashboards.
 //
 // Both roles may run different releases during a rollout, so these names and
 // the JSON field names below are a frozen contract (TestAgentBusContractFrozen).
 const (
 	TypeAgentDeliver = "agent.deliver"
 	TypeAgentDecline = "agent.decline"
+	// TypeAgentKick is the api telling whichever process holds an agent's
+	// presence sockets to close them: the agent was renamed or deleted.
+	TypeAgentKick = "agent.kick"
 )
 
 // Kinds of message a gateway asks a socket holder to deliver.
@@ -44,6 +47,12 @@ type AgentDeliver struct {
 type AgentDecline struct {
 	SIP  string `json:"sip"`
 	Room string `json:"room"`
+}
+
+// AgentKick asks whoever holds sip's presence sockets to close them all, the
+// owner and its standbys.
+type AgentKick struct {
+	SIP string `json:"sip"`
 }
 
 // DecodeAgentDeliver parses and validates data: a known kind, a non-empty sip
@@ -79,4 +88,16 @@ func DecodeAgentDecline(data json.RawMessage) (AgentDecline, error) {
 		return AgentDecline{}, errors.New("agent.decline: bad sip or room")
 	}
 	return d, nil
+}
+
+// DecodeAgentKick parses and validates data: sip non-empty, at most 256 bytes.
+func DecodeAgentKick(data json.RawMessage) (AgentKick, error) {
+	var k AgentKick
+	if err := json.Unmarshal(data, &k); err != nil {
+		return AgentKick{}, fmt.Errorf("agent.kick: %w", err)
+	}
+	if k.SIP == "" || len(k.SIP) > maxAgentFieldLen {
+		return AgentKick{}, errors.New("agent.kick: bad sip")
+	}
+	return k, nil
 }
