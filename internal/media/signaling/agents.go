@@ -25,11 +25,13 @@ import (
 // re-asserts it, and a failed on-call clear is retried there too
 // (pendingClear), so the clears report their error. The wrap-up fact is
 // written once, with a TTL past its deadline, and cleared by whoever ends the
-// wrap-up (wrapup.Ender), not by this writer.
+// wrap-up (wrapup.Ender): on this gateway, s.ender clears it through this
+// writer (ClearWrapUp).
 type factWriter interface {
 	SetOnCall(ctx context.Context, tenant, sip, holder string)
 	ClearOnCall(ctx context.Context, tenant, sip, holder string) error
 	SetWrapUp(ctx context.Context, tenant, sip, callID string, endsAt time.Time, require bool, ttl time.Duration) error
+	ClearWrapUp(ctx context.Context, tenant, sip, callID string) (cleared bool, err error)
 	SetResume(ctx context.Context, tenant, sip, holder string, r presence.Resume, ttl time.Duration)
 	ClearResume(ctx context.Context, tenant, sip, holder, room string) error
 	SetRings(ctx context.Context, tenant string, sips []string, r presence.Ring, ttl time.Duration) error
@@ -188,7 +190,8 @@ func (s *Server) endAgentLeg(pid room.ParticipantID, tenant, sip string) {
 // RunPresenceRefresh re-asserts, every presence.RefreshInterval until ctx
 // ends, the facts this gateway owns: its on-call entry for every agent it
 // holds a leg for; and it retries the on-call clears that did not land
-// (retryClears). Each fact write is best-effort, so one that failed heals
+// (retryClears) and the wrap-up fact clears its wrap-up ends did not make
+// (s.ender's RetryPending). Each fact write is best-effort, so one that failed heals
 // within an interval; and the on-call entry lapses without it.
 func (s *Server) RunPresenceRefresh(ctx context.Context) {
 	every := s.presenceRefresh
@@ -212,7 +215,8 @@ func (s *Server) RunPresenceRefresh(ctx context.Context) {
 // call that ended since the snapshot is not written back. A write that times
 // out ends the pass: the store is stalled, and walking on would hold one lock
 // stripe after another for a timeout each. The next tick retries. The failed
-// clears are retried last.
+// clears are retried last: the on-call ones first, so a wrap-up clear that
+// lands finds the agent off their call and publishes them online.
 func (s *Server) refreshFacts() {
 	s.mu.Lock()
 	seen := make(map[string]bool, len(s.agentLegs))
@@ -240,6 +244,7 @@ func (s *Server) refreshFacts() {
 		}
 	}
 	s.retryClears()
+	s.ender.RetryPending(context.Background())
 }
 
 // retryClears is the part of a refresh pass that re-issues the on-call clears

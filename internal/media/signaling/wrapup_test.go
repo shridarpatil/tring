@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -924,4 +925,137 @@ func lastStatus(c *captureSink) string {
 		return ""
 	}
 	return c.statuses[len(c.statuses)-1]
+}
+
+// stalledWrapUpFacts is a fact writer whose wrap-up writes stall while down
+// is set: SetWrapUp lands but answers a timeout (its reply was lost), and
+// every ClearWrapUp fails, as a stalled Redis's do.
+type stalledWrapUpFacts struct {
+	*presence.Store
+	down atomic.Bool
+}
+
+func (f *stalledWrapUpFacts) SetWrapUp(ctx context.Context, tenant, sip, callID string, endsAt time.Time, require bool, ttl time.Duration) error {
+	err := f.Store.SetWrapUp(ctx, tenant, sip, callID, endsAt, require, ttl)
+	if f.down.Load() {
+		return context.DeadlineExceeded
+	}
+	return err
+}
+
+func (f *stalledWrapUpFacts) ClearWrapUp(ctx context.Context, tenant, sip, callID string) (bool, error) {
+	if f.down.Load() {
+		return false, context.DeadlineExceeded
+	}
+	return f.Store.ClearWrapUp(ctx, tenant, sip, callID)
+}
+
+func countStatus(c *captureSink, status string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := 0
+	for _, s := range c.statuses {
+		if s == status {
+			n++
+		}
+	}
+	return n
+}
+
+// wantFreedByRefresh checks that alice's wrap-up fact outlived the failed
+// clears with no online published, and that one presence refresh, the store
+// back, clears it and publishes her online exactly once.
+func (h *wrapHarness) wantFreedByRefresh(f *stalledWrapUpFacts) {
+	h.t.Helper()
+	tenant := h.tenant.String()
+	if !inWrapUp(h.srv, tenant, "alice") {
+		h.t.Fatal("wrap-up fact gone, want it left by the failed clears")
+	}
+	onlines := countStatus(h.sink, presence.StatusOnline)
+	if got := ringAllCandidates(h.t, h.srv, tenant); len(got) != 0 {
+		h.t.Fatalf("ring candidates = %v, want none while the fact stands", got)
+	}
+	f.down.Store(false)
+	h.srv.refreshFacts()
+	if inWrapUp(h.srv, tenant, "alice") {
+		h.t.Fatal("wrap-up fact still there after a refresh with the store back")
+	}
+	if got := countStatus(h.sink, presence.StatusOnline) - onlines; got != 1 {
+		h.t.Fatalf("%d online published by the refresh, want 1", got)
+	}
+	if st := lastStatus(h.sink); st != presence.StatusOnline {
+		h.t.Fatalf("last dashboard status %q, want online", st)
+	}
+	if got := ringAllCandidates(h.t, h.srv, tenant); len(got) != 1 {
+		h.t.Fatalf("ring candidates = %v, want alice", got)
+	}
+	h.srv.refreshFacts()
+	if got := countStatus(h.sink, presence.StatusOnline) - onlines; got != 1 {
+		h.t.Fatalf("%d online published after two refreshes, want 1", got)
+	}
+}
+
+// A Redis stall when a call ends: the wrap-up fact write lands but times out,
+// so the gateway skips the wrap-up and ends it, and the clears fail too. The
+// clear is kept and retried by the gateway's presence refresh, which then
+// frees the agent: they are not left unringable, and on_call on the
+// dashboard, until the fact expires.
+func TestStalledWrapUpClearRetriedByRefresh(t *testing.T) {
+	t.Parallel()
+	wl := newWrapCallLog(map[string]int{"": 30}, false)
+	h := newWrapHarness(t, wl, map[string][]string{"sales": {"alice"}})
+	f := &stalledWrapUpFacts{Store: h.pstr}
+	f.down.Store(true)
+	h.srv.facts = f
+	callID := h.endedCall()
+	if end := h.readUntil(h.pres, msgWrapUpEnd); end.CallID != callID.String() {
+		t.Fatalf("wrap-up-end %+v, want call_id %s", end, callID)
+	}
+	if _, begins, _ := wl.calls(); len(begins) != 0 {
+		t.Fatalf("rows begun %v, want none", begins)
+	}
+	h.wantFreedByRefresh(f)
+}
+
+// The same on the new-call path: the agent places a call during wrap-up, the
+// row is closed here and the fact clear fails; the refresh retries it.
+func TestNewCallFailedWrapUpClearRetriedByRefresh(t *testing.T) {
+	t.Parallel()
+	wl := newWrapCallLog(map[string]int{"": 30}, false)
+	h := newWrapHarness(t, wl, map[string][]string{"sales": {"alice"}})
+	f := &stalledWrapUpFacts{Store: h.pstr}
+	h.srv.facts = f
+	callID := h.endedCall()
+	h.readUntil(h.pres, msgWrapUp)
+	f.down.Store(true)
+	h.srv.endWrapUpForCall(h.tenant.String(), "alice")
+	if end := h.readUntil(h.pres, msgWrapUpEnd); end.CallID != callID.String() {
+		t.Fatalf("wrap-up-end %+v, want call_id %s", end, callID)
+	}
+	if _, _, timeouts := wl.calls(); len(timeouts) != 1 || timeouts[0] != callID {
+		t.Fatalf("timeouts %v, want the row closed here", timeouts)
+	}
+	h.wantFreedByRefresh(f)
+}
+
+// A begin that fails with anything but a closed row may still have
+// committed (its reply lost): the gateway closes the row itself as timed out,
+// so the sweep never fires call.wrapped_up for a wrap-up the agent never saw,
+// and frees the agent as the row's winner.
+func TestWrapUpBeginErrorClosesRow(t *testing.T) {
+	t.Parallel()
+	wl := newWrapCallLog(map[string]int{"": 30}, false)
+	wl.beginErr = errors.New("conn reset after commit")
+	h := newWrapHarness(t, wl, map[string][]string{"sales": {"alice"}})
+	callID := h.endedCall()
+	if end := h.readUntil(h.pres, msgWrapUpEnd); end.CallID != callID.String() {
+		t.Fatalf("wrap-up-end %+v, want call_id %s", end, callID)
+	}
+	if _, begins, timeouts := wl.calls(); len(begins) != 1 || len(timeouts) != 1 || timeouts[0] != callID {
+		t.Fatalf("begins %v timeouts %v, want the row begun, then closed here", begins, timeouts)
+	}
+	h.waitStatus("alice", presence.StatusOnline)
+	if st := lastStatus(h.sink); st != presence.StatusOnline {
+		t.Fatalf("last dashboard status %q, want online", st)
+	}
 }

@@ -45,6 +45,12 @@ func TestCheckRedisBus(t *testing.T) {
 			if n := strings.Count(failed, ",") + 1; n != len(tc.failed) {
 				t.Errorf("%s cache=%v pub=%v hub=%v: failed list %q, want %d parts", role, tc.cache, tc.pub, tc.hub, failed, len(tc.failed))
 			}
+			// Running without Redis is advice for one process with both
+			// roles: each role names the one it would need beside it.
+			other := map[string]string{"api": "gateway", "gateway": "api"}[role]
+			if !strings.Contains(err.Error(), "also runs the "+other+" role") {
+				t.Errorf("%s: %q does not say it may run without Redis only beside the %s role", role, err, other)
+			}
 		}
 	}
 }

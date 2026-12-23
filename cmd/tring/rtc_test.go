@@ -115,6 +115,10 @@ func (nopDirectory) AgentID(context.Context, uuid.UUID, string) (uuid.UUID, erro
 	return uuid.Nil, nil
 }
 
+func (nopDirectory) RecheckAgentID(context.Context, uuid.UUID, string) (uuid.UUID, error) {
+	return uuid.Nil, nil
+}
+
 // TestAPIAgentsNeedBothLookups: an api serving presence sockets without the
 // Away lookup or the agent directory is a startup error, not an api that
 // shows agents Online and never rings them, or lets a deleted agent back in.

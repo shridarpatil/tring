@@ -36,8 +36,20 @@ func checkRedisBus(role string, cacheUp, publisherUp, hubUp bool) error {
 	}
 	return fmt.Errorf("%s: Redis is only partly reachable (up: %s; failed: %s); "+
 		"presence and agent rings must both use Redis or both run in-process — "+
-		"fix TRING_REDIS_ADDR / Redis, or unset it to run one tring process (both roles) without Redis",
-		role, strings.Join(up, ", "), strings.Join(down, ", "))
+		"fix TRING_REDIS_ADDR / Redis, %s",
+		role, strings.Join(up, ", "), strings.Join(down, ", "), withoutRedisHint(role))
+}
+
+// withoutRedisHint says when role may run without Redis at all: only beside
+// the other role in the same process, which an unset TRING_REDIS_ADDR alone
+// does not give it.
+func withoutRedisHint(role string) string {
+	if role == "api" {
+		return "or unset it only if this process also runs the gateway role " +
+			"(an api alone without Redis refuses agents' presence sockets)"
+	}
+	return "or unset it only if this process also runs the api role " +
+		"(a gateway alone without Redis can ring no agent)"
 }
 
 // apiHoldsPresence says whether the api role holds agents' presence sockets:

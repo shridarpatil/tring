@@ -44,7 +44,7 @@ func (v *enderEnv) wantFreed(t *testing.T) {
 // store; it returns the count of tries made.
 func (v *enderEnv) failClears(n int32) *atomic.Int32 {
 	var tries atomic.Int32
-	v.e.clear = func(ctx context.Context, tenant, sip, callID string) (bool, error) {
+	v.e.Clear = func(ctx context.Context, tenant, sip, callID string) (bool, error) {
 		if tries.Add(1) <= n {
 			return false, errors.New("redis: down")
 		}
@@ -164,6 +164,65 @@ func TestPendingClearsBounded(t *testing.T) {
 	}
 	if len(e.pending) != maxPending || e.pending[0].callID != "5" {
 		t.Fatalf("%d pending starting at %q, want %d starting at \"5\"", len(e.pending), e.pending[0].callID, maxPending)
+	}
+}
+
+// With the store failing, a retry pass stops at its first failed clear and
+// keeps the rest: it must not cost every pending clear its timeout before the
+// sweep's database work. Once the store is back, the next pass clears them all.
+func TestRetryPendingStopsAtFirstFailure(t *testing.T) {
+	t.Parallel()
+	v := newEnderEnv(t)
+	var tries atomic.Int32
+	var down atomic.Bool
+	down.Store(true)
+	v.e.Clear = func(ctx context.Context, tenant, sip, callID string) (bool, error) {
+		tries.Add(1)
+		if down.Load() {
+			return false, errors.New("redis: i/o timeout")
+		}
+		return v.store.ClearWrapUp(ctx, tenant, sip, callID)
+	}
+	for i := range 5 {
+		v.e.remember(pendingClear{tenant: v.tenant, sip: "alice", callID: fmt.Sprint(i), until: time.Now().Add(time.Hour)})
+	}
+	if n := v.e.RetryPending(v.ctx); n != 5 {
+		t.Fatalf("%d pending after a failed pass, want all 5 kept", n)
+	}
+	if got := tries.Load(); got != 1 {
+		t.Fatalf("%d clears tried with the store failing, want 1", got)
+	}
+	if v.e.pending[0].callID != "0" || v.e.pending[4].callID != "4" {
+		t.Fatalf("pending %v, want the oldest first, order kept", v.e.pending)
+	}
+	down.Store(false)
+	if n := v.e.RetryPending(v.ctx); n != 0 {
+		t.Fatalf("%d pending once the store is back, want 0", n)
+	}
+	if got := tries.Load(); got != 6 {
+		t.Fatalf("%d clears tried in all, want 6", got)
+	}
+}
+
+// Ends that fail while a retry pass runs are merged behind the kept clears,
+// and the list never grows past its bound: the oldest go first.
+func TestRetryPendingMergeBounded(t *testing.T) {
+	t.Parallel()
+	e := &Ender{Logger: slog.New(slog.DiscardHandler)}
+	for i := range maxPending {
+		e.remember(pendingClear{callID: fmt.Sprint(i), until: time.Now().Add(time.Hour)})
+	}
+	e.Clear = func(context.Context, string, string, string) (bool, error) {
+		for i := range 5 { // ends failing meanwhile
+			e.remember(pendingClear{callID: fmt.Sprint("new-", i), until: time.Now().Add(time.Hour)})
+		}
+		return false, errors.New("redis: down")
+	}
+	if n := e.RetryPending(context.Background()); n != maxPending {
+		t.Fatalf("%d pending, want the bound %d", n, maxPending)
+	}
+	if first, last := e.pending[0].callID, e.pending[maxPending-1].callID; first != "5" || last != "new-4" {
+		t.Fatalf("pending runs %q..%q, want \"5\"..\"new-4\"", first, last)
 	}
 }
 

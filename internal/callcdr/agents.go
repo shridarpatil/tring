@@ -41,13 +41,26 @@ func (a Agents) bySIP(ctx context.Context, tenant uuid.UUID, sip string) (uuid.U
 	if b, ok := a.cache.Get(ctx, key); ok && json.Unmarshal(b, &e) == nil {
 		return e.ID, e.Label, nil
 	}
-	if err := a.db.Pool.QueryRow(ctx, a.q.GetAgentBySIP, tenant, sip).Scan(&e.ID, &e.Label); err != nil {
+	e, err := a.fromDB(ctx, tenant, sip)
+	if err != nil {
 		return uuid.Nil, "", err
 	}
+	a.fill(ctx, key, e)
+	return e.ID, e.Label, nil
+}
+
+// fromDB reads the agent's entry from the database, bypassing the cache.
+func (a Agents) fromDB(ctx context.Context, tenant uuid.UUID, sip string) (agentEntry, error) {
+	var e agentEntry
+	err := a.db.Pool.QueryRow(ctx, a.q.GetAgentBySIP, tenant, sip).Scan(&e.ID, &e.Label)
+	return e, err
+}
+
+// fill caches e under key.
+func (a Agents) fill(ctx context.Context, key string, e agentEntry) {
 	if b, err := json.Marshal(e); err == nil {
 		a.cache.Set(ctx, key, b, agentCacheTTL)
 	}
-	return e.ID, e.Label, nil
 }
 
 // AgentID returns the id of the tenant's user behind sip, from the cache when
@@ -60,4 +73,29 @@ func (a Agents) AgentID(ctx context.Context, tenant uuid.UUID, sip string) (uuid
 		return uuid.Nil, nil
 	}
 	return id, err
+}
+
+// RecheckAgentID is AgentID read from the database, not the cache, for a
+// periodic re-check of a live agent: the api drops the cache entry and kicks
+// the agent's sockets when it deletes or renames a user, and a Redis blip
+// that loses the kick usually loses the delete too. It corrects the cache
+// entry to what it read (deleted when there is no such user, refilled when it
+// differs or is missing), so the register and join checks that read the cache
+// are corrected as well.
+func (a Agents) RecheckAgentID(ctx context.Context, tenant uuid.UUID, sip string) (uuid.UUID, error) {
+	key := AgentCacheKey(tenant, sip)
+	e, err := a.fromDB(ctx, tenant, sip)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// Best-effort: a delete that fails is tried again at the next re-check.
+		_ = a.cache.Delete(ctx, key)
+		return uuid.Nil, nil
+	}
+	if err != nil {
+		return uuid.Nil, err
+	}
+	var cached agentEntry
+	if b, ok := a.cache.Get(ctx, key); !ok || json.Unmarshal(b, &cached) != nil || cached != e {
+		a.fill(ctx, key, e)
+	}
+	return e.ID, nil
 }

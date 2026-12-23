@@ -36,6 +36,7 @@ import (
 	"github.com/shridarpatil/tring/internal/presence"
 	"github.com/shridarpatil/tring/internal/routing"
 	"github.com/shridarpatil/tring/internal/turn"
+	"github.com/shridarpatil/tring/internal/wrapup"
 )
 
 // Config wires the signaling server to its dependencies. The room Manager is
@@ -337,6 +338,11 @@ type Server struct {
 	// busTimeout bounds publishing one batch of bus messages
 	// (busPublishTimeout; lengthened by tests).
 	busTimeout time.Duration
+
+	// ender ends the wrap-ups this gateway ends (wrapup.go). One per server,
+	// so the fact clears it could not make are retried by the presence
+	// refresh.
+	ender *wrapup.Ender
 }
 
 // New builds a signaling Server. The room Manager's emitter routes membership
@@ -388,6 +394,7 @@ func New(cfg Config) *Server {
 		local.On(events.TypeAgentDecline, s.DeclineFromBus)
 		s.cfg.Bus = local
 	}
+	s.ender = s.newWrapUpEnder()
 	// Build the shared routing engine from Redis-backed backends when a cache is
 	// wired (so the queue/reservations/depth line up with the FreeSWITCH plane on
 	// the same Redis), else in-memory. presence.New(nil) is a disabled no-op.

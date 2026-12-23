@@ -26,6 +26,10 @@ func (d fakeDirectory) AgentID(_ context.Context, _ uuid.UUID, sip string) (uuid
 	return d.users[sip], d.err
 }
 
+func (d fakeDirectory) RecheckAgentID(ctx context.Context, tenant uuid.UUID, sip string) (uuid.UUID, error) {
+	return d.AgentID(ctx, tenant, sip)
+}
+
 func mintAgent(t *testing.T, tenant, user uuid.UUID, sip string) string {
 	t.Helper()
 	raw, err := authtoken.Sign(testSecret, authtoken.Agent{TenantID: tenant, SipUsername: sip,

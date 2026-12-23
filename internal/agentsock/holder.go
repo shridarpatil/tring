@@ -54,12 +54,12 @@ type Config struct {
 	// process without a database (and tests).
 	Availability AvailabilityResolver
 	// Directory resolves an agent's user id by SIP username. Every socket
-	// served with a user id is checked against it again every
-	// directoryRecheck (at its own phase), and the agent's sockets are closed,
-	// as a kick closes them, once the user is gone or the SIP username names
-	// someone else: that corrects a kick the bus lost. A failed lookup closes
-	// nothing. nil → never rechecked (tests; a process that holds agents'
-	// sockets for real always passes one).
+	// served with a user id is checked against the database again every
+	// directoryRecheck (at its own phase, RecheckAgentID), and the agent's
+	// sockets whose user no longer has the SIP username are closed: the user
+	// is gone, or it names someone else. That corrects a kick the bus lost. A
+	// failed lookup closes nothing. nil → never rechecked (tests; a process
+	// that holds agents' sockets for real always passes one).
 	Directory AgentDirectory
 	Logger    *slog.Logger
 }
@@ -68,9 +68,13 @@ type Config struct {
 type AvailabilityResolver = presence.AvailabilityResolver
 
 // AgentDirectory resolves the user id behind an agent's SIP username,
-// uuid.Nil when there is no such user.
+// uuid.Nil when there is no such user. AgentID may answer from a cache (the
+// register check); RecheckAgentID reads the database and corrects that cache
+// (the periodic re-check), so a cache entry the api failed to drop is fixed
+// for the register and join checks too.
 type AgentDirectory interface {
 	AgentID(ctx context.Context, tenantID uuid.UUID, sip string) (uuid.UUID, error)
+	RecheckAgentID(ctx context.Context, tenantID uuid.UUID, sip string) (uuid.UUID, error)
 }
 
 // store is the presence reads and writes the holder makes (*presence.Store;
@@ -107,8 +111,9 @@ const (
 	// well within it.
 	readIdle = 90 * time.Second
 	// directoryRecheck is how often each socket's agent is looked up in the
-	// directory again (Config.Directory). The lookup is cache-backed, so this
-	// costs one cache read per socket per interval.
+	// directory again (Config.Directory). The lookup reads the database (it
+	// must not trust the cache it corrects): one indexed query per socket per
+	// interval.
 	directoryRecheck = 60 * time.Second
 	// closeWait bounds how long Close waits for the closed sockets' cleanup
 	// (each clears its online fact and publishes offline, every store call and
@@ -161,6 +166,10 @@ type Holder struct {
 // sock is one presence socket.
 type sock struct {
 	*Conn
+	// userID is the user the socket's token names ("" for a dev token): the
+	// directory re-check closes the sockets whose user no longer has the SIP
+	// username, not a new owner's.
+	userID string
 	// availMu orders the on-connect availability lookup against live pushes;
 	// availPushed means a push has landed, so the (older) lookup result must
 	// not overwrite it (greet.go).
@@ -255,7 +264,7 @@ func (h *Holder) owns(c *sock, tenant, sip string) bool {
 // so a tab that merely lost its socket doesn't steal the rings from the tab
 // that has them. With no owner it registers normally.
 func (h *Holder) Serve(nc net.Conn, tenantID uuid.UUID, sip, userID string, standby bool) {
-	c := &sock{Conn: NewConn(nc)}
+	c := &sock{Conn: NewConn(nc), userID: userID}
 	tenant := tenantID.String()
 	k := agentKey(tenant, sip)
 	h.mu.Lock()
@@ -399,12 +408,15 @@ func (h *Holder) refreshOnline(c *sock, tenant, sip string, stop <-chan struct{}
 }
 
 // recheckDirectory looks the socket's agent up in the directory every
-// recheckEvery until stop closes, and closes the agent's sockets, owner and
-// standbys as a kick does, when the user is gone or the SIP username now
-// names another user: an api kick the bus lost is corrected within one
-// interval. Each socket starts at a random point of the interval, so sockets
-// opened together (every agent reconnecting after an api restart) do not all
-// look up at once. A failed lookup closes nothing; the next one decides.
+// recheckEvery until stop closes, and when the SIP username no longer belongs
+// to userID (the user is gone, or it now names another user) closes the
+// agent's sockets served for a user it no longer names, owner and standbys:
+// an api kick the bus lost is corrected within one interval, and a new
+// owner's sockets on a reassigned SIP username stay. Each socket starts at a
+// random point of the interval, so sockets opened together (every agent
+// reconnecting after an api restart) do not all look up at once. A failed
+// lookup closes nothing; the next one decides. A lookup that outlives its
+// socket (stop closed meanwhile) closes nothing either.
 func (h *Holder) recheckDirectory(tenantID uuid.UUID, sip, userID string, stop <-chan struct{}) {
 	every := bound(h.recheckEvery, directoryRecheck)
 	t := time.NewTimer(time.Duration(rand.Int64N(int64(every))) + time.Millisecond)
@@ -415,27 +427,37 @@ func (h *Holder) recheckDirectory(tenantID uuid.UUID, sip, userID string, stop <
 			return
 		case <-t.C:
 		}
-		if h.stillAgent(tenantID, sip, userID) {
+		current, ok := h.directoryUser(tenantID, sip)
+		if !ok || current == userID {
 			t.Reset(every)
 			continue
 		}
+		select {
+		case <-stop:
+			return // the socket closed while the lookup ran
+		default:
+		}
 		h.log.Info("agent no longer in the directory, closing their sockets", "tenant", tenantID, "sip", sip)
-		h.closeAgent(tenantID.String(), sip)
+		h.closeStale(tenantID.String(), sip, current)
 		return
 	}
 }
 
-// stillAgent reports whether the directory still has sip as userID's. A
-// failed lookup reports true: only a definite answer closes sockets.
-func (h *Holder) stillAgent(tenantID uuid.UUID, sip, userID string) bool {
+// directoryUser reads which user has sip now, from the database: "" for
+// none. ok is false when the lookup failed: only a definite answer closes
+// sockets.
+func (h *Holder) directoryUser(tenantID uuid.UUID, sip string) (userID string, ok bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), lookupTimeout)
 	defer cancel()
-	id, err := h.cfg.Directory.AgentID(ctx, tenantID, sip)
+	id, err := h.cfg.Directory.RecheckAgentID(ctx, tenantID, sip)
 	if err != nil {
 		h.log.Warn("agent directory recheck failed", "tenant", tenantID, "sip", sip, "err", err)
-		return true
+		return "", false
 	}
-	return id != uuid.Nil && id.String() == userID
+	if id == uuid.Nil {
+		return "", true
+	}
+	return id.String(), true
 }
 
 // deregister takes closed socket c out of the registry and stops its delivery
@@ -528,20 +550,60 @@ func (h *Holder) takeForKick(tenant, sip string) []*sock {
 	return socks
 }
 
-// closeAgent closes the agent's sockets here, the owner first, off the
-// caller's goroutine: each one's read then fails and its cleanup deregisters
-// it, and the owner's marks the agent offline. A no-op when there are none.
-func (h *Holder) closeAgent(tenant, sip string) bool {
-	socks := h.takeForKick(tenant, sip)
+// takeStale returns the agent's sockets served for a user other than current
+// ("" = the SIP username names nobody now), for the re-check to close, the
+// owner first; a dev-token socket (no user) is never among them. The stale
+// standbys leave the registry, so none takes over when a stale owner closes;
+// a current one does.
+func (h *Holder) takeStale(tenant, sip, current string) []*sock {
+	k := agentKey(tenant, sip)
+	stale := func(c *sock) bool { return c.userID != "" && c.userID != current }
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var socks []*sock
+	if c := h.owners[k]; c != nil && stale(c) {
+		socks = append(socks, c)
+	}
+	if sb := h.standbys[k]; len(sb) > 0 {
+		for _, c := range sb {
+			if stale(c) {
+				socks = append(socks, c)
+			}
+		}
+		h.standbys[k] = slices.DeleteFunc(sb, stale)
+		if len(h.standbys[k]) == 0 {
+			delete(h.standbys, k)
+		}
+	}
+	return socks
+}
+
+// closeStale closes the agent's sockets served for a user the SIP username no
+// longer names (takeStale), off the caller's goroutine.
+func (h *Holder) closeStale(tenant, sip, current string) {
+	closeAll(h.takeStale(tenant, sip, current))
+}
+
+// closeAll closes socks in order, off the caller's goroutine: each one's read
+// then fails and its cleanup deregisters it.
+func closeAll(socks []*sock) {
 	if len(socks) == 0 {
-		return false
+		return
 	}
 	go func() {
 		for _, c := range socks {
 			_ = c.Close()
 		}
 	}()
-	return true
+}
+
+// closeAgent closes the agent's sockets here, the owner first, off the
+// caller's goroutine: each one's read then fails and its cleanup deregisters
+// it, and the owner's marks the agent offline. A no-op when there are none.
+func (h *Holder) closeAgent(tenant, sip string) bool {
+	socks := h.takeForKick(tenant, sip)
+	closeAll(socks)
+	return len(socks) > 0
 }
 
 // Close closes every socket this holder has, refuses new ones, and waits for

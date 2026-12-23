@@ -8,10 +8,14 @@ ALTER TABLE calls ADD COLUMN wrap_up_ends_at TIMESTAMPTZ;
 -- memory. Those whose save window (an hour after the call ended) closed long
 -- ago were lost to a gateway restart mid wrap-up: closed here as timed out,
 -- with no webhook, since a burst of call.wrapped_up for old calls would only
--- surprise the receiving CRM.
+-- surprise the receiving CRM. So are those on a call that never got an end
+-- (its gateway crashed) and started over an hour ago: no wrap-up runs that
+-- long, and the deadline below would otherwise have the first sweep send
+-- their webhook.
 UPDATE calls SET wrapped_up_at = now(), wrap_up_end = 'timeout'
 WHERE wrap_up_agent_id IS NOT NULL AND wrapped_up_at IS NULL
-  AND ended_at IS NOT NULL AND ended_at <= now() - interval '1 hour';
+  AND (ended_at <= now() - interval '1 hour'
+       OR (ended_at IS NULL AND started_at <= now() - interval '1 hour'));
 
 -- The rest may still be running: they get the deadline their settings give,
 -- counted from the call's end (the wrap-up team's seconds, else the tenant's),

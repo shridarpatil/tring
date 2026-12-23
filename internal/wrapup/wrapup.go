@@ -52,7 +52,7 @@ const (
 
 // Ender ends a closed wrap-up for its agent. Its zero value plus a store and
 // sinks is ready; share one per process, so the clears it could not make are
-// retried (RetryPending, from the sweep).
+// retried (RetryPending: the api's sweep, a gateway's presence refresh).
 type Ender struct {
 	Presence *presence.Store
 	Events   events.Sink // agent.presence, the dashboard feed
@@ -64,9 +64,10 @@ type Ender struct {
 		AgentAvailable(ctx context.Context, tenant uuid.UUID, sip string) (bool, error)
 	}
 	Logger *slog.Logger
+	// Clear clears the wrap-up fact; nil = Presence.ClearWrapUp. A gateway
+	// routes it through the writer its other fact writes go through.
+	Clear func(ctx context.Context, tenant, sip, callID string) (bool, error)
 
-	// clear is Presence.ClearWrapUp; tests replace it.
-	clear func(ctx context.Context, tenant, sip, callID string) (bool, error)
 	// now is time.Now; tests replace it.
 	now func() time.Time
 
@@ -124,7 +125,7 @@ func (e *Ender) End(ctx context.Context, tenant uuid.UUID, sip, callID string, h
 	t := tenant.String()
 	cleared, err := e.clearWithRetries(ctx, t, sip, callID)
 	if err != nil {
-		e.log().Warn("wrap-up fact clear failed; retrying it from the sweep", "tenant", t, "sip", sip, "call", callID, "err", err)
+		e.log().Warn("wrap-up fact clear failed; retrying it later", "tenant", t, "sip", sip, "call", callID, "err", err)
 	}
 	published := false
 	if how.Won || cleared {
@@ -143,7 +144,7 @@ func (e *Ender) End(ctx context.Context, tenant uuid.UUID, sip, callID string, h
 // clearWithRetries clears the fact, trying again on a short backoff when the
 // store fails. cleared reports whether a try removed it.
 func (e *Ender) clearWithRetries(ctx context.Context, tenant, sip, callID string) (cleared bool, err error) {
-	if e.Presence == nil && e.clear == nil {
+	if e.Presence == nil && e.Clear == nil {
 		return false, nil
 	}
 	pause := clearBackoff
@@ -167,8 +168,8 @@ func (e *Ender) clearWithRetries(ctx context.Context, tenant, sip, callID string
 func (e *Ender) clearOnce(ctx context.Context, tenant, sip, callID string) (bool, error) {
 	c, cancel := context.WithTimeout(ctx, clearTryTimeout)
 	defer cancel()
-	if e.clear != nil {
-		return e.clear(c, tenant, sip, callID)
+	if e.Clear != nil {
+		return e.Clear(c, tenant, sip, callID)
 	}
 	return e.Presence.ClearWrapUp(c, tenant, sip, callID)
 }
@@ -217,18 +218,24 @@ func (e *Ender) remember(p pendingClear) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.pending = append(e.pending, p)
+	e.trimPendingLocked()
+}
+
+// trimPendingLocked drops the oldest pending clears beyond maxPending.
+func (e *Ender) trimPendingLocked() {
 	if n := len(e.pending) - maxPending; n > 0 {
 		e.pending = append(e.pending[:0:0], e.pending[n:]...)
 		e.log().Warn("too many wrap-up fact clears pending; dropped the oldest (their facts expire by TTL)", "dropped", n)
 	}
 }
 
-// RetryPending retries the wrap-up fact clears End could not make, each
-// bounded, dropping those whose fact has expired by itself. A clear that lands
-// frees the agent as End would have. It returns how many are still pending.
-// The api's sweep runs it every pass; a gateway's Ender (a new call ending a
-// wrap-up) never has it run, and needs none: its immediate tries are all it
-// gets, and the call that follows marks the agent on a call anyway.
+// RetryPending retries the wrap-up fact clears End could not make, oldest
+// first, each bounded, dropping those whose fact has expired by itself. A
+// clear that lands frees the agent as End would have. The first clear that
+// fails ends the pass and keeps the rest: the store is failing or stalled, and
+// walking on would cost each one its timeout (the api's sweep runs this before
+// its database work). It returns how many are still pending. The api's sweep
+// runs it every pass, a gateway every presence refresh.
 func (e *Ender) RetryPending(ctx context.Context) int {
 	if e == nil {
 		return 0
@@ -250,8 +257,8 @@ func (e *Ender) RetryPending(ctx context.Context) int {
 		t := p.tenant.String()
 		cleared, err := e.clearOnce(ctx, t, p.sip, p.callID)
 		if err != nil {
-			keep = append(keep, p)
-			continue
+			keep = append(keep, todo[i:]...)
+			break
 		}
 		if p.online || cleared {
 			e.freeIfOnline(ctx, t, p.sip)
@@ -259,7 +266,9 @@ func (e *Ender) RetryPending(ctx context.Context) int {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	// Ends that failed meanwhile were added behind the kept (older) ones.
 	e.pending = append(keep, e.pending...)
+	e.trimPendingLocked()
 	return len(e.pending)
 }
 

@@ -45,8 +45,8 @@ func agentsOf(s *Server) *agentsock.Holder {
 		Presence: s.cfg.Presence, HolderID: s.cfg.HolderID, Events: s.cfg.Events,
 		Bus: s.cfg.Bus, Availability: s.cfg.Availability, Logger: s.cfg.Logger,
 	}
-	if s.cfg.AgentDirectory != nil {
-		cfg.Directory = s.cfg.AgentDirectory
+	if d, ok := s.cfg.AgentDirectory.(agentsock.AgentDirectory); ok {
+		cfg.Directory = d
 	}
 	h := agentsock.New(cfg)
 	attachLocked(s, h)
