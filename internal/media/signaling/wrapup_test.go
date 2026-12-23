@@ -42,6 +42,9 @@ type wrapCallLog struct {
 	beginGate chan struct{}
 	beginErr  error
 	onBegin   func()
+	// afterBegin, when set, runs once BeginWrapUp has answered: what the
+	// api does right after the row was begun.
+	afterBegin func(callID uuid.UUID)
 }
 
 // errRowClosed is the fake's BeginWrapUp answer for a closed row, as
@@ -100,14 +103,19 @@ func (w *wrapCallLog) BeginWrapUp(_ context.Context, _, callID uuid.UUID, _ stri
 		<-gate
 	}
 	w.wmu.Lock()
-	defer w.wmu.Unlock()
 	w.begins = append(w.begins, callID)
 	w.beginTeams = append(w.beginTeams, team)
 	w.beginEnds = append(w.beginEnds, endsAt)
+	err := w.beginErr
 	if w.closed[callID] {
-		return errRowClosed
+		err = errRowClosed
 	}
-	return w.beginErr
+	after := w.afterBegin
+	w.wmu.Unlock()
+	if after != nil && err == nil {
+		after(callID)
+	}
+	return err
 }
 
 // TimeoutWrapUp closes the row, winning only if it was open.
@@ -244,7 +252,7 @@ func inWrapUp(s *Server, tenant, sip string) bool {
 // store and bus. The gateway takes no part.
 func apiEnd(s *Server, tenant, sip string, callID uuid.UUID) {
 	e := &wrapup.Ender{Presence: s.cfg.Presence, Events: s.cfg.Events, Bus: s.cfg.Bus, Availability: s.cfg.Availability}
-	e.End(context.Background(), uuid.MustParse(tenant), sip, callID.String())
+	e.End(context.Background(), uuid.MustParse(tenant), sip, callID.String(), wrapup.Ending{Won: true})
 }
 
 func TestWrapUpStartsAfterAnsweredCall(t *testing.T) {
@@ -792,13 +800,128 @@ func TestNoFormAfterApiEndedWrapUp(t *testing.T) {
 		}
 	}
 
-	apiEnd(h.srv, tenant, "alice", callID)
+	// The row is begun; at once the api closes it (its deadline passed) and
+	// ends the wrap-up, before the gateway checks the fact.
+	ended := make(chan struct{})
+	wl.wmu.Lock()
+	wl.afterBegin = func(id uuid.UUID) {
+		wl.wmu.Lock()
+		wl.closed[id] = true
+		wl.wmu.Unlock()
+		apiEnd(h.srv, tenant, "alice", id)
+		close(ended)
+	}
+	wl.wmu.Unlock()
+	close(gate)
+	<-ended
 	if end := h.readUntil(h.pres, msgWrapUpEnd); end.CallID != callID.String() {
 		t.Fatalf("wrap-up-end %+v, want call_id %s", end, callID)
 	}
-	close(gate)
-	noWrapUp(t, h.pres, 200*time.Millisecond)
+	// Finding the fact gone, the gateway tries the row (lost: the api closed
+	// it) and ends the wrap-up itself, sending a second wrap-up-end: no form
+	// may come before it.
+	for {
+		m := h.read(h.pres)
+		if m.Type == msgWrapUp {
+			t.Fatalf("got %+v, want no wrap-up", m)
+		}
+		if m.Type == msgWrapUpEnd {
+			break
+		}
+	}
 	if got := h.status("alice"); got != presence.StatusOnline {
 		t.Fatalf("presence = %q, want online", got)
 	}
+	if _, _, timeouts := wl.calls(); len(timeouts) != 1 || timeouts[0] != callID {
+		t.Fatalf("timeouts %v, want the row tried once", timeouts)
+	}
+	if st := lastStatus(h.sink); st != presence.StatusOnline {
+		t.Fatalf("last dashboard status %q, want online", st)
+	}
+}
+
+// wrapUpFactFault is a fact writer whose wrap-up write fails (err) or is
+// lost on the way (lost: it answers success and writes nothing).
+type wrapUpFactFault struct {
+	*presence.Store
+	err  error
+	lost bool
+}
+
+func (f *wrapUpFactFault) SetWrapUp(ctx context.Context, tenant, sip, callID string, endsAt time.Time, require bool, ttl time.Duration) error {
+	if f.err != nil || f.lost {
+		return f.err
+	}
+	return f.Store.SetWrapUp(ctx, tenant, sip, callID, endsAt, require, ttl)
+}
+
+// endedCall answers a team call as alice and ends it, returning its call id.
+func (h *wrapHarness) endedCall() uuid.UUID {
+	h.t.Helper()
+	_, caller, callID := h.teamCall("sales")
+	h.answerAs("alice", h.pres)
+	caller.Leave()
+	return callID
+}
+
+// A wrap-up fact write that fails means no wrap-up: no row is begun, no form
+// goes out, and the agent is back online and ringable.
+func TestFailedWrapUpFactBeginsNoRow(t *testing.T) {
+	t.Parallel()
+	wl := newWrapCallLog(map[string]int{"": 30}, false)
+	h := newWrapHarness(t, wl, map[string][]string{"sales": {"alice"}})
+	h.srv.facts = &wrapUpFactFault{Store: h.pstr, err: errors.New("redis: down")}
+	callID := h.endedCall()
+	if end := h.readUntil(h.pres, msgWrapUpEnd); end.CallID != callID.String() {
+		t.Fatalf("wrap-up-end %+v, want call_id %s", end, callID)
+	}
+	h.waitStatus("alice", presence.StatusOnline)
+	if _, begins, _ := wl.calls(); len(begins) != 0 {
+		t.Fatalf("rows begun %v, want none", begins)
+	}
+	if got := ringAllCandidates(t, h.srv, h.tenant.String()); len(got) != 1 {
+		t.Fatalf("ring candidates = %v, want alice", got)
+	}
+	if st := lastStatus(h.sink); st != presence.StatusOnline {
+		t.Fatalf("last dashboard status %q, want online", st)
+	}
+}
+
+// Path (c): the wrap-up fact write is lost (answered, not stored). The
+// gateway finds no fact once the row is begun, closes the row as timeout and
+// ends the wrap-up, so the dashboard's wrap_up does not stand with no form,
+// no fact and nobody to end it.
+func TestLostWrapUpFactEndsWrapUp(t *testing.T) {
+	t.Parallel()
+	wl := newWrapCallLog(map[string]int{"": 30}, false)
+	h := newWrapHarness(t, wl, map[string][]string{"sales": {"alice"}})
+	h.srv.facts = &wrapUpFactFault{Store: h.pstr, lost: true}
+	callID := h.endedCall()
+	for {
+		m := h.read(h.pres)
+		if m.Type == msgWrapUp {
+			t.Fatalf("got %+v, want no form", m)
+		}
+		if m.Type == msgWrapUpEnd {
+			break
+		}
+	}
+	if _, begins, timeouts := wl.calls(); len(begins) != 1 || len(timeouts) != 1 || timeouts[0] != callID {
+		t.Fatalf("begins %v timeouts %v, want the row begun and closed", begins, timeouts)
+	}
+	if st := lastStatus(h.sink); st != presence.StatusOnline {
+		t.Fatalf("last dashboard status %q, want online", st)
+	}
+	if got := ringAllCandidates(t, h.srv, h.tenant.String()); len(got) != 1 {
+		t.Fatalf("ring candidates = %v, want alice", got)
+	}
+}
+
+func lastStatus(c *captureSink) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.statuses) == 0 {
+		return ""
+	}
+	return c.statuses[len(c.statuses)-1]
 }

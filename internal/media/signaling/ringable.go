@@ -11,6 +11,7 @@ type factReader interface {
 	CachedAvailabilityMany(ctx context.Context, tenant string, sips []string) (available, known map[string]bool, ok bool)
 	OnlineAgents(ctx context.Context, tenant string) ([]string, bool)
 	IsOnline(ctx context.Context, tenant, sip string) bool
+	WrapUpCall(ctx context.Context, tenant, sip string) (callID string, known bool)
 }
 
 // presenceReads returns where ring decisions read the presence facts.

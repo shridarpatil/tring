@@ -297,6 +297,8 @@ func (failingReads) OnlineAgents(context.Context, string) ([]string, bool) { ret
 
 func (failingReads) IsOnline(context.Context, string, string) bool { return false }
 
+func (failingReads) WrapUpCall(context.Context, string, string) (string, bool) { return "", false }
+
 func TestStoreUnavailableRingsNobody(t *testing.T) {
 	t.Parallel()
 	e := twoServers(t)

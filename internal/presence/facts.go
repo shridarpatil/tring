@@ -79,16 +79,41 @@ func (s *Store) ClearOnCall(ctx context.Context, tenant, sip, holder string) err
 // wall-clock ms, and whether a disposition is required. Both keys are written
 // with the same ttl in one write, so a refresh re-asserts both. A non-positive
 // ttl writes nothing: a wrap-up key without expiry would keep the agent
-// unringable for good.
-func (s *Store) SetWrapUp(ctx context.Context, tenant, sip, callID string, endsAt time.Time, require bool, ttl time.Duration) {
+// unringable for good. It returns the store's error: a wrap-up whose fact may
+// not be there must not begin.
+func (s *Store) SetWrapUp(ctx context.Context, tenant, sip, callID string, endsAt time.Time, require bool, ttl time.Duration) error {
 	if !s.Enabled() || ttl <= 0 {
-		return
+		return nil
 	}
 	form, _ := json.Marshal(wrapUpFormVal{EndsAtMS: endsAt.UnixMilli(), Require: require})
-	s.b.setAll(ctx, map[string][]byte{
+	return s.b.setAll(ctx, map[string][]byte{
 		wrapUpKey(tenant, sip):             []byte(callID),
 		wrapUpFormKey(tenant, sip, callID): form,
 	}, ttl)
+}
+
+// WrapUpCall returns the call the agent is wrapping up, "" for none. known is
+// false when the store could not answer, so a caller can tell "no wrap-up"
+// from "could not ask" (WrapUpFor cannot). A disabled store holds no
+// wrap-ups (SetWrapUp writes nothing), so it answers none.
+func (s *Store) WrapUpCall(ctx context.Context, tenant, sip string) (callID string, known bool) {
+	if !s.Enabled() {
+		return "", true
+	}
+	exists, _, ok := s.b.probe(ctx, []string{wrapUpKey(tenant, sip)}, nil, s.now().UnixMilli())
+	if !ok {
+		return "", false
+	}
+	if !exists[0] {
+		return "", true
+	}
+	v, ok := s.b.get(ctx, wrapUpKey(tenant, sip))
+	if !ok {
+		// It existed a moment ago: a miss now is a lapse or a failure, and
+		// the two cannot be told apart.
+		return "", false
+	}
+	return string(v), true
 }
 
 // ClearWrapUp ends the wrap-up only if it is still for callID, so a late clear

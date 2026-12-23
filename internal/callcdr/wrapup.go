@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/shridarpatil/tring/internal/webhook"
+	"github.com/shridarpatil/tring/internal/wrapup"
 )
 
 // WrapUpWebhook sets the webhook sent call.wrapped_up once roomID's call wraps
@@ -44,8 +45,9 @@ func (l *Log) WrapUpSettings(ctx context.Context, tenant uuid.UUID, team string)
 }
 
 // ErrWrapUpClosed is BeginWrapUp's answer for a call row that is already
-// wrapped up (or gone): no wrap-up was begun.
-var ErrWrapUpClosed = errors.New("call already wrapped up")
+// wrapped up (or gone): no wrap-up was begun. It is wrapup.ErrRowClosed, so a
+// gateway can tell it from a failed write without importing this package.
+var ErrWrapUpClosed = wrapup.ErrRowClosed
 
 // BeginWrapUp records which agent is wrapping up callID, whether a
 // disposition is mandatory (as the settings stood when wrap-up began), the

@@ -117,7 +117,7 @@ func TestEndFreesOnlineAgent(t *testing.T) {
 	v := newEnderEnv(t)
 	v.wrapping("call-1")
 	before := time.Now()
-	v.e.End(v.ctx, v.tenant, "alice", "call-1")
+	v.e.End(v.ctx, v.tenant, "alice", "call-1", Ending{Won: true})
 
 	if got := v.store.Status(v.ctx, v.t, "alice"); got != presence.StatusOnline {
 		t.Fatalf("status %q, want online", got)
@@ -142,7 +142,7 @@ func TestEndClearsOnlyItsOwnCall(t *testing.T) {
 	v := newEnderEnv(t)
 	v.wrapping("call-1")
 	v.store.SetWrapUp(v.ctx, v.t, "alice", "call-2", time.Now().Add(time.Minute), true, time.Minute)
-	v.e.End(v.ctx, v.tenant, "alice", "call-1")
+	v.e.End(v.ctx, v.tenant, "alice", "call-1", Ending{Won: true})
 
 	if f, ok := v.store.WrapUpFor(v.ctx, v.t, "alice"); !ok || f.CallID != "call-2" {
 		t.Fatalf("open wrap-up %+v (ok=%v), want call-2's", f, ok)
@@ -160,7 +160,7 @@ func TestEndSkipsOnlineWhenOnAnotherCall(t *testing.T) {
 	v := newEnderEnv(t)
 	v.wrapping("call-1")
 	v.store.SetOnCall(v.ctx, v.t, "alice", "gw-1")
-	v.e.End(v.ctx, v.tenant, "alice", "call-1")
+	v.e.End(v.ctx, v.tenant, "alice", "call-1", Ending{Won: true})
 
 	if _, ok := v.store.WrapUpFor(v.ctx, v.t, "alice"); ok {
 		t.Fatal("wrap-up fact still there")
@@ -184,7 +184,7 @@ func TestEndSkipsIdleClockWhenAway(t *testing.T) {
 	v := newEnderEnv(t)
 	v.wrapping("call-1")
 	v.store.SetAvailability(v.ctx, v.t, "alice", false)
-	v.e.End(v.ctx, v.tenant, "alice", "call-1")
+	v.e.End(v.ctx, v.tenant, "alice", "call-1", Ending{Won: true})
 
 	ps := v.dash.presences()
 	if len(ps) != 1 || ps[0]["status"] != presence.StatusOnline || ps[0]["idle_since"] != nil {
@@ -199,7 +199,7 @@ func TestEndOfflineAgentPublishesNoOnline(t *testing.T) {
 	t.Parallel()
 	v := newEnderEnv(t)
 	v.store.SetWrapUp(v.ctx, v.t, "alice", "call-1", time.Now().Add(time.Minute), false, time.Minute)
-	v.e.End(v.ctx, v.tenant, "alice", "call-1")
+	v.e.End(v.ctx, v.tenant, "alice", "call-1", Ending{Won: true})
 
 	if _, ok := v.store.WrapUpFor(v.ctx, v.t, "alice"); ok {
 		t.Fatal("wrap-up fact still there")
@@ -213,8 +213,9 @@ func TestEndOfflineAgentPublishesNoOnline(t *testing.T) {
 	}
 }
 
-// Two ends of the same wrap-up (a save and a sweep, or two processes): one
-// online between them, and a wrap-up-end from each.
+// Two ends of the same wrap-up, neither of which won its row (two gateways
+// placing calls, say): the one whose clear removed the fact publishes the
+// online, and each sends a wrap-up-end.
 func TestEndTwiceIsOneOnlineOneEnd(t *testing.T) {
 	t.Parallel()
 	v := newEnderEnv(t)
@@ -224,7 +225,7 @@ func TestEndTwiceIsOneOnlineOneEnd(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			v.e.End(v.ctx, v.tenant, "alice", "call-1")
+			v.e.End(v.ctx, v.tenant, "alice", "call-1", Ending{})
 		}()
 	}
 	wg.Wait()
@@ -239,7 +240,10 @@ func TestEndTwiceIsOneOnlineOneEnd(t *testing.T) {
 func TestEndNilEnderIsNoop(t *testing.T) {
 	t.Parallel()
 	var e *Ender
-	e.End(context.Background(), uuid.New(), "alice", "call-1")
+	e.End(context.Background(), uuid.New(), "alice", "call-1", Ending{Won: true})
+	if n := e.RetryPending(context.Background()); n != 0 {
+		t.Fatalf("nil Ender has %d pending", n)
+	}
 }
 
 // stalledRedis is a Redis that connects (answers PING, refuses the handshake
@@ -309,8 +313,9 @@ func readCommand(r *bufio.Reader) (string, error) {
 	return name, nil
 }
 
-// With the store stalled End costs its bounded clear, publishes no online
-// (nothing is known to be cleared) and still tells the form to close.
+// With the store stalled End costs its bounded clear tries, publishes no
+// online (nothing is known to be cleared) and still tells the form to close;
+// the clear is kept for the sweep to retry.
 func TestEndWithStoreDownIsBounded(t *testing.T) {
 	t.Parallel()
 	c, err := cache.New(stalledRedis(t), "")
@@ -322,9 +327,12 @@ func TestEndWithStoreDownIsBounded(t *testing.T) {
 	e := &Ender{Presence: presence.New(c), Events: dash, Bus: bus, Availability: fixedAvailability(true)}
 
 	start := time.Now()
-	e.End(context.Background(), uuid.New(), "alice", "call-1")
-	if took := time.Since(start); took > 3*opTimeout {
-		t.Fatalf("End took %v with the store stalled, want about one %v bound", took, opTimeout)
+	e.End(context.Background(), uuid.New(), "alice", "call-1", Ending{Won: true})
+	if took := time.Since(start); took > 2*time.Second+opTimeout {
+		t.Fatalf("End took %v with the store stalled, want its clear tries (under 2 s) and one %v status read", took, opTimeout)
+	}
+	if n := len(e.pending); n != 1 {
+		t.Fatalf("%d clears pending, want 1", n)
 	}
 	if ps := dash.presences(); len(ps) != 0 {
 		t.Fatalf("presence events %v, want none", ps)

@@ -62,9 +62,10 @@ func (r *factRecorder) ClearOnCall(ctx context.Context, tenant, sip, holder stri
 	return err
 }
 
-func (r *factRecorder) SetWrapUp(ctx context.Context, tenant, sip, callID string, endsAt time.Time, require bool, ttl time.Duration) {
-	r.Store.SetWrapUp(ctx, tenant, sip, callID, endsAt, require, ttl)
+func (r *factRecorder) SetWrapUp(ctx context.Context, tenant, sip, callID string, endsAt time.Time, require bool, ttl time.Duration) error {
+	err := r.Store.SetWrapUp(ctx, tenant, sip, callID, endsAt, require, ttl)
 	r.record(ctx, "SetWrapUp", tenant, sip)
+	return err
 }
 
 func (r *factRecorder) log() []factWrite {
@@ -294,7 +295,8 @@ func TestWrapUpSavedClearsIt(t *testing.T) {
 
 // The gateway arms nothing: a wrap-up past its deadline stays open on its
 // side, the fact held until the api ends it (or its TTL, the deadline plus
-// wrapUpFactSlack, runs out). A 50 ms wrap-up stands in for a 1 s one.
+// wrapUpFactSlack, runs out). A 1 ms wrap-up stands in for a 1 s one, so a
+// short wait is well past its deadline.
 func TestNoTimerOnGateway(t *testing.T) {
 	t.Parallel()
 	e := newFactsEnv(t)
@@ -304,10 +306,10 @@ func TestNoTimerOnGateway(t *testing.T) {
 	e.s.mu.Lock()
 	leg := e.s.agentLegs[p.ID()]
 	e.s.mu.Unlock()
-	e.s.startWrapUp(p.ID(), leg, 50*time.Millisecond, false)
+	e.s.startWrapUp(p.ID(), leg, time.Millisecond, false)
 	e.waitFor(ps, msgWrapUp)
 
-	time.Sleep(150 * time.Millisecond)
+	time.Sleep(30 * time.Millisecond)
 	if f, ok := e.store.WrapUpFor(context.Background(), e.tenant, "alice"); !ok || f.CallID != id.String() {
 		t.Fatalf("wrap-up fact past the deadline = %+v (ok=%v), want still open", f, ok)
 	}
@@ -459,10 +461,11 @@ func (f *stallingFacts) ClearOnCall(ctx context.Context, tenant, sip, holder str
 	return f.Store.ClearOnCall(ctx, tenant, sip, holder)
 }
 
-func (f *stallingFacts) SetWrapUp(ctx context.Context, tenant, sip, callID string, endsAt time.Time, require bool, ttl time.Duration) {
-	if !f.stall(ctx, sip) {
-		f.Store.SetWrapUp(ctx, tenant, sip, callID, endsAt, require, ttl)
+func (f *stallingFacts) SetWrapUp(ctx context.Context, tenant, sip, callID string, endsAt time.Time, require bool, ttl time.Duration) error {
+	if f.stall(ctx, sip) {
+		return ctx.Err()
 	}
+	return f.Store.SetWrapUp(ctx, tenant, sip, callID, endsAt, require, ttl)
 }
 
 // otherStripe returns a sip whose fact lock differs from sip's.

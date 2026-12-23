@@ -2,6 +2,7 @@ package signaling
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/google/uuid"
@@ -96,9 +97,11 @@ func (s *Server) wrapUpSettings(leg agentLeg) (time.Duration, bool) {
 //
 // The dashboard is told wrap_up before the row is begun: until then nothing
 // can end the wrap-up but this gateway, so the online an api publishes when
-// it ends it always comes after. The form goes out after the row is begun
-// (its options and save read the row), unless the wrap-up has already ended
-// by then (its fact is gone). Should a sweep still end it between that check
+// it ends it always comes after. A fact write that fails means no wrap-up:
+// the agent is freed and no row begun. The form goes out after the row is
+// begun (its options and save read the row), unless the wrap-up has already
+// ended by then (its fact is gone), in which case the row is closed and the
+// wrap-up ended here if nobody else did. Should a sweep still end it between that check
 // and the form going out (the row's deadline passing meanwhile), the agent's
 // SDK drops a form for a call whose wrap-up-end it already had.
 func (s *Server) startWrapUp(pid room.ParticipantID, leg agentLeg, d time.Duration, require bool) {
@@ -116,26 +119,50 @@ func (s *Server) startWrapUp(pid room.ParticipantID, leg agentLeg, d time.Durati
 	}
 	s.mu.Unlock()
 	facts := s.presenceFacts()
-	s.writeFact(func(ctx context.Context) {
-		facts.SetWrapUp(ctx, tenant, sip, callID, endsAt, require, d+wrapUpFactSlack)
-	})
+	var setErr error
+	if s.writeFact(func(ctx context.Context) {
+		setErr = facts.SetWrapUp(ctx, tenant, sip, callID, endsAt, require, d+wrapUpFactSlack)
+	}) && setErr == nil {
+		setErr = context.DeadlineExceeded
+	}
 	s.clearOnCall(tenant, sip)
 	fl.Unlock()
+	tid, _ := uuid.Parse(tenant) // valid: wrapUpSettings parsed it
+	if setErr != nil {
+		// No fact, no wrap-up: a wrap-up the facts may not show would leave
+		// the dashboard and the ring path disagreeing, so the agent is freed
+		// as on a call without wrap-up, and no row is begun. The End clears
+		// whatever part of the fact did land (this gateway is the only one
+		// that knows of it, so it counts as the row's winner).
+		s.log.Warn("wrap-up fact write failed; skipping wrap-up", "tenant", tenant, "sip", sip, "call", callID, "err", setErr)
+		s.wrapUpEnder().End(context.Background(), tid, sip, callID, wrapup.Ending{Won: true, Deadline: endsAt})
+		return
+	}
 	s.publishPresence(tenant, sip, presence.StatusWrapUp, time.Time{})
 
-	tid, _ := uuid.Parse(tenant) // valid: wrapUpSettings parsed it
 	ctx, cancel := context.WithTimeout(context.Background(), wrapUpTimeout)
 	err := s.cfg.Calls.BeginWrapUp(ctx, tid, leg.callID, sip, require, leg.team, endsAt)
 	cancel()
 	if err != nil {
 		// Without its row the form could never be saved, and nothing would
 		// end the wrap-up at its deadline: skip it. A row already closed (the
-		// agent placed a call meanwhile) lands here too.
+		// agent placed a call meanwhile) lands here too; whoever closed it
+		// has freed the agent, otherwise this gateway is the only one that
+		// can.
 		s.log.Warn("wrap-up begin write failed; skipping wrap-up", "tenant", tenant, "sip", sip, "call", callID, "err", err)
-		s.wrapUpEnder().End(context.Background(), tid, sip, callID)
+		won := !errors.Is(err, wrapup.ErrRowClosed)
+		s.wrapUpEnder().End(context.Background(), tid, sip, callID, wrapup.Ending{Won: won, Deadline: endsAt})
 		return
 	}
-	if !s.wrapUpOpen(tenant, sip, callID) {
+	if cur, known := s.wrapUpFact(tenant, sip); known && cur != callID {
+		// The fact is gone (or another call's) before the form went out.
+		// Whoever ended it closed the row first and ran End; if nobody did
+		// (the fact lapsed or was lost), close it here and End it, so wrap_up
+		// is never left on the dashboard with no form, no fact and no end.
+		// A store that cannot answer sends the form: the row is open, so a
+		// save or the sweep ends it.
+		won := s.timeoutWrapUpRow(tid, leg.callID)
+		s.wrapUpEnder().End(context.Background(), tid, sip, callID, wrapup.Ending{Won: won, Deadline: endsAt})
 		return
 	}
 	// The form goes to wherever the agent's socket is. With none anywhere it is
@@ -145,23 +172,20 @@ func (s *Server) startWrapUp(pid room.ParticipantID, leg agentLeg, d time.Durati
 	}, time.Time{})
 }
 
-// wrapUpOpen reports whether the agent's wrap-up fact is still callID's.
-// Bounded like a ring read; a store that cannot answer means no.
-func (s *Server) wrapUpOpen(tenant, sip, callID string) bool {
-	f, ok := s.wrapUpFact(tenant, sip)
-	return ok && f.CallID == callID
-}
-
-// wrapUpFact reads the agent's open wrap-up from the shared facts, bounded
-// like a ring read. ok=false when there is none or the store cannot answer.
-func (s *Server) wrapUpFact(tenant, sip string) (presence.WrapUpForm, bool) {
+// wrapUpFact reads which call the agent is wrapping up from the shared facts,
+// bounded like a ring read: callID "" for none. known is false when the store
+// could not answer, which a caller must not read as "not in wrap-up".
+func (s *Server) wrapUpFact(tenant, sip string) (callID string, known bool) {
 	ctx, cancel := s.ringCtx(context.Background())
 	defer cancel()
-	return s.cfg.Presence.WrapUpFor(ctx, tenant, sip)
+	return s.presenceReads().WrapUpCall(ctx, tenant, sip)
 }
 
 // wrapUpEnder ends wrap-ups the way the api does: one implementation for
-// every end (internal/wrapup).
+// every end (internal/wrapup). A gateway runs no sweep, so a fact clear that
+// fails End's immediate tries is not retried here (the Ender is per end, its
+// pending list dropped): the fact lapses by its TTL, and on the new-call path
+// the call that follows marks the agent on a call anyway.
 func (s *Server) wrapUpEnder() *wrapup.Ender {
 	e := &wrapup.Ender{Presence: s.cfg.Presence, Events: s.cfg.Events, Bus: s.cfg.Bus, Logger: s.log}
 	if s.cfg.Availability != nil {
@@ -173,29 +197,37 @@ func (s *Server) wrapUpEnder() *wrapup.Ender {
 // endWrapUpForCall ends the agent's wrap-up, if the facts show one, as timed
 // out: they are placing a new call, and are never in wrap-up and on a call at
 // once. The row is closed first (its webhook fires if this closed it), then
-// the wrap-up ended. A row a save or the sweep closed first is ended again:
+// the wrap-up ended; End frees the agent only if this closed the row or
+// cleared the fact. A row a save or the sweep closed first is ended again:
 // the end is idempotent.
 func (s *Server) endWrapUpForCall(tenant, sip string) {
-	f, ok := s.wrapUpFact(tenant, sip)
-	if !ok {
+	callID, _ := s.wrapUpFact(tenant, sip)
+	if callID == "" {
 		return
 	}
 	tid, err := uuid.Parse(tenant)
 	if err != nil {
 		return
 	}
-	if callID, err := uuid.Parse(f.CallID); err == nil && s.cfg.Calls != nil {
-		s.timeoutWrapUpRow(tid, callID)
+	won := false
+	if id, err := uuid.Parse(callID); err == nil && s.cfg.Calls != nil {
+		won = s.timeoutWrapUpRow(tid, id)
 	}
-	s.wrapUpEnder().End(context.Background(), tid, sip, f.CallID)
+	s.wrapUpEnder().End(context.Background(), tid, sip, callID, wrapup.Ending{Won: won})
 }
 
-// timeoutWrapUpRow closes an unsaved wrap-up's call row (best-effort: the
-// api's sweep closes it at its deadline otherwise).
-func (s *Server) timeoutWrapUpRow(tenant, callID uuid.UUID) {
+// timeoutWrapUpRow closes an unsaved wrap-up's call row and reports whether
+// this closed it (best-effort: the api's sweep closes it at its deadline
+// otherwise).
+func (s *Server) timeoutWrapUpRow(tenant, callID uuid.UUID) bool {
+	if s.cfg.Calls == nil {
+		return false
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), wrapUpTimeout)
 	defer cancel()
-	if _, err := s.cfg.Calls.TimeoutWrapUp(ctx, tenant, callID); err != nil {
+	won, err := s.cfg.Calls.TimeoutWrapUp(ctx, tenant, callID)
+	if err != nil {
 		s.log.Warn("wrap-up timeout write failed", "tenant", tenant, "call", callID, "err", err)
 	}
+	return won
 }

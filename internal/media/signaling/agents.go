@@ -16,6 +16,7 @@ import (
 	"github.com/shridarpatil/tring/internal/media/room"
 	"github.com/shridarpatil/tring/internal/presence"
 	"github.com/shridarpatil/tring/internal/routing"
+	"github.com/shridarpatil/tring/internal/wrapup"
 )
 
 // factWriter is the presence facts this server's calls write (*presence.Store;
@@ -28,7 +29,7 @@ import (
 type factWriter interface {
 	SetOnCall(ctx context.Context, tenant, sip, holder string)
 	ClearOnCall(ctx context.Context, tenant, sip, holder string) error
-	SetWrapUp(ctx context.Context, tenant, sip, callID string, endsAt time.Time, require bool, ttl time.Duration)
+	SetWrapUp(ctx context.Context, tenant, sip, callID string, endsAt time.Time, require bool, ttl time.Duration) error
 	SetResume(ctx context.Context, tenant, sip, holder string, r presence.Resume, ttl time.Duration)
 	ClearResume(ctx context.Context, tenant, sip, holder, room string) error
 	SetRings(ctx context.Context, tenant string, sips []string, r presence.Ring, ttl time.Duration) error
@@ -115,7 +116,7 @@ const factLockStripes = 64
 // wrapUpFactSlack keeps the shared wrap-up fact a little past the wrap-up's
 // deadline, so the api's sweep (once a second) normally ends it, not the
 // key's expiry; the expiry is the backstop when no api ends it.
-const wrapUpFactSlack = 10 * time.Second
+const wrapUpFactSlack = wrapup.FactSlack
 
 // factLock returns the lock agent k's on-call and wrap-up fact writes hold
 // from reading the local state that decides them until the write lands. Without
@@ -169,7 +170,15 @@ func (s *Server) endAgentLeg(pid room.ParticipantID, tenant, sip string) {
 	// A leg that never connected, ending while the agent still wraps up an
 	// earlier call (they joined a room to dial, then didn't), returns them to
 	// that wrap-up, not to available: its fact says so.
-	if _, wrapping := s.wrapUpFact(tenant, sip); wrapping {
+	// A store that cannot say is not read as "not wrapping up": no online
+	// claim and no idle-clock stamp then (the agent shows as they were until
+	// their next change; the ring path reads the facts, not this event).
+	callID, known := s.wrapUpFact(tenant, sip)
+	if !known {
+		s.log.Warn("wrap-up fact unreadable at leg end; agent not published online", "tenant", tenant, "sip", sip)
+		return
+	}
+	if callID != "" {
 		s.publishPresence(tenant, sip, presence.StatusWrapUp, time.Time{})
 		return
 	}

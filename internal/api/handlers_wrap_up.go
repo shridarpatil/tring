@@ -292,7 +292,8 @@ func (s *Server) handleSaveWrapUp(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := afterCommit(r)
 	defer cancel()
 	s.emitWrapUp(ctx, tenantID, req.CallID, hookID)
-	s.wrapUps.End(ctx, tenantID, claims.SipUsername, req.CallID.String())
+	// This save won the row: End frees the agent even if their fact is gone.
+	s.wrapUps.End(ctx, tenantID, claims.SipUsername, req.CallID.String(), wrapup.Ending{Won: true})
 	c, err := callrow.Get(ctx, s.db, s.q, tenantID, req.CallID)
 	if err != nil {
 		s.log.Warn("wrap-up saved; call row read for the response failed", "call", req.CallID, "err", err)

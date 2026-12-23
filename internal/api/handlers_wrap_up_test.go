@@ -646,15 +646,16 @@ func TestSaveEndsWrapUpWithoutGateway(t *testing.T) {
 
 // A wrap-up that fell due while no api ran (a restart) is ended as soon as
 // the sweeper starts: the row closed as timed out, its webhook sent once, the
-// agent freed.
+// agent freed. Its deadline passed 30 s ago, so its fact (written with the
+// gateway's TTL, the deadline plus wrapup.FactSlack) has already expired:
+// the sweep, having won the row, frees the agent all the same.
 func TestSweeperEndsOverdueOnStart(t *testing.T) {
 	w, store, bus, dash := newEndingWrapFix(t)
 	ctx := context.Background()
 	tenant := w.f.TenantID.String()
 	call := w.call(t, w.agent, false, time.Minute, "")
-	w.exec(t, `UPDATE calls SET wrap_up_ends_at = now() - interval '5 seconds' WHERE id = $1`, call)
-	store.SetOnline(ctx, tenant, "wrap@example.com", "api-1")
-	store.SetWrapUp(ctx, tenant, "wrap@example.com", call.String(), time.Now().Add(time.Minute), false, time.Minute)
+	w.exec(t, `UPDATE calls SET wrap_up_ends_at = now() - interval '30 seconds' WHERE id = $1`, call)
+	store.SetOnline(ctx, tenant, "wrap@example.com", "api-1") // no wrap-up fact: expired
 
 	sctx, cancel := context.WithCancel(ctx)
 	stopped := make(chan struct{})
@@ -678,6 +679,9 @@ func TestSweeperEndsOverdueOnStart(t *testing.T) {
 	}
 	if st := dash.statuses("wrap@example.com"); len(st) != 1 || st[0] != presence.StatusOnline {
 		t.Fatalf("presence events %v, want [online]", st)
+	}
+	if r, ok := store.Ringable(ctx, tenant, []string{"wrap@example.com"}); !ok || !r["wrap@example.com"] {
+		t.Fatalf("ringable %v (ok=%v), want the agent ringable", r, ok)
 	}
 	cancel()
 	select {

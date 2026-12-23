@@ -509,3 +509,22 @@ func TestClearsReportAStoreFailure(t *testing.T) {
 		t.Errorf("ClearResume = %v, want the store's error", err)
 	}
 }
+
+func TestWrapUpCallTellsNoneFromUnknown(t *testing.T) {
+	eachStore(t, func(t *testing.T, e *factsEnv) {
+		ctx := context.Background()
+		t.Cleanup(func() { forgetAll(e, []string{"1001"}) })
+		if id, known := e.s.WrapUpCall(ctx, e.tenant, "1001"); !known || id != "" {
+			t.Fatalf("no wrap-up: %q, known=%v; want \"\", true", id, known)
+		}
+		if err := e.s.SetWrapUp(ctx, e.tenant, "1001", "call-1", time.Time{}, false, time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		if id, known := e.s.WrapUpCall(ctx, e.tenant, "1001"); !known || id != "call-1" {
+			t.Fatalf("in wrap-up: %q, known=%v; want call-1, true", id, known)
+		}
+	})
+	if id, known := New(nil).WrapUpCall(context.Background(), "t1", "1001"); !known || id != "" {
+		t.Fatalf("disabled store: %q, known=%v; want none, known", id, known)
+	}
+}
