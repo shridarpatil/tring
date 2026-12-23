@@ -153,7 +153,8 @@ holds two (the agent's leg and the client's) and counts as two, and a gateway
 with one free slot leaves a connect for one with two. Legs an IVR dial node or
 an agent's dial-out from the web widget places are not counted. A connect or
 click-to-call that finds every gateway at its limit waits for a slot, up to
-its 10 s deadline, then answers 502. A transfer of a
+its 10 s deadline, then answers 502. A connect needs two free slots, and
+while it waits, other calls are not held behind it. A transfer of a
 live call goes to every live gateway's own list, `tring:ctl:gw:<id>`, and the
 gateway holding the call answers. The api returns that answer as soon as it
 arrives, without waiting for the other gateways, and takes their unread jobs
@@ -165,8 +166,10 @@ click-to-call and transfer, 3 s for a campaign attempt. With no live gateway
 the api answers 502 at once; with no reply by the deadline it answers 502 and
 takes its job back off the list. A job is never retried or run twice: a
 gateway skips a job with under a second left, and a job it popped but cannot
-take (its last slot just went, or its drain began) goes back to the head of the
-list unrun. A 502 after a timeout means the outcome is unknown, because a
+take goes back on the list unrun: at the head if the gateway is full or
+draining (its last slot just went, or its drain began), so the order holds;
+at the tail if the gateway only lacks room for that job (a connect with one
+slot free), so the jobs behind it that fit go first. A 502 after a timeout means the outcome is unknown, because a
 gateway may have taken the job at the last moment. Without Redis, no connect,
 click-to-call, campaign attempt or transfer reaches a gateway: each answers
 502, and campaign attempts stay queued. Deadlines are checked on the Redis

@@ -21,11 +21,15 @@
 // gateway drops a job that is past or close to its deadline without replying,
 // and a job that fails (bad request, panicking handler) gets its error as the
 // reply. The one job that goes back on a list is one that never ran: a
-// gateway that finds, once its pop hands it a job, that it can't reserve a
-// slot for it (an inbound call took the last one, or its drain began, while
-// the pop was blocked) puts the job back at the head of the shared list,
-// unrun and unchanged (so the api's LREM still finds it), for a gateway with
-// room. Nothing about it has happened yet, so it cannot be dialled twice.
+// gateway that finds, once its pop hands it a job, that it can't reserve the
+// slots for it puts the job back, unrun and unchanged (so the api's LREM still
+// finds it), for a gateway with room. If the gateway is full or draining (an
+// inbound call took the last slot, or its drain began, while the pop was
+// blocked) the job goes back at the head, keeping the queue's order. If it
+// only lacks room for this job (a connect call needs two slots and one is
+// free) the job goes to the tail, so the jobs behind it that fit aren't held
+// up while it waits. Nothing about it has happened yet, so it cannot be
+// dialled twice.
 //
 // Every job carries its deadline as a Redis-clock time (Unix ms), and the
 // gateway checks it against the Redis clock too: the api and the gateways may

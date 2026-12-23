@@ -298,16 +298,26 @@ func (s *slots) take(path string) (func(), bool) {
 	if path == "" {
 		s.trials.Add(1)
 	}
+	n := 1
+	if path == "/control/connect" { // two legs, as signaling.ReserveCall
+		n = 2
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.held >= s.limit {
+	if s.held+n > s.limit {
 		if path != "" {
 			s.realRefused.Add(1)
 		}
 		return nil, false
 	}
-	s.held++
-	return sync.OnceFunc(func() { s.mu.Lock(); s.held--; s.mu.Unlock() }), true
+	s.held += n
+	return sync.OnceFunc(func() { s.mu.Lock(); s.held -= n; s.mu.Unlock() }), true
+}
+
+func (s *slots) setLimit(n int) {
+	s.mu.Lock()
+	s.limit = n
+	s.mu.Unlock()
 }
 
 // blockedPops counts the clients blocked in BLPOP on this test's Redis DB.
@@ -441,5 +451,80 @@ func TestFullGatewaysDoNotSpin(t *testing.T) {
 	}
 	if called.Load() != 0 {
 		t.Fatal("a gateway with no slot ran the job")
+	}
+}
+
+// A job too big for this gateway (a connect, two slots, with one free) goes
+// to the back of the list, so a click-to-call queued behind it that fits
+// runs at once rather than waiting behind it; the connect runs once two
+// slots are free.
+func TestTooBigJobGoesToTheBack(t *testing.T) {
+	rdb := testRedis(t)
+	sl := &slots{limit: 1}
+	ran := make(chan string, 2)
+	serveWith(t, rdb, "gw-a", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ran <- r.URL.Path
+	}), sl.take)
+	now := redisNowMs(t, rdb)
+	pushJob(t, rdb, Job{ID: "connect", Path: "/control/connect", Body: json.RawMessage(`{}`), Expires: now + 10000})
+	pushJob(t, rdb, Job{ID: "click", Path: "/control/call", Body: json.RawMessage(`{}`), Expires: now + 10000})
+	select {
+	case p := <-ran:
+		if p != "/control/call" {
+			t.Fatalf("ran %s first, want the click-to-call", p)
+		}
+	case <-time.After(700 * time.Millisecond):
+		t.Fatal("the click-to-call waited behind a connect this gateway can't take")
+	}
+	select {
+	case p := <-ran:
+		t.Fatalf("ran %s with one slot", p)
+	case <-time.After(100 * time.Millisecond):
+	}
+	sl.setLimit(2)
+	select {
+	case p := <-ran:
+		if p != "/control/connect" {
+			t.Fatalf("ran %s, want the connect", p)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the connect never ran once two slots were free")
+	}
+}
+
+// A gateway that is full (not merely too small for the job) puts the job
+// back at the head, so the next gateway takes jobs in their order.
+func TestFullGatewayPutsJobBackAtHead(t *testing.T) {
+	rdb := testRedis(t)
+	ctx := context.Background()
+	sl := &slots{limit: 1}
+	h, called := never(t)
+	serveWith(t, rdb, "gw-a", h, sl.take)
+	waitPopsBlocked(t, rdb, 2)
+	if sl.trials.Load() == 0 {
+		t.Fatal("the shared pop blocked without asking for room")
+	}
+	inbound, ok := sl.take("inbound") // the only slot goes while the pop waits
+	if !ok {
+		t.Fatal("slot not free")
+	}
+	defer inbound()
+	now := redisNowMs(t, rdb)
+	first, _ := json.Marshal(Job{ID: "first", Path: "/control/call", Body: json.RawMessage(`{}`), Expires: now + 10000})
+	second, _ := json.Marshal(Job{ID: "second", Path: "/control/call", Body: json.RawMessage(`{}`), Expires: now + 10000})
+	rdb.RPush(ctx, CallsKey, first, second)
+	deadline := time.Now().Add(3 * time.Second)
+	for sl.realRefused.Load() == 0 || rdb.LLen(ctx, CallsKey).Val() != 2 {
+		if time.Now().After(deadline) {
+			t.Fatal("gw-a never popped and put back the first job")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	got := rdb.LRange(ctx, CallsKey, 0, -1).Val()
+	if len(got) != 2 || got[0] != string(first) || got[1] != string(second) {
+		t.Fatalf("list after the put-back = %q, want first then second", got)
+	}
+	if called.Load() != 0 {
+		t.Fatal("the full gateway ran a job")
 	}
 }

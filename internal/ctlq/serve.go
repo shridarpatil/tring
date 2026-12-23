@@ -111,7 +111,10 @@ func (s *server) loop(ctx context.Context, key string, take func(string) (func()
 		if take != nil {
 			r, ok := take(job.Path)
 			if !ok {
-				s.putBack(key, raw, job)
+				// Room for a smaller job (a trial would succeed): this job
+				// is too big for this gateway, not the gateway full, so it
+				// goes to the back and doesn't hold up jobs that fit.
+				s.putBack(key, raw, job, hasRoom(take))
 				// Not straight back to the pop: two full gateways would pass
 				// the job between them in a tight loop.
 				pause(ctx, fullPause)
@@ -130,11 +133,15 @@ func (s *server) loop(ctx context.Context, key string, take func(string) (func()
 	}
 }
 
-// putBack returns a job this gateway was handed but has no slot for to the
-// head of key, byte for byte, so the api's LREM still matches it. It never
-// ran, so this is not a retry. A job too close to its deadline, or one that
-// can't be put back, is dropped: the api then times out.
-func (s *server) putBack(key, raw string, job Job) {
+// putBack returns a job this gateway was handed but has no slot for to key,
+// byte for byte, so the api's LREM still matches it. It never ran, so this is
+// not a retry. A gateway that is full or draining puts it back at the head,
+// keeping the queue's order for the next gateway. One that only lacks room
+// for this job (toBack: a connect needing two slots with one free) puts it at
+// the tail, so the jobs behind it that do fit aren't held up while it waits.
+// A job too close to its deadline, or one that can't be put back, is
+// dropped: the api then times out.
+func (s *server) putBack(key, raw string, job Job, toBack bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 	defer cancel()
 	left, err := s.timeLeft(ctx, job)
@@ -142,11 +149,16 @@ func (s *server) putBack(key, raw string, job Job) {
 		s.log.Warn("ctlq: no slot; dropping a job too close to its deadline to hand on", "job", job.ID, "error", err)
 		return
 	}
-	if err := s.rdb.LPush(ctx, key, raw).Err(); err != nil {
+	push := s.rdb.LPush
+	if toBack {
+		push = s.rdb.RPush
+	}
+	if err := push(ctx, key, raw).Err(); err != nil {
 		s.log.Error("ctlq: no slot; could not hand a job back, dropping it", "job", job.ID, "error", err)
 		return
 	}
-	s.log.Info("ctlq: no slot; handed a job back", "job", job.ID, "path", job.Path)
+	// Debug: a job too big for every gateway comes back here every fullPause.
+	s.log.Debug("ctlq: no slot; handed a job back", "job", job.ID, "path", job.Path, "to_back", toBack)
 }
 
 // timeLeft is how long job has before its deadline, on the Redis clock.
