@@ -141,10 +141,33 @@ Any gateway can ring any agent: agents' presence sockets are held by the api,
 and a ring is published on the events bus and delivered by the api (see [rings
 on the events bus](/tring/architecture/state-and-ha/#rings-on-the-events-bus)).
 A gateway restart therefore leaves idle agents connected and online.
-More than one gateway is still not a supported setup. Click-to-call, connect,
-campaigns and transferring a live call through the API still go to the one
-gateway address in `gateway_control_url`. Recordings and per-gateway media and
-SIP addresses are separate work.
+
+The api's own requests to a gateway go through Redis too (`internal/ctlq`),
+so the api needs no gateway address and no network path to a gateway for
+them. A request that starts a new call (two-number connect, click-to-call, a
+campaign attempt) goes on one shared list, `tring:ctl:calls`, and a gateway
+that is not draining and has a free phone slot pulls the oldest. Outbound calls
+in progress count against a gateway's phone limit together with inbound ones,
+since each holds one port of its `fsplug_rtp_min..max` range. A transfer of a
+live call goes to every live gateway's own list, `tring:ctl:gw:<id>`, and the
+gateway holding the call answers; a draining gateway still reads its own list,
+so its calls can be transferred until the last one ends. The gateway runs each
+job through its control handler in-process and pushes the reply to
+`tring:ctl:reply:<job id>`, where the api waits for it: up to 10 s for connect,
+click-to-call and transfer, 3 s for a campaign attempt. With no live gateway
+the api answers 502 at once; with no reply by the deadline it answers 502 and
+takes its job back off the list. A job is never retried or run twice: a
+gateway skips a job with under a second left, and a job it popped but cannot
+take (its last slot just went, or its drain began) goes back to the head of the
+list unrun. A 502 after a timeout means the outcome is unknown, because a
+gateway may have taken the job at the last moment. Without Redis, no connect,
+click-to-call, campaign attempt or transfer reaches a gateway: each answers
+502, and campaign attempts stay queued. Deadlines are checked on the Redis
+clock, and the reply wait needs Redis 6 or newer.
+
+More than one gateway is still not a supported setup: recordings are written
+to a folder the api shares, and each gateway's media and SIP addresses are
+configured by hand. Those are separate work.
 
 Outbound PSTN is originated through the same plug. **Swapping/adding a
 channel** = implementing `room.Plug` in a sibling package; nothing in
@@ -425,6 +448,7 @@ Scale by adding **gateway** instances (horizontal); FS scales vertically.
 | Browser SDK | `sdk/js/` → served at `/sdk/*` |
 | FS dialplan / plug | `freeswitch/conf/dialplan/{public,whatsapp,tring_pull,default}.xml`, `internal/fsplug` |
 | Inbound queue | `internal/inq` (Redis), `internal/freeswitch/inbound_queue.go` (api), `media/signaling/{inbound,missed}.go` (gateway), `internal/gwbeat` |
+| api → gateway control requests (connect, click-to-call, campaign, transfer) | `internal/ctlq` (`ctlq.go` api side, `serve.go` gateway side), `internal/api/handlers_calls.go` (`gatewayPost`), `media/signaling/connect.go` (`ControlHandler`), `media/signaling/inbound.go` (`ReserveCall`) |
 | Agents' presence sockets (held by the api) | `internal/agentsock` (`holder.go`, `register.go`), `internal/rtcrelay` |
 | Rings to agents' sockets (events bus) | `media/signaling/agentbus.go`, `internal/events` (`agentbus.go`, `local.go`) |
 | Ending wrap-ups (save, deadline sweep) | `internal/wrapup` |
