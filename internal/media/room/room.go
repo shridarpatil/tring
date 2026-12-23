@@ -122,10 +122,24 @@ func (r *Room) markConnected(p *Participant) {
 }
 
 // drop moves a connected/joining participant to reconnecting and arms the grace
-// eviction timer. Backs Participant.Drop. No-op if already reconnecting/left.
+// eviction timer. Backs Participant.Drop. No-op if left, or if already
+// reconnecting with the timer running.
+//
+// A reattached slot is reconnecting with NO timer (Reattach stopped it, and the
+// fresh PeerConnection has not connected yet). If that page goes away too, this
+// is the only signal the room gets, so it must start the grace window again:
+// otherwise the slot is held for ever, the agent stays on a call nobody is in,
+// and the other party hears silence.
 func (r *Room) drop(p *Participant) {
 	r.mu.Lock()
-	if p.state == StateLeft || p.state == StateReconnecting {
+	if p.state == StateLeft {
+		r.mu.Unlock()
+		return
+	}
+	if p.state == StateReconnecting {
+		if p.grace == nil {
+			p.grace = r.clock.AfterFunc(r.grace, func() { r.evict(p) })
+		}
 		r.mu.Unlock()
 		return
 	}
