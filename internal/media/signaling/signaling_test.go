@@ -171,6 +171,24 @@ func newServerCfg(t *testing.T, cfg signaling.Config) *httptest.Server {
 	if cfg.Availability == nil {
 		cfg.Availability = availableAgents{}
 	}
+	// /rtc as the api serves it: registers to an agent holder beside the
+	// gateway, joins relayed to it.
+	return signaling.APIFront(t, signaling.New(cfg))
+}
+
+// newGatewayCfg is newServerCfg reached directly, as the api reaches a
+// gateway: for tests of the gateway's own /rtc handshake.
+func newGatewayCfg(t *testing.T, cfg signaling.Config) *httptest.Server {
+	t.Helper()
+	s, err := sfu.New(sfu.Config{})
+	if err != nil {
+		t.Fatalf("new sfu: %v", err)
+	}
+	cfg.SFU = s
+	cfg.JWTSecret = testSecret
+	if cfg.Tokens == nil {
+		cfg.Tokens = newMemTokens()
+	}
 	ts := httptest.NewServer(signaling.New(cfg).Handler())
 	t.Cleanup(ts.Close)
 	return ts
@@ -656,8 +674,7 @@ func TestInboundPhoneCallRingsAgentAndEndsOnHangup(t *testing.T) {
 	}
 	// NumberMask says "not masked": with none the gateway fails closed and masks.
 	sig := signaling.New(signaling.Config{SFU: s, Availability: availableAgents{}, JWTSecret: testSecret, Flows: transferFlows{}, NumberMask: noMask{}})
-	ts := httptest.NewServer(sig.Handler())
-	t.Cleanup(ts.Close)
+	ts := signaling.APIFront(t, sig)
 	fp := newFakePstn()
 	sig.AttachPstn(fp, fakeDIDs{tenant: tenant, flow: "f1"})
 
@@ -703,8 +720,7 @@ func TestInboundPhoneRoomCarriesCarrierCodec(t *testing.T) {
 		t.Fatalf("sfu: %v", err)
 	}
 	sig := signaling.New(signaling.Config{SFU: s, Availability: availableAgents{}, JWTSecret: testSecret, Flows: transferFlows{}, NumberMask: noMask{}})
-	ts := httptest.NewServer(sig.Handler())
-	t.Cleanup(ts.Close)
+	ts := signaling.APIFront(t, sig)
 	fp := newFakePstn()
 	fp.codec = room.PCMA
 	sig.AttachPstn(fp, fakeDIDs{tenant: tenant, flow: "f1"})
@@ -855,8 +871,7 @@ func TestPstnCallWritesCDRHooks(t *testing.T) {
 	}
 	cl := &fakeCallLog{}
 	sig := signaling.New(signaling.Config{SFU: s, Availability: availableAgents{}, JWTSecret: testSecret, Flows: transferFlows{}, Calls: cl, Tokens: newMemTokens()})
-	ts := httptest.NewServer(sig.Handler())
-	t.Cleanup(ts.Close)
+	ts := signaling.APIFront(t, sig)
 	fp := newFakePstn()
 	sig.AttachPstn(fp, fakeDIDs{tenant: tenant, flow: "f1"})
 
@@ -993,8 +1008,7 @@ func TestAbandonedCallStampsJourneyBeforeEnded(t *testing.T) {
 		Calls:     cl,
 		Tokens:    newMemTokens(),
 	})
-	ts := httptest.NewServer(sig.Handler())
-	t.Cleanup(ts.Close)
+	ts := signaling.APIFront(t, sig)
 
 	// alice is online but already on another call → the transfer can't connect, so
 	// the visitor is held in the queue and the IVR walk stays IN PROGRESS.
@@ -1187,8 +1201,7 @@ func TestInboundPhoneCallMasksCallerForAgent(t *testing.T) {
 	}
 	// backend is on 127.0.0.1 (refused by the default SSRF guard) — use its client.
 	sig := signaling.New(signaling.Config{SFU: s, Availability: availableAgents{}, JWTSecret: testSecret, Flows: maskFlows{url: backend.URL}, HTTP: backend.Client()})
-	ts := httptest.NewServer(sig.Handler())
-	t.Cleanup(ts.Close)
+	ts := signaling.APIFront(t, sig)
 	fp := newFakePstn()
 	sig.AttachPstn(fp, fakeDIDs{tenant: tenant, flow: "f1"})
 

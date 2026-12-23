@@ -17,6 +17,7 @@ import (
 	"context"
 	"hash/fnv"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"slices"
 	"sync"
@@ -52,11 +53,25 @@ type Config struct {
 	// agents' sockets for real should always pass a resolver; nil is for a
 	// process without a database (and tests).
 	Availability AvailabilityResolver
-	Logger       *slog.Logger
+	// Directory resolves an agent's user id by SIP username. Every socket
+	// served with a user id is checked against it again every
+	// directoryRecheck (at its own phase), and the agent's sockets are closed,
+	// as a kick closes them, once the user is gone or the SIP username names
+	// someone else: that corrects a kick the bus lost. A failed lookup closes
+	// nothing. nil → never rechecked (tests; a process that holds agents'
+	// sockets for real always passes one).
+	Directory AgentDirectory
+	Logger    *slog.Logger
 }
 
 // AvailabilityResolver reads an agent's available_for_calls by SIP username.
 type AvailabilityResolver = presence.AvailabilityResolver
+
+// AgentDirectory resolves the user id behind an agent's SIP username,
+// uuid.Nil when there is no such user.
+type AgentDirectory interface {
+	AgentID(ctx context.Context, tenantID uuid.UUID, sip string) (uuid.UUID, error)
+}
 
 // store is the presence reads and writes the holder makes (*presence.Store;
 // tests put a failing one here).
@@ -91,6 +106,15 @@ const (
 	// readIdle is how long a presence socket may stay silent: the SDK pings
 	// well within it.
 	readIdle = 90 * time.Second
+	// directoryRecheck is how often each socket's agent is looked up in the
+	// directory again (Config.Directory). The lookup is cache-backed, so this
+	// costs one cache read per socket per interval.
+	directoryRecheck = 60 * time.Second
+	// closeWait bounds how long Close waits for the closed sockets' cleanup
+	// (each clears its online fact and publishes offline, every store call and
+	// publish bounded on its own). Past it Close returns and what is left
+	// lapses with presence.TTL.
+	closeWait = 3 * time.Second
 	// onlineLockStripes is how many locks the agents' online fact writes are
 	// spread over.
 	onlineLockStripes = 64
@@ -110,6 +134,11 @@ type Holder struct {
 	outboxes map[*sock]*outbox  // socket → its ordered delivery queue (outbox.go)
 	closed   bool               // Close ran: no socket registers any more
 
+	// served counts the Serve calls running, so Close can wait for their
+	// cleanup. Added to under mu while !closed only, so every Add happens
+	// before Close's Wait.
+	served sync.WaitGroup
+
 	// onlineLocks order, per agent, the online fact's writes against the
 	// registry state that decides them (onlineLock). Taken before mu, never
 	// under it.
@@ -121,6 +150,9 @@ type Holder struct {
 	// factTimeout, readTimeout and busTimeout are the bounds above (0 → the
 	// constant; tests change them).
 	factTimeout, readTimeout, busTimeout time.Duration
+	// recheckEvery and closeTimeout are directoryRecheck and closeWait (0 →
+	// the constant; tests shorten them).
+	recheckEvery, closeTimeout time.Duration
 	// onlineClearHook, when set, runs on a closing socket just before it
 	// decides whether to clear the online fact (tests only).
 	onlineClearHook func()
@@ -211,7 +243,10 @@ func (h *Holder) owns(c *sock, tenant, sip string) bool {
 
 // Serve runs one presence socket until it closes. nc is an upgraded
 // WebSocket whose register message has already been read; the caller has
-// authenticated the agent.
+// authenticated the agent and checked them against the directory. userID is
+// the user id the agent's token names: the socket is checked against the
+// directory again under it (Config.Directory); "" (a dev token, which names
+// no user) is never rechecked.
 //
 // The socket registers the agent: it becomes the owner of the agent's rings
 // and the older owner, if any, is told it was superseded and stands by. A
@@ -219,7 +254,7 @@ func (h *Holder) owns(c *sock, tenant, sip string) bool {
 // re-registering after a socket drop asks to join behind the current owner,
 // so a tab that merely lost its socket doesn't steal the rings from the tab
 // that has them. With no owner it registers normally.
-func (h *Holder) Serve(nc net.Conn, tenantID uuid.UUID, sip string, standby bool) {
+func (h *Holder) Serve(nc net.Conn, tenantID uuid.UUID, sip, userID string, standby bool) {
 	c := &sock{Conn: NewConn(nc)}
 	tenant := tenantID.String()
 	k := agentKey(tenant, sip)
@@ -229,6 +264,9 @@ func (h *Holder) Serve(nc net.Conn, tenantID uuid.UUID, sip string, standby bool
 		_ = nc.Close()
 		return
 	}
+	h.served.Add(1)
+	// Runs last, after the cleanup below: Close waits on it.
+	defer h.served.Done()
 	prev := h.owners[k]
 	// Its delivery queue first: from the moment it is in the registry, bus
 	// messages for the agent may be handed to it.
@@ -295,6 +333,11 @@ func (h *Holder) Serve(nc net.Conn, tenantID uuid.UUID, sip string, standby bool
 		}
 	}()
 	defer func() { superseded = h.deregister(c, tenant, sip) }()
+	if h.cfg.Directory != nil && userID != "" {
+		stopRecheck := make(chan struct{})
+		defer close(stopRecheck)
+		go h.recheckDirectory(tenantID, sip, userID, stopRecheck)
+	}
 
 	for {
 		_ = c.SetReadDeadline(time.Now().Add(readIdle))
@@ -353,6 +396,46 @@ func (h *Holder) refreshOnline(c *sock, tenant, sip string, stop <-chan struct{}
 			}
 		}
 	}
+}
+
+// recheckDirectory looks the socket's agent up in the directory every
+// recheckEvery until stop closes, and closes the agent's sockets, owner and
+// standbys as a kick does, when the user is gone or the SIP username now
+// names another user: an api kick the bus lost is corrected within one
+// interval. Each socket starts at a random point of the interval, so sockets
+// opened together (every agent reconnecting after an api restart) do not all
+// look up at once. A failed lookup closes nothing; the next one decides.
+func (h *Holder) recheckDirectory(tenantID uuid.UUID, sip, userID string, stop <-chan struct{}) {
+	every := bound(h.recheckEvery, directoryRecheck)
+	t := time.NewTimer(time.Duration(rand.Int64N(int64(every))) + time.Millisecond)
+	defer t.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-t.C:
+		}
+		if h.stillAgent(tenantID, sip, userID) {
+			t.Reset(every)
+			continue
+		}
+		h.log.Info("agent no longer in the directory, closing their sockets", "tenant", tenantID, "sip", sip)
+		h.closeAgent(tenantID.String(), sip)
+		return
+	}
+}
+
+// stillAgent reports whether the directory still has sip as userID's. A
+// failed lookup reports true: only a definite answer closes sockets.
+func (h *Holder) stillAgent(tenantID uuid.UUID, sip, userID string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), lookupTimeout)
+	defer cancel()
+	id, err := h.cfg.Directory.AgentID(ctx, tenantID, sip)
+	if err != nil {
+		h.log.Warn("agent directory recheck failed", "tenant", tenantID, "sip", sip, "err", err)
+		return true
+	}
+	return id != uuid.Nil && id.String() == userID
 }
 
 // deregister takes closed socket c out of the registry and stops its delivery
@@ -445,8 +528,27 @@ func (h *Holder) takeForKick(tenant, sip string) []*sock {
 	return socks
 }
 
-// Close closes every socket this holder has, and refuses new ones. Each
-// owner's cleanup clears its online fact and publishes the agent offline.
+// closeAgent closes the agent's sockets here, the owner first, off the
+// caller's goroutine: each one's read then fails and its cleanup deregisters
+// it, and the owner's marks the agent offline. A no-op when there are none.
+func (h *Holder) closeAgent(tenant, sip string) bool {
+	socks := h.takeForKick(tenant, sip)
+	if len(socks) == 0 {
+		return false
+	}
+	go func() {
+		for _, c := range socks {
+			_ = c.Close()
+		}
+	}()
+	return true
+}
+
+// Close closes every socket this holder has, refuses new ones, and waits for
+// the closed sockets' cleanup: each owner's clears its online fact and
+// publishes the agent offline. The wait is bounded by closeWait, so a stalled
+// store cannot hold up a process exit for long; what is not cleared by then
+// lapses with presence.TTL.
 func (h *Holder) Close() {
 	h.mu.Lock()
 	h.closed = true
@@ -462,5 +564,15 @@ func (h *Holder) Close() {
 	h.mu.Unlock()
 	for _, c := range all {
 		_ = c.Close()
+	}
+	done := make(chan struct{})
+	go func() {
+		h.served.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(bound(h.closeTimeout, closeWait)):
+		h.log.Warn("presence sockets still cleaning up at close; their online facts lapse by themselves")
 	}
 }

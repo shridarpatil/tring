@@ -100,8 +100,7 @@ func twoGateways(t *testing.T, teams gwTeams, wl *wrapCallLog) *gateways {
 		s.router = routing.NewRouter(routing.NewMemQueue(), res, routing.NewMemRR(), store, nil, nil, s.log)
 		s.agentRouter = brain.NewAgentRouter(teams, s.router, s, nil, s.log)
 		wireBus(bus, s)
-		ts := httptest.NewServer(s.Handler())
-		t.Cleanup(ts.Close)
+		ts := apiFront(t, s)
 		return &callHarness{t: t, srv: s, tenant: tenant, url: strings.Replace(ts.URL, "http://", "ws://", 1)}
 	}
 	return &gateways{t: t, a: gateway(gwA), b: gateway(gwB), store: store, res: res, bus: bus, wl: wl}

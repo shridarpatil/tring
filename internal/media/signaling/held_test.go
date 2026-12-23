@@ -51,7 +51,7 @@ func pipeSocket(t *testing.T, s *Server, tenant, sip string) net.Conn {
 	markOnline(s, tenant, sip)
 	serverConn, clientConn := net.Pipe()
 	t.Cleanup(func() { _ = clientConn.Close() })
-	go s.holder.Serve(serverConn, uuid.MustParse(tenant), sip, false)
+	go agentsOf(s).Serve(serverConn, uuid.MustParse(tenant), sip, "", false)
 	if m := readMsg(t, clientConn); m.Type != msgReady {
 		t.Fatalf("%s's first message = %+v, want ready", sip, m)
 	}

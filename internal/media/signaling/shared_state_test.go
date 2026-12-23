@@ -65,7 +65,8 @@ func twoServersOn(t *testing.T, store *presence.Store, avail *countingAvailabili
 		bus := events.NewLocal()
 		t.Cleanup(bus.Close)
 		agents := agentsock.New(agentsock.Config{Presence: store, HolderID: holder, Bus: bus})
-		s := New(Config{SFU: sf, Presence: store, HolderID: holder, Availability: avail, Agents: agents, Bus: bus})
+		s := New(Config{SFU: sf, Presence: store, HolderID: holder, Availability: avail, Bus: bus})
+		setAgents(s, agents)
 		wireBus(bus, s)
 		s.reservations = res
 		s.router = routing.NewRouter(routing.NewMemQueue(), res, routing.NewMemRR(), store, nil, nil, s.log)
@@ -79,7 +80,7 @@ func twoServersOn(t *testing.T, store *presence.Store, avail *countingAvailabili
 // fact for it), and returns what the holder sends on that socket.
 func (e *sharedEnv) agentOnA(sip string) *fakeConn {
 	e.t.Helper()
-	return serveSocket(e.t, e.a.holder, e.tenant, sip)
+	return serveSocket(e.t, agentsOf(e.a), e.tenant, sip)
 }
 
 // ring runs one ring attempt on A the way the router does, and returns the
@@ -358,7 +359,7 @@ func TestSlowStoreDoesNotHoldTheServerLock(t *testing.T) {
 
 	srv, cli := net.Pipe()
 	t.Cleanup(func() { _ = cli.Close() })
-	go e.a.holder.Serve(srv, uuid.MustParse(e.tenant), "bob", false)
+	go agentsOf(e.a).Serve(srv, uuid.MustParse(e.tenant), "bob", "", false)
 	if m := readMsg(t, cli); m.Type != msgReady {
 		t.Fatalf("first message = %+v, want ready", m)
 	}

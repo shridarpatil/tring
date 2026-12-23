@@ -10,7 +10,6 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/shridarpatil/tring/internal/agentsock"
 	"github.com/shridarpatil/tring/internal/cache"
 	"github.com/shridarpatil/tring/internal/events"
 	"github.com/shridarpatil/tring/internal/media/room"
@@ -138,7 +137,6 @@ func TestPresenceReconnectDuringCallStaysOnCall(t *testing.T) {
 		cfg:       Config{Presence: pres, Events: sink, Availability: fakeAvailability{true}},
 		agentLegs: map[room.ParticipantID]agentLeg{},
 		log:       slog.Default(),
-		holder:    agentsock.New(agentsock.Config{Presence: pres, Events: sink, Availability: fakeAvailability{true}}),
 	}
 	testLeg(t, s, room.NewManager(room.Options{}), tenant, "alice") // call leg up before the presence socket returns
 	sink.mu.Lock()

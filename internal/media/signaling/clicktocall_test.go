@@ -37,8 +37,7 @@ func newCallHarness(t *testing.T, results ...connectLeg) *callHarness {
 	t.Helper()
 	h := &callHarness{t: t, tenant: uuid.New(), o: newConnectOriginator(results...), cl: newConnectCallLog()}
 	h.srv = newConnectServer(t, h.o, h.cl)
-	ts := httptest.NewServer(h.srv.Handler())
-	t.Cleanup(ts.Close)
+	ts := apiFront(t, h.srv)
 	h.url = strings.Replace(ts.URL, "http://", "ws://", 1)
 	h.pres = h.dial()
 	h.send(h.pres, msg{Type: msgRegister})

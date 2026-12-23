@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,13 +15,17 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/shridarpatil/tring/internal/agentsock"
 	"github.com/shridarpatil/tring/internal/api"
 	"github.com/shridarpatil/tring/internal/bootstrap"
+	"github.com/shridarpatil/tring/internal/callcdr"
 	"github.com/shridarpatil/tring/internal/campaign"
 	"github.com/shridarpatil/tring/internal/db"
 	"github.com/shridarpatil/tring/internal/events"
+	"github.com/shridarpatil/tring/internal/flowstore"
 	"github.com/shridarpatil/tring/internal/freeswitch"
 	"github.com/shridarpatil/tring/internal/gwbeat"
 	"github.com/shridarpatil/tring/internal/inq"
@@ -40,9 +45,10 @@ type apiRole struct {
 	db           *db.DB
 	campaignDone chan struct{}
 	gwSyncDone   chan struct{}
-	relay        *rtcrelay.Relay // /rtc sockets relayed to the gateways
-	queueDone    chan struct{}   // inbound queue work; nil without Redis
-	soundsDone   chan struct{}   // one-time copy of existing sounds to the database
+	relay        *rtcrelay.Relay   // /rtc: call sockets relayed to the gateways
+	agents       *agentsock.Holder // agents' presence sockets; nil when this api serves none
+	queueDone    chan struct{}     // inbound queue work; nil without Redis
+	soundsDone   chan struct{}     // one-time copy of existing sounds to the database
 }
 
 // openDB migrates, connects and runs first-boot bootstrap: what both the api
@@ -122,12 +128,17 @@ func startAPI(d *deps, o options) (*apiRole, error) {
 		Logger:   logger,
 	})
 
-	// Dashboard live-update bus (shares the same Redis as the gateway).
-	// Best-effort: if Redis is down, the dashboard still serves the connect-time
-	// snapshot, just no live deltas.
+	// Dashboard live-update bus (shares the same Redis as the gateway), and
+	// the subscriber the agents' presence sockets are rung through.
 	a.hub, err = events.NewHub(k.String("redis_addr"), k.String("redis_password"), logger)
 	if err != nil {
 		logger.Warn("redis unavailable, dashboard live stream disabled", "err", err)
+	}
+	// This api serves agents' presence sockets on /rtc, rung over the bus and
+	// decided from the presence store: both Redis, or both in-process.
+	if err := checkRedisBus("api", d.cache != nil, d.pub != nil, a.hub != nil); err != nil {
+		a.close()
+		return nil, err
 	}
 
 	// call.wrapped_up for wrap-ups saved through the REST API; built like the
@@ -136,17 +147,43 @@ func startAPI(d *deps, o options) (*apiRole, error) {
 		WithHTTPClient(safehttp.NewClient(d.outboundAllow, webhook.DeliveryTimeout)).
 		WithCache(d.cache).WithSecrets(d.secrets)
 
-	// /rtc: browsers reach the api, which relays each socket to the gateway
-	// holding its room. Without Redis there are no heartbeats to find one by.
-	if d.rdb == nil && o.apiOnly {
-		logger.Error("redis unavailable: /rtc cannot be relayed to a gateway")
-	}
-	a.relay = rtcrelay.New(rtcrelay.Config{
+	// /rtc: browsers reach the api. An agent's presence socket stays here
+	// (agentsock), every call socket is relayed to the gateway holding its
+	// room. Without Redis there are no heartbeats to find a gateway by, and
+	// an api alone has no gateway to ring its agents either.
+	relayCfg := rtcrelay.Config{
 		JWTSecret: []byte(k.String("jwt_secret")),
 		Locator:   rtcLocator(d.rdb, !o.apiOnly, rtcAdvertise(k.String("gateway_rtc_advertise"), k.String("gateway_addr"), "", nil)),
 		Allow:     gatewayAllow,
 		Logger:    logger,
-	})
+	}
+	if apiHoldsPresence(d.cache != nil, !o.apiOnly) {
+		a.agents, err = newAPIAgents(d, flowstore.New(database).WithCache(d.cache), callcdr.NewAgents(database, d.cache))
+		if err != nil {
+			a.close()
+			return nil, err
+		}
+		relayCfg.Presence = agentsock.NewRegistrar(agentsock.RegistrarConfig{
+			Holder:    a.agents,
+			JWTSecret: []byte(k.String("jwt_secret")),
+			DevTokens: k.Bool("rtc_dev_tokens"),
+			Logger:    logger,
+		})
+		// Rings, cancels and wrap-up forms for the sockets here, the backend's
+		// Away toggles, and the kick of a renamed or deleted agent: on the Hub
+		// with Redis, on the in-process bus the gateway role publishes on
+		// without (a nil one ignores the call). Each handler only enqueues.
+		pushAvailability := agentStatusPush(a.agents)
+		a.hub.On(events.TypeAgentDeliver, a.agents.Deliver)
+		a.hub.On(events.TypeAgentStatus, pushAvailability)
+		a.hub.On(events.TypeAgentKick, a.agents.KickFromBus)
+		d.local.On(events.TypeAgentDeliver, a.agents.Deliver)
+		d.local.On(events.TypeAgentStatus, pushAvailability)
+		d.local.On(events.TypeAgentKick, a.agents.KickFromBus)
+	} else {
+		logger.Error("redis unavailable: /rtc cannot be served (no gateway to relay calls to or ring agents from)")
+	}
+	a.relay = rtcrelay.New(relayCfg)
 
 	apiSrv := api.NewServer(api.Config{
 		DB:                database,
@@ -170,7 +207,7 @@ func startAPI(d *deps, o options) (*apiRole, error) {
 		Cache:             d.cache,
 		Presence:          d.presence,
 		Hub:               a.hub,
-		Events:            d.agentBus(), // agent.kick must reach the gateway's holder without Redis too
+		Events:            d.agentBus(), // agent.kick and agent.status reach this api's own holder without Redis too
 		Webhooks:          notifier,
 		TrustedProxies:    csv(k.String("trusted_proxies")),
 		OutboundAllow:     d.outboundAllow,
@@ -267,6 +304,13 @@ func (a *apiRole) shutdown(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	// First: Shutdown neither waits for nor closes the hijacked /rtc sockets.
+	// The presence sockets close through their normal path, each clearing
+	// its agent's online fact and publishing them offline, bounded by
+	// agentsock's close wait; the SDK reconnects to another api, or to this
+	// one once it is back. Then the relayed call sockets.
+	if a.agents != nil {
+		a.agents.Close()
+	}
 	a.relay.Close()
 	_ = a.srv.Shutdown(ctx)
 	a.close()
@@ -304,7 +348,7 @@ func gatewayCIDRs(v string) ([]netip.Prefix, error) {
 	return allow, nil
 }
 
-// rtcLocator picks where /rtc sockets are relayed. With Redis it follows the
+// rtcLocator picks where /rtc call sockets are relayed. With Redis it follows the
 // gateways' heartbeats, even to this process's own gateway, so one api or
 // many find gateways the same way. Without Redis there are no heartbeats: a
 // process running both roles relays to its own gateway at advertise, and an
@@ -333,13 +377,6 @@ func (l beatLocator) Room(ctx context.Context, room string) (string, error) {
 	return g.RTC, err
 }
 
-func (l beatLocator) Presence(ctx context.Context) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, locateTimeout)
-	defer cancel()
-	g, err := gwbeat.Presence(ctx, l.rdb)
-	return g.RTC, err
-}
-
 // fixedLocator sends every socket to addr, or fails every one with err.
 type fixedLocator struct {
 	addr string
@@ -347,7 +384,41 @@ type fixedLocator struct {
 }
 
 func (l fixedLocator) Room(context.Context, string) (string, error) { return l.addr, l.err }
-func (l fixedLocator) Presence(context.Context) (string, error)     { return l.addr, l.err }
+
+// newAPIAgents builds the api's holder of agents' presence sockets: on the
+// process's presence store, publishing the dashboard's agent.presence on the
+// publisher and declines on the agent bus. Both lookups are required: without
+// the Away lookup an agent's flag is unknown on connect (shown Online, never
+// rung), and without the directory a deleted agent's unexpired token comes
+// back.
+func newAPIAgents(d *deps, availability agentsock.AvailabilityResolver, directory agentsock.AgentDirectory) (*agentsock.Holder, error) {
+	if availability == nil || directory == nil {
+		return nil, errors.New("api: serving agents' presence sockets needs the agent Away lookup and the agent directory")
+	}
+	return agentsock.New(agentsock.Config{
+		Presence:     d.presence,
+		HolderID:     uuid.NewString(), // new on every start: this process clears only its own online facts
+		Events:       d.pub,
+		Bus:          d.agentBus(),
+		Availability: availability,
+		Directory:    directory,
+		Logger:       d.log,
+	}), nil
+}
+
+// agentStatusPush turns the api's agent.status event (a backend Away/Break
+// toggle) into a live push to the agent's presence socket, if it is here.
+func agentStatusPush(h *agentsock.Holder) func(tenant string, data json.RawMessage) {
+	return func(tenant string, data json.RawMessage) {
+		var e struct {
+			Sip       string `json:"sip_username"`
+			Available bool   `json:"available_for_calls"`
+		}
+		if json.Unmarshal(data, &e) == nil && e.Sip != "" {
+			h.PushAvailability(tenant, e.Sip, e.Available)
+		}
+	}
+}
 
 // liveGateways reports the gateways with a current heartbeat (internal/gwbeat),
 // for the queue sweep that returns a dead gateway's calls to the queue.

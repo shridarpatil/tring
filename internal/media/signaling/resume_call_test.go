@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -152,8 +151,7 @@ func TestResumeRefusedWhileCallSocketLive(t *testing.T) {
 func TestNoResumeAfterGrace(t *testing.T) {
 	h := newCallHarness(t)
 	h.srv = newGraceServer(t, 100*time.Millisecond)
-	ts := httptest.NewServer(h.srv.Handler())
-	t.Cleanup(ts.Close)
+	ts := apiFront(t, h.srv)
 	h.url = strings.Replace(ts.URL, "http://", "ws://", 1)
 
 	dropCall(h)

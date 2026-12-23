@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"io"
 	"net"
-	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -82,13 +81,12 @@ func (b *recordingBus) of(typ string) []published {
 	return out
 }
 
-// wireBus registers s's holder's Deliver and s's DeclineFromBus on the bus,
-// as cmd/tring does.
-func wireBus(bus interface {
-	On(string, func(string, json.RawMessage))
-}, s *Server) {
-	bus.On(events.TypeAgentDeliver, s.holder.Deliver)
+// wireBus registers s's DeclineFromBus on the bus, as cmd/tring does, and
+// builds the agent holder beside s, whose Deliver goes on s's bus (the same
+// one).
+func wireBus(bus busSubscriber, s *Server) {
 	bus.On(events.TypeAgentDecline, s.DeclineFromBus)
+	agentsOf(s)
 }
 
 // busServer is a gateway on the given bus (wired) and presence store.
@@ -111,7 +109,7 @@ func busServer(t *testing.T, bus *recordingBus, store *presence.Store, holder st
 func addSocket(t *testing.T, s *Server, tenant, sip string) *fakeConn {
 	t.Helper()
 	markOnline(s, tenant, sip)
-	return serveSocket(t, s.holder, tenant, sip)
+	return serveSocket(t, agentsOf(s), tenant, sip)
 }
 
 // serveSocket runs a presence socket for sip on h over a pipe whose far end
@@ -120,7 +118,7 @@ func serveSocket(t *testing.T, h *agentsock.Holder, tenant, sip string) *fakeCon
 	t.Helper()
 	srv, cli := net.Pipe()
 	f := &fakeConn{}
-	go h.Serve(srv, uuid.MustParse(tenant), sip, false)
+	go h.Serve(srv, uuid.MustParse(tenant), sip, "", false)
 	go func() { _, _ = io.Copy(f, cli) }()
 	t.Cleanup(func() { _ = cli.Close() })
 	deadline := time.Now().Add(2 * time.Second)
@@ -227,8 +225,7 @@ func busHarness(t *testing.T, bus *recordingBus, store *presence.Store) *callHar
 	t.Helper()
 	h := &callHarness{t: t, tenant: uuid.New()}
 	h.srv = busServer(t, bus, store, gwA)
-	ts := httptest.NewServer(h.srv.Handler())
-	t.Cleanup(ts.Close)
+	ts := apiFront(t, h.srv)
 	h.url = strings.Replace(ts.URL, "http://", "ws://", 1)
 	return h
 }
@@ -375,7 +372,7 @@ func TestPublishIsNotUnderTheServerLock(t *testing.T) {
 	registered := make(chan struct{})
 	go func() {
 		defer close(registered)
-		s.holder.Serve(&fakeConn{}, uuid.MustParse(tenant), "bob", false)
+		agentsOf(s).Serve(&fakeConn{}, uuid.MustParse(tenant), "bob", "", false)
 	}()
 	select {
 	case <-registered:
@@ -519,8 +516,7 @@ func TestResumeFactFollowsTheLeg(t *testing.T) {
 		h.srv = New(Config{SFU: sf, JWTSecret: []byte(testControlSecret), Grace: grace, Presence: store, Availability: fakeAvailability{true}})
 		rec := &resumeWrites{Store: store}
 		h.srv.facts = rec
-		ts := httptest.NewServer(h.srv.Handler())
-		t.Cleanup(ts.Close)
+		ts := apiFront(t, h.srv)
 		h.url = strings.Replace(ts.URL, "http://", "ws://", 1)
 		h.pres = h.register("alice")
 		return h, rec
@@ -592,22 +588,6 @@ func TestResumeFactFollowsTheLeg(t *testing.T) {
 	if ops := rec.wait(t, 2); ops[0] != "set:r1" || ops[1] != "clear:r1" {
 		t.Fatalf("resume writes %v, want set then clear on expiry", ops)
 	}
-}
-
-// A holder passed in without the bus it publishes declines on is refused: the
-// in-process bus New would make is not that bus.
-func TestNewRefusesHolderWithoutItsBus(t *testing.T) {
-	t.Parallel()
-	sf, err := sfu.New(sfu.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		if recover() == nil {
-			t.Fatal("New accepted Config.Agents with a nil Bus")
-		}
-	}()
-	New(Config{SFU: sf, Agents: agentsock.New(agentsock.Config{})})
 }
 
 // ringFactBus is a recordingBus that reads the agent's last-ring fact as each

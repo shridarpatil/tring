@@ -54,8 +54,9 @@ func validatePrincipal(raw string, secret []byte) (*principal, error) {
 // checkAgent confirms an agent token still names a current user, and the same
 // one: deleting a user or renaming their SIP username kicks their socket, and
 // this stops the token, still valid for its remaining minutes, from coming
-// back. It runs on every /rtc connect, so it covers both the presence socket
-// and a call join. Returns 0 when allowed, else the HTTP status to refuse with:
+// back. It runs on every /rtc connect here, so it covers every call join (a
+// presence socket is the api's, checked there by agentsock.Registrar).
+// Returns 0 when allowed, else the HTTP status to refuse with:
 // 401 for a missing or different user, 503 when the lookup fails (fail closed;
 // the SDK retries). Visitors and supervisors aren't agents. Dev tokens carry no
 // user, so they skip it.

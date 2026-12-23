@@ -61,10 +61,12 @@ type Config struct {
 
 	// GatewayPublicURL is the browser-reachable base URL of /rtc, returned to
 	// visitors in a guest mint response (ADR-001 M5). The api serves /rtc
-	// itself (RTC) and relays it to the gateways.
+	// itself (RTC): agents' presence sockets stay here, call sockets are
+	// relayed to the gateways.
 	GatewayPublicURL string
-	// RTC serves /rtc: the relay to the gateway holding the socket's room
-	// (internal/rtcrelay). nil = /rtc is not served here (404).
+	// RTC serves /rtc (internal/rtcrelay): a register to this process's
+	// agent presence-socket holder, anything else to the gateway holding the
+	// socket's room. nil = /rtc is not served here (404).
 	RTC http.Handler
 	// GatewayControlURL is where the API reaches the gateway's loopback control
 	// listener (two-number connect, POST /v1/calls/connect).

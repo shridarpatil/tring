@@ -86,7 +86,7 @@ func availServer(t *testing.T, avail AvailabilityResolver) *Server {
 func connectAgent(t *testing.T, s *Server, tenant string) net.Conn {
 	t.Helper()
 	serverConn, clientConn := net.Pipe()
-	go s.holder.Serve(serverConn, uuid.MustParse(tenant), "alice", false)
+	go agentsOf(s).Serve(serverConn, uuid.MustParse(tenant), "alice", "", false)
 	t.Cleanup(func() { _ = clientConn.Close() })
 	if m := readMsg(t, clientConn); m.Type != msgReady {
 		t.Fatalf("first message = %+v, want ready", m)
@@ -168,7 +168,7 @@ func TestPushDuringLookupWins(t *testing.T) {
 
 		// The api writes the cached flag before it pushes.
 		s.cfg.Presence.SetAvailability(context.Background(), tenant, "alice", pushed)
-		go s.holder.PushAvailability(tenant, "alice", pushed)
+		go agentsOf(s).PushAvailability(tenant, "alice", pushed)
 		if m := readMsg(t, client); m.Type != msgAvailability || m.Available == nil || *m.Available != pushed {
 			t.Fatalf("push message = %+v, want availability=%v", m, pushed)
 		}

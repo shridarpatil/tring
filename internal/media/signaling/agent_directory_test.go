@@ -60,7 +60,7 @@ func dialStatus(t *testing.T, serverURL, token string) int {
 func TestRTCRefusesAgentWithNoCurrentUser(t *testing.T) {
 	tenant, alice, newcomer := uuid.New(), uuid.New(), uuid.New()
 	dir := fakeDirectory{users: map[string]uuid.UUID{"alice": alice, "reused": newcomer}}
-	ts := newServerCfg(t, signaling.Config{AgentDirectory: dir})
+	ts := newGatewayCfg(t, signaling.Config{AgentDirectory: dir})
 
 	cases := []struct {
 		name  string
@@ -83,7 +83,7 @@ func TestRTCRefusesAgentWithNoCurrentUser(t *testing.T) {
 // in unchecked.
 func TestRTCAgentLookupFailureFailsClosed(t *testing.T) {
 	tenant, alice := uuid.New(), uuid.New()
-	ts := newServerCfg(t, signaling.Config{AgentDirectory: fakeDirectory{err: errors.New("db down")}})
+	ts := newGatewayCfg(t, signaling.Config{AgentDirectory: fakeDirectory{err: errors.New("db down")}})
 	if got := dialStatus(t, ts.URL, mintAgent(t, tenant, alice, "alice")); got != http.StatusServiceUnavailable {
 		t.Fatalf("status %d, want 503", got)
 	}

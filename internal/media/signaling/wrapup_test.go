@@ -131,8 +131,7 @@ func newWrapHarness(t *testing.T, wl *wrapCallLog, members map[string][]string, 
 		SFU: sf, Originator: h.o, Trunks: trunks, Calls: wl, JWTSecret: []byte(testControlSecret),
 		Presence: pstr, Events: sink, Teams: queueTeams{members: members}, Availability: fakeAvailability{true},
 	})
-	ts := httptest.NewServer(h.srv.Handler())
-	t.Cleanup(ts.Close)
+	ts := apiFront(t, h.srv)
 	h.url = strings.Replace(ts.URL, "http://", "ws://", 1)
 	wh := &wrapHarness{callHarness: h, wl: wl, pstr: pstr, sink: sink}
 	h.pres = wh.online("alice")
@@ -520,7 +519,7 @@ func TestWrapUpEndWhileAwayPublishesOnline(t *testing.T) {
 	h.readUntil(h.pres, msgWrapUp)
 	// The api writes the cached flag (which rings and this read) before it pushes.
 	h.pstr.SetAvailability(context.Background(), h.tenant.String(), "alice", false)
-	go h.srv.holder.PushAvailability(h.tenant.String(), "alice", false)
+	go agentsOf(h.srv).PushAvailability(h.tenant.String(), "alice", false)
 	h.readUntil(h.pres, msgAvailability)
 
 	if !h.srv.endWrapUp(h.tenant.String(), "alice", callID, false) {

@@ -1,17 +1,21 @@
-// Package rtcrelay lets the api serve the /rtc WebSocket by relaying each
-// socket to the gateway process that holds its call room.
+// Package rtcrelay lets the api serve the /rtc WebSocket: an agent's presence
+// socket stays in the api, and every call socket is relayed to the gateway
+// process that holds its call room.
 //
-// The relay is a pipe. It reads exactly one message, the socket's first, to
-// learn where the socket belongs: a supervisor goes to the gateway holding the
-// room pinned in its token, a join to the gateway holding the joined room, and
-// everything else (register included) to a gateway chosen for presence. It
-// replays that message to the gateway and from then on copies bytes both ways
-// without parsing them.
+// The relay reads exactly one message, the socket's first, to learn where the
+// socket belongs: a supervisor goes to the gateway holding the room pinned in
+// its token, a join to the gateway holding the joined room, and a register is
+// handed to the api's own presence handler (Config.Presence). Anything else is
+// answered here with an /rtc error and closed. A relayed socket's first
+// message is replayed to the gateway, and from then on bytes are copied both
+// ways without being parsed.
 //
-// The gateway owns every check: it re-validates the token, looks the agent
-// up, burns single-use tokens, checks invites and refuses while draining. The
-// relay checks only the token's signature, to learn the tenant and to refuse
-// junk before upgrading, and dials only addresses inside gateway_cidrs.
+// For a relayed socket the gateway owns every check: it re-validates the
+// token, looks the agent up, burns single-use tokens, checks invites and
+// refuses while draining. The relay checks only the token's signature, to
+// learn the tenant and to refuse junk before upgrading, and dials only
+// addresses inside gateway_cidrs. A register's checks are the presence
+// handler's.
 package rtcrelay
 
 import (
@@ -32,6 +36,7 @@ import (
 
 	"github.com/gobwas/ws"
 
+	"github.com/shridarpatil/tring/internal/agentsock/wire"
 	"github.com/shridarpatil/tring/internal/authtoken"
 )
 
@@ -52,29 +57,52 @@ const (
 	// through the relay the gateway only sees the api's buffers.
 	writeWait = 30 * time.Second
 	// maxRoomBytes caps the room name the relay looks up: it becomes a Redis
-	// key. A longer name goes to the presence gateway, which answers it.
+	// key. A longer name is refused here.
 	maxRoomBytes = 256
 	// statusTryAgainLater is the WebSocket close code 1013, which gobwas does
 	// not name: the SDK reconnects on it.
 	statusTryAgainLater ws.StatusCode = 1013
 )
 
-// Locator answers which gateway a socket goes to. Addresses are host:port.
+// Locator answers which gateway a call socket goes to. Addresses are
+// host:port.
 type Locator interface {
 	// Room returns the gateway holding room, named as the gateway names it:
 	// "<tenant uuid>/<room>".
 	Room(ctx context.Context, room string) (addr string, err error)
-	// Presence returns the gateway an agent's presence socket (or anything
-	// that is not a join) should go to.
-	Presence(ctx context.Context) (addr string, err error)
 }
+
+// PresenceHandler serves agents' presence sockets in this process.
+type PresenceHandler interface {
+	// ServePresence takes over an upgraded socket whose first frame was a
+	// register. token is the bearer token the request carried.
+	ServePresence(nc net.Conn, r *http.Request, token string, first []byte)
+}
+
+// Reasons the relay answers a socket with itself, as an /rtc error message
+// before closing it.
+const (
+	// ReasonNoPresence: a register reached a relay with no presence handler
+	// (an api without Redis and without a gateway in its process: no gateway
+	// could ring the agent).
+	ReasonNoPresence = "register is not served here"
+	// ReasonUnknownFirst: the first message is neither a join nor a register.
+	ReasonUnknownFirst = "expected join or register"
+	// ReasonNoRoom: a join without a room.
+	ReasonNoRoom = "room required"
+	// ReasonRoomTooLong: a join whose room name is over maxRoomBytes.
+	ReasonRoomTooLong = "room name too long"
+)
 
 // Config is what a Relay needs.
 type Config struct {
 	// JWTSecret verifies the socket's token, as the gateway does.
 	JWTSecret []byte
-	// Locator picks the gateway for each socket.
+	// Locator picks the gateway for each call socket.
 	Locator Locator
+	// Presence serves the sockets whose first message is a register. nil:
+	// a register is answered with an error and closed.
+	Presence PresenceHandler
 	// Allow is gateway_cidrs: the only addresses dialed, checked on the IP
 	// actually connected to so a poisoned locator entry or DNS name cannot
 	// point the relay elsewhere.
@@ -221,6 +249,26 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	_ = browser.SetDeadline(time.Time{})
 
 	kind, room := route(id, first)
+	switch kind {
+	case kindRegister:
+		if r.cfg.Presence == nil {
+			r.refuse(browser, ReasonNoPresence)
+			return
+		}
+		// The presence handler runs the socket from here until it closes; it
+		// stays tracked, so Close closes it too.
+		r.cfg.Presence.ServePresence(browser, req, raw, first)
+		return
+	case kindUnknown:
+		r.refuse(browser, ReasonUnknownFirst)
+		return
+	case kindNoRoom:
+		r.refuse(browser, ReasonNoRoom)
+		return
+	case kindRoomTooLong:
+		r.refuse(browser, ReasonRoomTooLong)
+		return
+	}
 	gw, addr, err := r.connect(req, raw, room, first, browser)
 	if err != nil {
 		r.logFailure(id.tenant, kind, addr, err)
@@ -265,37 +313,58 @@ func (r *Relay) logFailure(tenant, kind, addr string, err error) {
 	}
 }
 
+// Socket kinds, as route names them (and the log lines say).
+const (
+	kindSupervise   = "supervise"
+	kindJoin        = "join"
+	kindRegister    = "register"
+	kindUnknown     = "unknown"
+	kindNoRoom      = "join without room"
+	kindRoomTooLong = "join with long room"
+)
+
 // route names the socket's kind and, for a supervisor or a join, the room
-// whose gateway it goes to (room "" = the presence gateway). A first message
-// the relay can't read goes to presence: the gateway answers it, as today.
+// whose gateway it goes to. A supervisor goes to its token's room whatever it
+// sends: the gateway handles supervisors apart from joins and registers.
 func route(id identity, first []byte) (kind, room string) {
 	if id.supRoom != "" {
-		return "supervise", id.tenant + "/" + id.supRoom
+		return kindSupervise, id.tenant + "/" + id.supRoom
 	}
-	var m struct {
-		Type string `json:"type"`
-		Room string `json:"room"`
+	var m wire.Msg
+	if json.Unmarshal(first, &m) != nil {
+		return kindUnknown, ""
 	}
-	if json.Unmarshal(first, &m) == nil && m.Type == "join" && m.Room != "" && len(m.Room) <= maxRoomBytes {
-		return "join", id.tenant + "/" + m.Room
+	switch m.Type {
+	case wire.MsgRegister:
+		return kindRegister, ""
+	case wire.MsgJoin:
+		switch {
+		case m.Room == "":
+			return kindNoRoom, ""
+		case len(m.Room) > maxRoomBytes:
+			return kindRoomTooLong, ""
+		}
+		return kindJoin, id.tenant + "/" + m.Room
 	}
-	return "register", ""
+	return kindUnknown, ""
 }
 
-// connect finds the gateway, dials it, forwards anything its handshake left
-// buffered to the browser and replays the first message. It returns the
-// gateway connection, tracked for Close, and the address dialed (also on
-// error, once known, for the log line).
+// refuse answers the browser with an /rtc error message; the caller closes
+// the socket.
+func (r *Relay) refuse(browser net.Conn, reason string) {
+	b, _ := json.Marshal(wire.Msg{Type: wire.MsgError, Reason: reason}) // plain fields can't fail
+	_ = browser.SetWriteDeadline(time.Now().Add(closeWait))
+	_ = ws.WriteFrame(browser, ws.NewTextFrame(b))
+}
+
+// connect finds the gateway holding room, dials it, forwards anything its
+// handshake left buffered to the browser and replays the first message. It
+// returns the gateway connection, tracked for Close, and the address dialed
+// (also on error, once known, for the log line).
 func (r *Relay) connect(req *http.Request, token, room string, first []byte, browser net.Conn) (net.Conn, string, error) {
 	ctx, cancel := context.WithTimeout(req.Context(), dialTimeout)
 	defer cancel()
-	var addr string
-	var err error
-	if room != "" {
-		addr, err = r.cfg.Locator.Room(ctx, room)
-	} else {
-		addr, err = r.cfg.Locator.Presence(ctx)
-	}
+	addr, err := r.cfg.Locator.Room(ctx, room)
 	if err != nil {
 		return nil, "", fmt.Errorf("%w: %w", errNoGateway, err)
 	}

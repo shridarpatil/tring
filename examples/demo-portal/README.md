@@ -53,7 +53,7 @@ cd examples/demo-portal
 pip install -r requirements.txt
 
 export TRING_API_BASE=http://localhost:8085      # Tring REST API
-export TRING_GATEWAY_URL=http://localhost:8087   # media gateway (browser-reachable)
+export TRING_GATEWAY_URL=http://localhost:8085   # /rtc base: the api (browser-reachable)
 export TRING_API_KEY=tk_live_xxxxxxxxxxxx         # tenant API key (all flows)
 export TRING_FLOW_ID='your-flow-uuid'             # IVR flow visitors land in
 export TRING_AGENT_ID='your-agent-uuid'           # optional; else the first agent

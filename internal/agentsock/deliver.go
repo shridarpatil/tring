@@ -109,14 +109,7 @@ func (h *Holder) KickFromBus(tenant string, data json.RawMessage) {
 		h.log.Warn("agent bus: dropped a malformed kick", "tenant", tenant)
 		return
 	}
-	socks := h.takeForKick(tenant, k.SIP)
-	if len(socks) == 0 {
-		return
-	}
-	go func() {
-		for _, c := range socks {
-			_ = c.Close()
-		}
+	if h.closeAgent(tenant, k.SIP) {
 		h.log.Info("agent kicked", "tenant", tenant, "sip", k.SIP)
-	}()
+	}
 }

@@ -13,7 +13,6 @@ import (
 	"github.com/gobwas/ws/wsutil"
 	"github.com/google/uuid"
 
-	"github.com/shridarpatil/tring/internal/agentsock"
 	"github.com/shridarpatil/tring/internal/events"
 	"github.com/shridarpatil/tring/internal/media/room"
 	"github.com/shridarpatil/tring/internal/presence"
@@ -109,8 +108,6 @@ func newFactsEnv(t *testing.T) *factsEnv {
 		agentLegs: map[room.ParticipantID]agentLeg{},
 		log:       slog.Default(),
 		facts:     rec,
-		holder: agentsock.New(agentsock.Config{Presence: store, HolderID: factsHolder, Bus: bus,
-			Availability: fakeAvailability{true}}),
 	}
 	wireBus(bus, s)
 	return &factsEnv{t: t, s: s, store: store, rec: rec, wl: wl, rooms: room.NewManager(room.Options{}), tenant: uuid.NewString()}
@@ -146,7 +143,7 @@ func (e *factsEnv) register() *presenceSocket {
 	e.t.Helper()
 	srv, cli := net.Pipe()
 	ps := &presenceSocket{cli: cli, msgs: make(chan msg, 32), done: make(chan struct{})}
-	go func() { e.s.holder.Serve(srv, uuid.MustParse(e.tenant), "alice", false); close(ps.done) }()
+	go func() { agentsOf(e.s).Serve(srv, uuid.MustParse(e.tenant), "alice", "", false); close(ps.done) }()
 	e.t.Cleanup(func() { _ = cli.Close() })
 	go func() {
 		for {

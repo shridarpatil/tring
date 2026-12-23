@@ -109,20 +109,13 @@ type Config struct {
 	Events events.Sink
 	// Bus carries messages for agents' presence sockets (agent.deliver) and
 	// their declines (agent.decline) between the gateway running a call and the
-	// process holding the agent's socket (*events.Publisher with Redis, an
-	// *events.Local without). Whoever builds it registers the holder's Deliver
-	// and DeclineFromBus on its subscriber. Kept apart from Events, the
+	// api holding the agent's socket (*events.Publisher with Redis, an
+	// *events.Local shared with the api role without). Whoever builds it
+	// registers DeclineFromBus on its subscriber. Kept apart from Events, the
 	// dashboard feed: these are per-agent /rtc payloads, not dashboard events.
-	// nil: New uses an in-process bus wired to this server and its holder, as
-	// a lone gateway without Redis does.
+	// nil: New uses an in-process bus with DeclineFromBus registered, which
+	// reaches no presence socket (tests).
 	Bus events.Sink
-	// Agents holds the agents' presence sockets a `register` on /rtc opens
-	// (internal/agentsock), on the same Presence store and Bus. nil: New
-	// builds one from this config. A holder passed in must be built on this
-	// Config's Bus: New refuses (panics on) a holder given with a nil Bus,
-	// because the in-process bus New would make is not the one the holder
-	// publishes declines on.
-	Agents *agentsock.Holder
 	// Supervisors records supervisor session audit (internal/callcdr implements
 	// it). nil → no audit. Best-effort.
 	Supervisors SupervisorLog
@@ -148,8 +141,8 @@ type Config struct {
 	Availability AvailabilityResolver
 	// AgentDirectory resolves an agent's user id by SIP username
 	// (internal/callcdr implements it). Every agent token on /rtc is checked
-	// against it, so a deleted or renamed agent's unexpired token can't
-	// reconnect or join a call. nil (no DB) → not checked.
+	// against it, so a deleted or renamed agent's unexpired token can't join
+	// a call. nil (no DB) → not checked.
 	AgentDirectory AgentDirectory
 	// NumberMask reports whether an agent sees client numbers masked
 	// (tenants.mask_numbers_*; internal/flowstore implements it). nil → never
@@ -307,10 +300,6 @@ type Server struct {
 	clears       map[pendingClear]time.Time                           // fact clears that failed → when the fact lapses by itself; refreshFacts retries them (agents.go)
 	pulled       pulls                                                // queued calls pulled, awaiting their INVITE (inbound.go)
 
-	// holder holds the agents' presence sockets (cfg.Agents, or the one New
-	// built): a `register` on /rtc is served there.
-	holder *agentsock.Holder
-
 	draining  atomic.Bool  // shutting down: no new calls (drain.go)
 	portCalls atomic.Int64 // phone/connect calls in progress (drain.go)
 
@@ -392,27 +381,12 @@ func New(cfg Config) *Server {
 		wrapUps:      make(map[string]*wrapUp),
 	}
 	// Rings, cancels and wrap-up forms reach an agent's socket only through
-	// the bus, also when the socket is on this gateway. A server given none
-	// (a gateway without Redis, tests) gets an in-process one of its own,
-	// wired to this server and its holder.
-	var local *events.Local
+	// the bus: the sockets are the api's. A server given none (tests) gets an
+	// in-process one of its own, with its declines wired.
 	if cfg.Bus == nil {
-		local = events.NewLocal()
-		s.cfg.Bus = local
-	}
-	if cfg.Agents != nil && local != nil {
-		panic("signaling: Config.Agents needs the Config.Bus it was built on")
-	}
-	s.holder = cfg.Agents
-	if s.holder == nil {
-		s.holder = agentsock.New(agentsock.Config{
-			Presence: cfg.Presence, HolderID: cfg.HolderID, Events: cfg.Events,
-			Bus: s.cfg.Bus, Availability: cfg.Availability, Logger: cfg.Logger,
-		})
-	}
-	if local != nil {
-		local.On(events.TypeAgentDeliver, s.holder.Deliver)
+		local := events.NewLocal()
 		local.On(events.TypeAgentDecline, s.DeclineFromBus)
+		s.cfg.Bus = local
 	}
 	// Build the shared routing engine from Redis-backed backends when a cache is
 	// wired (so the queue/reservations/depth line up with the FreeSWITCH plane on
@@ -459,6 +433,9 @@ func (s *Server) Handler() http.Handler {
 	return cors(mux)
 }
 
+// reasonRegisterOnAPI answers a `register` that reached a gateway.
+const reasonRegisterOnAPI = "register is served by the api"
+
 // handleWS authenticates the agent token, upgrades the socket, performs the
 // join handshake, and runs the per-connection read loop until close.
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
@@ -484,8 +461,8 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 	c := newConn(netConn)
 
-	// First message decides the socket's role: `register` = an available agent
-	// (presence, can be rung into a call); `join` = a call participant. Bound
+	// First message decides the socket's role: `join` = a call participant;
+	// `register` (an agent's presence socket) is the api's and refused. Bound
 	// the wait so an authenticated-but-silent socket can't pin this goroutine;
 	// each role's read loop sets its own deadline from here on.
 	_ = netConn.SetReadDeadline(time.Now().Add(s.joinTimeout))
@@ -501,14 +478,11 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if first.Type == msgRegister {
-		if princ.isVisitor {
-			_ = c.send(msg{Type: msgError, Reason: "visitor token cannot register as agent"})
-			_ = netConn.Close()
-			return
-		}
-		// The holder runs the socket from here: it is a presence socket,
-		// never a call participant.
-		s.holder.Serve(netConn, princ.tenant, princ.sip, first.Standby)
+		// Agents' presence sockets are the api's (internal/agentsock): a
+		// gateway can restart or be added without dropping idle agents. An
+		// old api relaying a register here gets this, and the SDK retries.
+		_ = c.send(msg{Type: msgError, Reason: reasonRegisterOnAPI})
+		_ = netConn.Close()
 		return
 	}
 	if first.Type != msgJoin {

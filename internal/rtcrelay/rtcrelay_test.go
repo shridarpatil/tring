@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -176,33 +177,31 @@ func echoUntilEOF(eof chan<- struct{}) func([]byte, net.Conn) {
 }
 
 type fakeLocator struct {
-	mu           sync.Mutex
-	roomAddr     string
-	roomErr      error
-	presenceAddr string
-	presenceErr  error
-	rooms        []string
-	presences    int
+	mu       sync.Mutex
+	roomAddr string
+	roomErr  error
+	// byRoom overrides roomAddr for one room; "" fails that room's lookup.
+	byRoom map[string]string
+	rooms  []string
 }
 
 func (l *fakeLocator) Room(_ context.Context, room string) (string, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.rooms = append(l.rooms, room)
+	if addr, ok := l.byRoom[room]; ok {
+		if addr == "" {
+			return "", errors.New("room not held")
+		}
+		return addr, nil
+	}
 	return l.roomAddr, l.roomErr
 }
 
-func (l *fakeLocator) Presence(context.Context) (string, error) {
+func (l *fakeLocator) calls() []string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.presences++
-	return l.presenceAddr, l.presenceErr
-}
-
-func (l *fakeLocator) calls() ([]string, int) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return append([]string(nil), l.rooms...), l.presences
+	return append([]string(nil), l.rooms...)
 }
 
 // startRelay serves a relay over HTTP; zero cfg fields get the test defaults.
@@ -302,7 +301,7 @@ func readClose(t *testing.T, c net.Conn, wait time.Duration) ws.StatusCode {
 
 func TestRefusesBadToken(t *testing.T) {
 	gw := fakeGateway(t, nil)
-	loc := &fakeLocator{roomAddr: gw.addr, presenceAddr: gw.addr}
+	loc := &fakeLocator{roomAddr: gw.addr}
 	_, u := startRelay(t, Config{Locator: loc})
 	httpURL := "http" + strings.TrimPrefix(u, "ws")
 
@@ -336,8 +335,8 @@ func TestRefusesBadToken(t *testing.T) {
 	if n := gw.conns.Load(); n != 0 {
 		t.Errorf("gateway saw %d connections, want 0", n)
 	}
-	if rooms, pres := loc.calls(); len(rooms) != 0 || pres != 0 {
-		t.Errorf("locator called: rooms=%v presence=%d", rooms, pres)
+	if rooms := loc.calls(); len(rooms) != 0 {
+		t.Errorf("locator called: rooms=%v", rooms)
 	}
 }
 
@@ -353,8 +352,8 @@ func TestJoinIsRelayedToTheRoomsGateway(t *testing.T) {
 	send(t, c, first)
 	req := gw.request(t)
 
-	if rooms, pres := loc.calls(); len(rooms) != 1 || rooms[0] != testTenant+"/r1" || pres != 0 {
-		t.Fatalf("locator calls: rooms=%v presence=%d", rooms, pres)
+	if rooms := loc.calls(); len(rooms) != 1 || rooms[0] != testTenant+"/r1" {
+		t.Fatalf("locator calls: rooms=%v", rooms)
 	}
 	if string(req.first) != first {
 		t.Errorf("gateway first message %q, want %q", req.first, first)
@@ -387,20 +386,6 @@ func TestJoinIsRelayedToTheRoomsGateway(t *testing.T) {
 	}
 }
 
-func TestRegisterGoesToPresenceGateway(t *testing.T) {
-	gw := fakeGateway(t, nil)
-	loc := &fakeLocator{presenceAddr: gw.addr, roomErr: errors.New("no room lookups expected")}
-	_, u := startRelay(t, Config{Locator: loc})
-	c := dialBrowser(t, u, mintAgent(t, testSecret), false)
-	send(t, c, `{"type":"register"}`)
-	if req := gw.request(t); string(req.first) != `{"type":"register"}` {
-		t.Errorf("gateway first message %q", req.first)
-	}
-	if rooms, pres := loc.calls(); len(rooms) != 0 || pres != 1 {
-		t.Errorf("locator calls: rooms=%v presence=%d", rooms, pres)
-	}
-}
-
 func TestSupervisorUsesTheTokensRoom(t *testing.T) {
 	gw := fakeGateway(t, nil)
 	loc := &fakeLocator{roomAddr: gw.addr}
@@ -408,24 +393,8 @@ func TestSupervisorUsesTheTokensRoom(t *testing.T) {
 	c := dialBrowser(t, u, mintSupervisor(t, "pinned"), false)
 	send(t, c, `{"type":"join","room":"elsewhere"}`)
 	gw.request(t)
-	if rooms, pres := loc.calls(); len(rooms) != 1 || rooms[0] != testTenant+"/pinned" || pres != 0 {
-		t.Errorf("locator calls: rooms=%v presence=%d", rooms, pres)
-	}
-}
-
-func TestUnknownFirstMessageGoesToPresenceGateway(t *testing.T) {
-	for _, first := range []string{`{"type":"hello"}`, `{"type":"join","room":""}`, `not json`} {
-		gw := fakeGateway(t, nil)
-		loc := &fakeLocator{presenceAddr: gw.addr}
-		_, u := startRelay(t, Config{Locator: loc})
-		c := dialBrowser(t, u, mintVisitor(t), false)
-		send(t, c, first)
-		if req := gw.request(t); string(req.first) != first {
-			t.Errorf("gateway first message %q, want %q", req.first, first)
-		}
-		if rooms, pres := loc.calls(); len(rooms) != 0 || pres != 1 {
-			t.Errorf("%q: locator calls rooms=%v presence=%d", first, rooms, pres)
-		}
+	if rooms := loc.calls(); len(rooms) != 1 || rooms[0] != testTenant+"/pinned" {
+		t.Errorf("locator calls: rooms=%v", rooms)
 	}
 }
 
@@ -449,10 +418,10 @@ func TestGatewayWritesBeforeFirstReply(t *testing.T) {
 	hello := `{"type":"hello-from-gateway"}`
 	eof := make(chan struct{})
 	gw := newGateway(t, []byte(hello), echoUntilEOF(eof))
-	loc := &fakeLocator{presenceAddr: gw.addr}
+	loc := &fakeLocator{roomAddr: gw.addr}
 	_, u := startRelay(t, Config{Locator: loc})
 	c := dialBrowser(t, u, mintAgent(t, testSecret), false)
-	send(t, c, `{"type":"register"}`)
+	send(t, c, `{"type":"join","room":"r1"}`)
 	if got := recv(t, c); got != hello {
 		t.Fatalf("browser got %q, want the gateway's early message", got)
 	}
@@ -495,10 +464,10 @@ func TestLargeMessagesPassThrough(t *testing.T) {
 
 func TestGatewayClosingClosesBrowser(t *testing.T) {
 	gw := fakeGateway(t, func([]byte, net.Conn) {}) // returns at once: the gateway hangs up
-	loc := &fakeLocator{presenceAddr: gw.addr}
+	loc := &fakeLocator{roomAddr: gw.addr}
 	_, u := startRelay(t, Config{Locator: loc})
 	c := dialBrowser(t, u, mintAgent(t, testSecret), false)
-	send(t, c, `{"type":"register"}`)
+	send(t, c, `{"type":"join","room":"r1"}`)
 	gw.request(t)
 	readClose(t, c, time.Second)
 }
@@ -506,10 +475,10 @@ func TestGatewayClosingClosesBrowser(t *testing.T) {
 func TestBrowserClosingClosesGateway(t *testing.T) {
 	eof := make(chan struct{})
 	gw := fakeGateway(t, echoUntilEOF(eof))
-	loc := &fakeLocator{presenceAddr: gw.addr}
+	loc := &fakeLocator{roomAddr: gw.addr}
 	_, u := startRelay(t, Config{Locator: loc})
 	c := dialBrowser(t, u, mintAgent(t, testSecret), false)
-	send(t, c, `{"type":"register"}`)
+	send(t, c, `{"type":"join","room":"r1"}`)
 	gw.request(t)
 	c.Close()
 	select {
@@ -520,10 +489,10 @@ func TestBrowserClosingClosesGateway(t *testing.T) {
 }
 
 func TestNoGateway(t *testing.T) {
-	loc := &fakeLocator{presenceErr: errors.New("no gateway announced")}
+	loc := &fakeLocator{roomErr: errors.New("no gateway announced")}
 	_, u := startRelay(t, Config{Locator: loc})
 	c := dialBrowser(t, u, mintAgent(t, testSecret), false)
-	send(t, c, `{"type":"register"}`)
+	send(t, c, `{"type":"join","room":"r1"}`)
 	if code := readClose(t, c, 2*time.Second); code != 1013 {
 		t.Errorf("close code %d, want 1013", code)
 	}
@@ -537,10 +506,10 @@ func TestGatewayRefusesHandshake(t *testing.T) {
 	}))
 	t.Cleanup(refuser.Close)
 	var buf syncBuffer
-	loc := &fakeLocator{presenceAddr: refuser.Listener.Addr().String()}
+	loc := &fakeLocator{roomAddr: refuser.Listener.Addr().String()}
 	_, u := startRelay(t, Config{Locator: loc, Logger: slog.New(slog.NewTextHandler(&buf, nil))})
 	c := dialBrowser(t, u, mintAgent(t, testSecret), false)
-	send(t, c, `{"type":"register"}`)
+	send(t, c, `{"type":"join","room":"r1"}`)
 	if code := readClose(t, c, 2*time.Second); code != 1013 {
 		t.Errorf("close code %d, want 1013", code)
 	}
@@ -582,16 +551,16 @@ func TestFailureLogsSayWhich(t *testing.T) {
 		allow []netip.Prefix
 		want  string
 	}{
-		"no gateway":        {loc: &fakeLocator{presenceErr: errors.New("none announced")}, want: "rtc relay: no gateway"},
-		"unreachable":       {loc: &fakeLocator{presenceAddr: closedPort}, want: "rtc relay: gateway unreachable"},
-		"outside cidrs":     {loc: &fakeLocator{presenceAddr: gw.addr}, allow: []netip.Prefix{netip.MustParsePrefix("10.255.0.0/16")}, want: "rtc relay: gateway address refused"},
-		"malformed address": {loc: &fakeLocator{presenceAddr: gw.addr + "/x"}, want: "rtc relay: gateway address refused"},
+		"no gateway":        {loc: &fakeLocator{roomErr: errors.New("none announced")}, want: "rtc relay: no gateway"},
+		"unreachable":       {loc: &fakeLocator{roomAddr: closedPort}, want: "rtc relay: gateway unreachable"},
+		"outside cidrs":     {loc: &fakeLocator{roomAddr: gw.addr}, allow: []netip.Prefix{netip.MustParsePrefix("10.255.0.0/16")}, want: "rtc relay: gateway address refused"},
+		"malformed address": {loc: &fakeLocator{roomAddr: gw.addr + "/x"}, want: "rtc relay: gateway address refused"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var buf syncBuffer
 			_, u := startRelay(t, Config{Locator: tc.loc, Allow: tc.allow, Logger: slog.New(slog.NewTextHandler(&buf, nil))})
 			c := dialBrowser(t, u, mintAgent(t, testSecret), false)
-			send(t, c, `{"type":"register"}`)
+			send(t, c, `{"type":"join","room":"r1"}`)
 			readClose(t, c, 2*time.Second)
 			out := awaitLog(t, &buf, tc.want)
 			if !strings.Contains(out, "level=WARN") {
@@ -617,10 +586,10 @@ func TestMalformedAddressIsNotDialed(t *testing.T) {
 		"127.0.0.1:http",
 		gw.addr[:strings.LastIndex(gw.addr, ":")],
 	} {
-		loc := &fakeLocator{presenceAddr: addr}
+		loc := &fakeLocator{roomAddr: addr}
 		_, u := startRelay(t, Config{Locator: loc})
 		c := dialBrowser(t, u, mintAgent(t, testSecret), false)
-		send(t, c, `{"type":"register"}`)
+		send(t, c, `{"type":"join","room":"r1"}`)
 		if code := readClose(t, c, 2*time.Second); code != 1013 {
 			t.Errorf("%q: close code %d, want 1013", addr, code)
 		}
@@ -654,23 +623,6 @@ func TestValidAddr(t *testing.T) {
 	}
 }
 
-// A room name that would be an oversized Redis key is never looked up: the
-// socket goes to the presence gateway, which answers it as it does today.
-func TestLongRoomNameGoesToPresence(t *testing.T) {
-	gw := fakeGateway(t, nil)
-	loc := &fakeLocator{presenceAddr: gw.addr, roomAddr: gw.addr}
-	_, u := startRelay(t, Config{Locator: loc})
-	c := dialBrowser(t, u, mintAgent(t, testSecret), false)
-	first := `{"type":"join","room":"` + strings.Repeat("r", 300) + `"}`
-	send(t, c, first)
-	if req := gw.request(t); string(req.first) != first {
-		t.Errorf("gateway first message %q", req.first)
-	}
-	if rooms, pres := loc.calls(); len(rooms) != 0 || pres != 1 {
-		t.Errorf("locator calls: rooms=%d presence=%d, want 0 and 1", len(rooms), pres)
-	}
-}
-
 // A browser that keeps its socket open but stops reading is cut after the
 // write deadline, so it cannot pin the pair (and the gateway's writes) forever.
 func TestStalledBrowserIsCut(t *testing.T) {
@@ -687,13 +639,13 @@ func TestStalledBrowserIsCut(t *testing.T) {
 			}
 		}
 	})
-	loc := &fakeLocator{presenceAddr: gw.addr}
+	loc := &fakeLocator{roomAddr: gw.addr}
 	r := New(Config{JWTSecret: testSecret, Locator: loc, Allow: []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")}})
 	r.writeWait = 200 * time.Millisecond
 	srv := httptest.NewServer(r)
 	t.Cleanup(func() { r.Close(); srv.Close() })
 	c := dialBrowser(t, "ws://"+srv.Listener.Addr().String()+"/rtc", mintAgent(t, testSecret), false)
-	send(t, c, `{"type":"register"}`)
+	send(t, c, `{"type":"join","room":"r1"}`)
 	gw.request(t)
 	// The browser now never reads.
 
@@ -725,10 +677,10 @@ func (r *Relay) tracked() int {
 
 func TestAddressOutsideAllowIsRefused(t *testing.T) {
 	gw := fakeGateway(t, nil)
-	loc := &fakeLocator{presenceAddr: gw.addr}
+	loc := &fakeLocator{roomAddr: gw.addr}
 	_, u := startRelay(t, Config{Locator: loc, Allow: []netip.Prefix{netip.MustParsePrefix("10.255.0.0/16")}})
 	c := dialBrowser(t, u, mintAgent(t, testSecret), false)
-	send(t, c, `{"type":"register"}`)
+	send(t, c, `{"type":"join","room":"r1"}`)
 	if code := readClose(t, c, 2*time.Second); code != 1013 {
 		t.Errorf("close code %d, want 1013", code)
 	}
@@ -740,35 +692,35 @@ func TestAddressOutsideAllowIsRefused(t *testing.T) {
 func TestFirstMessageTooLargeOrLate(t *testing.T) {
 	t.Run("too large", func(t *testing.T) {
 		gw := fakeGateway(t, nil)
-		loc := &fakeLocator{presenceAddr: gw.addr, roomAddr: gw.addr}
+		loc := &fakeLocator{roomAddr: gw.addr}
 		_, u := startRelay(t, Config{Locator: loc})
 		c := dialBrowser(t, u, mintAgent(t, testSecret), false)
 		_ = wsutil.WriteClientText(c, bytes.Repeat([]byte("x"), 17*1024))
 		readClose(t, c, 2*time.Second)
-		if rooms, pres := loc.calls(); len(rooms) != 0 || pres != 0 || gw.conns.Load() != 0 {
-			t.Errorf("relayed an oversized first message: rooms=%v presence=%d", rooms, pres)
+		if rooms := loc.calls(); len(rooms) != 0 || gw.conns.Load() != 0 {
+			t.Errorf("relayed an oversized first message: rooms=%v", rooms)
 		}
 	})
 	t.Run("fragmented", func(t *testing.T) {
-		loc := &fakeLocator{presenceAddr: "127.0.0.1:1"}
+		loc := &fakeLocator{roomAddr: "127.0.0.1:1"}
 		_, u := startRelay(t, Config{Locator: loc})
 		c := dialBrowser(t, u, mintAgent(t, testSecret), false)
 		_ = ws.WriteFrame(c, ws.MaskFrame(ws.NewFrame(ws.OpText, false, []byte(`{"type":`))))
-		_ = ws.WriteFrame(c, ws.MaskFrame(ws.NewFrame(ws.OpContinuation, true, []byte(`"register"}`))))
+		_ = ws.WriteFrame(c, ws.MaskFrame(ws.NewFrame(ws.OpContinuation, true, []byte(`"join","room":"r1"}`))))
 		readClose(t, c, 2*time.Second)
-		if _, pres := loc.calls(); pres != 0 {
+		if rooms := loc.calls(); len(rooms) != 0 {
 			t.Error("relayed a fragmented first message")
 		}
 	})
 	t.Run("late", func(t *testing.T) {
-		loc := &fakeLocator{presenceAddr: "127.0.0.1:1"}
+		loc := &fakeLocator{roomAddr: "127.0.0.1:1"}
 		r := New(Config{JWTSecret: testSecret, Locator: loc, Allow: []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")}})
 		r.firstWait = 200 * time.Millisecond
 		srv := httptest.NewServer(r)
 		t.Cleanup(func() { r.Close(); srv.Close() })
 		c := dialBrowser(t, "ws://"+srv.Listener.Addr().String()+"/rtc", mintAgent(t, testSecret), false)
 		readClose(t, c, 2*time.Second)
-		if _, pres := loc.calls(); pres != 0 {
+		if rooms := loc.calls(); len(rooms) != 0 {
 			t.Error("relayed a socket that never sent a first message")
 		}
 	})
@@ -780,13 +732,13 @@ func TestFirstMessageTooLargeOrLate(t *testing.T) {
 func TestNoDeadlineAfterFirstMessage(t *testing.T) {
 	eof := make(chan struct{})
 	gw := fakeGateway(t, echoUntilEOF(eof))
-	loc := &fakeLocator{presenceAddr: gw.addr}
+	loc := &fakeLocator{roomAddr: gw.addr}
 	r := New(Config{JWTSecret: testSecret, Locator: loc, Allow: []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")}})
 	r.firstWait = 100 * time.Millisecond
 	srv := httptest.NewServer(r)
 	t.Cleanup(func() { r.Close(); srv.Close() })
 	c := dialBrowser(t, "ws://"+srv.Listener.Addr().String()+"/rtc", mintAgent(t, testSecret), false)
-	send(t, c, `{"type":"register"}`)
+	send(t, c, `{"type":"join","room":"r1"}`)
 	gw.request(t)
 	time.Sleep(300 * time.Millisecond)
 	send(t, c, "still here")
@@ -798,11 +750,11 @@ func TestNoDeadlineAfterFirstMessage(t *testing.T) {
 func TestCloseClosesRelayedSockets(t *testing.T) {
 	eofA, eofB := make(chan struct{}), make(chan struct{})
 	gwA, gwB := fakeGateway(t, echoUntilEOF(eofA)), fakeGateway(t, echoUntilEOF(eofB))
-	locA := &fakeLocator{presenceAddr: gwA.addr, roomAddr: gwB.addr}
+	locA := &fakeLocator{roomAddr: gwB.addr, byRoom: map[string]string{testTenant + "/ra": gwA.addr}}
 	r, u := startRelay(t, Config{Locator: locA})
 
 	a := dialBrowser(t, u, mintAgent(t, testSecret), false)
-	send(t, a, `{"type":"register"}`)
+	send(t, a, `{"type":"join","room":"ra"}`)
 	gwA.request(t)
 	b := dialBrowser(t, u, mintAgent(t, testSecret), false)
 	send(t, b, `{"type":"join","room":"r1"}`)
@@ -849,13 +801,13 @@ func TestNothingLogsTheToken(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	eof := make(chan struct{})
 	gw := fakeGateway(t, echoUntilEOF(eof))
-	loc := &fakeLocator{presenceAddr: gw.addr, roomErr: errors.New("room not held")}
+	loc := &fakeLocator{roomAddr: gw.addr, byRoom: map[string]string{testTenant + "/r1": ""}}
 	r, u := startRelay(t, Config{Locator: loc, Logger: log})
 	tok := mintAgent(t, testSecret)
 
 	// A relayed session, ended by the browser.
 	c := dialBrowser(t, u, tok, true)
-	send(t, c, `{"type":"register"}`)
+	send(t, c, `{"type":"join","room":"held"}`)
 	gw.request(t)
 	c.Close()
 	<-eof
@@ -886,7 +838,7 @@ func TestNoGoroutineLeft(t *testing.T) {
 			}
 		}
 	})
-	loc := &fakeLocator{presenceAddr: gw.addr}
+	loc := &fakeLocator{roomAddr: gw.addr}
 	_, u := startRelay(t, Config{Locator: loc})
 	tok := mintAgent(t, testSecret)
 
@@ -895,7 +847,7 @@ func TestNoGoroutineLeft(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	send(t, warm, `{"type":"register"}`)
+	send(t, warm, `{"type":"join","room":"r1"}`)
 	gw.request(t)
 	warm.Close()
 	time.Sleep(100 * time.Millisecond)
@@ -906,7 +858,7 @@ func TestNoGoroutineLeft(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		send(t, c, `{"type":"register"}`)
+		send(t, c, `{"type":"join","room":"r1"}`)
 		gw.request(t)
 		if i%2 == 0 {
 			c.Close()
@@ -939,5 +891,155 @@ func TestClientIP(t *testing.T) {
 		if got := clientIP(remote); got != want {
 			t.Errorf("clientIP(%q) = %q, want %q", remote, got, want)
 		}
+	}
+}
+
+// fakePresence records the sockets handed to it and answers each with ready,
+// then holds it until the browser leaves.
+type fakePresence struct {
+	mu     sync.Mutex
+	got    []string // the first message of each socket
+	tokens []string
+}
+
+func (p *fakePresence) ServePresence(nc net.Conn, _ *http.Request, token string, first []byte) {
+	p.mu.Lock()
+	p.got = append(p.got, string(first))
+	p.tokens = append(p.tokens, token)
+	p.mu.Unlock()
+	_ = wsutil.WriteServerText(nc, []byte(`{"type":"ready"}`))
+	for {
+		if _, err := wsutil.ReadClientText(nc); err != nil {
+			return
+		}
+	}
+}
+
+func (p *fakePresence) firsts() ([]string, []string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.got...), append([]string(nil), p.tokens...)
+}
+
+// errorReason reads the relay's answer to a socket it does not serve: one
+// /rtc error message, then the close.
+func errorReason(t *testing.T, c net.Conn) string {
+	t.Helper()
+	m := recv(t, c)
+	var e struct{ Type, Reason string }
+	if err := json.Unmarshal([]byte(m), &e); err != nil || e.Type != "error" {
+		t.Fatalf("got %q, want an error message", m)
+	}
+	readClose(t, c, 2*time.Second)
+	return e.Reason
+}
+
+// A register is served by this process's presence handler: no gateway is
+// looked up or dialled.
+func TestRegisterIsServedLocally(t *testing.T) {
+	gw := fakeGateway(t, nil)
+	loc := &fakeLocator{roomAddr: gw.addr}
+	pres := &fakePresence{}
+	_, u := startRelay(t, Config{Locator: loc, Presence: pres})
+	tok := mintAgent(t, testSecret)
+	c := dialBrowser(t, u, tok, true)
+	first := `{"type":"register","standby":true}`
+	send(t, c, first)
+	if got := recv(t, c); got != `{"type":"ready"}` {
+		t.Fatalf("browser got %q, want the presence handler's ready", got)
+	}
+	firsts, tokens := pres.firsts()
+	if len(firsts) != 1 || firsts[0] != first || tokens[0] != tok {
+		t.Fatalf("presence handler got %q (token match %v)", firsts, len(tokens) == 1 && tokens[0] == tok)
+	}
+	if rooms := loc.calls(); len(rooms) != 0 || gw.conns.Load() != 0 {
+		t.Fatalf("a register reached a gateway: rooms=%v conns=%d", rooms, gw.conns.Load())
+	}
+}
+
+// With no presence handler, a register is refused with an error and closed,
+// never relayed.
+func TestRegisterRefusedWithoutHandler(t *testing.T) {
+	gw := fakeGateway(t, nil)
+	loc := &fakeLocator{roomAddr: gw.addr}
+	_, u := startRelay(t, Config{Locator: loc})
+	c := dialBrowser(t, u, mintAgent(t, testSecret), false)
+	send(t, c, `{"type":"register"}`)
+	if got := errorReason(t, c); got != ReasonNoPresence {
+		t.Fatalf("reason %q, want %q", got, ReasonNoPresence)
+	}
+	if rooms := loc.calls(); len(rooms) != 0 || gw.conns.Load() != 0 {
+		t.Fatalf("a register reached a gateway: rooms=%v conns=%d", rooms, gw.conns.Load())
+	}
+}
+
+// A first message that is neither a join nor a register, or a join the relay
+// cannot route, is answered here; no gateway or presence handler sees it.
+func TestGarbageFirstMessageAnsweredLocally(t *testing.T) {
+	gw := fakeGateway(t, nil)
+	loc := &fakeLocator{roomAddr: gw.addr}
+	pres := &fakePresence{}
+	_, u := startRelay(t, Config{Locator: loc, Presence: pres})
+	for first, want := range map[string]string{
+		`{"type":"hello"}`:          ReasonUnknownFirst,
+		`not json`:                  ReasonUnknownFirst,
+		`{"type":"decline"}`:        ReasonUnknownFirst,
+		`{"type":"join","room":""}`: ReasonNoRoom,
+		`{"type":"join","room":"` + strings.Repeat("r", 300) + `"}`: ReasonRoomTooLong,
+	} {
+		c := dialBrowser(t, u, mintVisitor(t), false)
+		send(t, c, first)
+		if got := errorReason(t, c); got != want {
+			t.Errorf("%.40q: reason %q, want %q", first, got, want)
+		}
+	}
+	if rooms := loc.calls(); len(rooms) != 0 || gw.conns.Load() != 0 {
+		t.Fatalf("relayed: rooms=%v conns=%d", rooms, gw.conns.Load())
+	}
+	if firsts, _ := pres.firsts(); len(firsts) != 0 {
+		t.Fatalf("presence handler got %q", firsts)
+	}
+}
+
+// A join still goes to its room's gateway when the relay serves presence.
+func TestJoinStillRelayed(t *testing.T) {
+	eof := make(chan struct{})
+	gw := fakeGateway(t, echoUntilEOF(eof))
+	loc := &fakeLocator{roomAddr: gw.addr}
+	pres := &fakePresence{}
+	_, u := startRelay(t, Config{Locator: loc, Presence: pres})
+	c := dialBrowser(t, u, mintAgent(t, testSecret), false)
+	first := `{"type":"join","room":"r1"}`
+	send(t, c, first)
+	if req := gw.request(t); string(req.first) != first {
+		t.Fatalf("gateway first message %q, want %q", req.first, first)
+	}
+	send(t, c, "ping")
+	if got := recv(t, c); got != "ping" {
+		t.Fatalf("echo %q", got)
+	}
+	if rooms := loc.calls(); len(rooms) != 1 || rooms[0] != testTenant+"/r1" {
+		t.Fatalf("locator calls: %v", rooms)
+	}
+	if firsts, _ := pres.firsts(); len(firsts) != 0 {
+		t.Fatalf("presence handler got %q", firsts)
+	}
+}
+
+// A supervisor goes to its token's room even when it sends register: the
+// gateway handles supervisors on their own.
+func TestSupervisorRegisterGoesToItsRoom(t *testing.T) {
+	gw := fakeGateway(t, nil)
+	loc := &fakeLocator{roomAddr: gw.addr}
+	pres := &fakePresence{}
+	_, u := startRelay(t, Config{Locator: loc, Presence: pres})
+	c := dialBrowser(t, u, mintSupervisor(t, "pinned"), false)
+	send(t, c, `{"type":"register"}`)
+	gw.request(t)
+	if rooms := loc.calls(); len(rooms) != 1 || rooms[0] != testTenant+"/pinned" {
+		t.Fatalf("locator calls: %v", rooms)
+	}
+	if firsts, _ := pres.firsts(); len(firsts) != 0 {
+		t.Fatalf("presence handler got %q", firsts)
 	}
 }

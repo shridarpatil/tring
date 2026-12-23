@@ -284,9 +284,15 @@ type client struct {
 // open runs a presence socket for sip, as a register on /rtc does.
 func (e *env) open(sip string, standby bool) *client {
 	e.t.Helper()
+	return e.openAs(sip, "", standby)
+}
+
+// openAs is open for a token naming user userID.
+func (e *env) openAs(sip, userID string, standby bool) *client {
+	e.t.Helper()
 	srv, cli := net.Pipe()
 	c := &client{t: e.t, cli: cli, done: make(chan struct{})}
-	go func() { e.h.Serve(srv, e.tenant, sip, standby); close(c.done) }()
+	go func() { e.h.Serve(srv, e.tenant, sip, userID, standby); close(c.done) }()
 	go func() {
 		for {
 			data, err := wsutil.ReadServerText(cli)
@@ -845,7 +851,7 @@ func TestKickClosesAStalledSocket(t *testing.T) {
 	e := newEnv(t)
 	sc := &stuckConn{closed: make(chan struct{})}
 	done := make(chan struct{})
-	go func() { e.h.Serve(sc, e.tenant, "alice", false); close(done) }()
+	go func() { e.h.Serve(sc, e.tenant, "alice", "", false); close(done) }()
 	deadline := time.Now().Add(2 * time.Second)
 	for e.owner("alice") == nil {
 		if time.Now().After(deadline) {
@@ -891,7 +897,7 @@ func TestKickClosesTheOwnerFirst(t *testing.T) {
 	owner.wait(wire.MsgReady)
 	sc := &slowCloseConn{release: make(chan struct{}), closed: make(chan struct{})}
 	standbyDone := make(chan struct{})
-	go func() { e.h.Serve(sc, e.tenant, "alice", true); close(standbyDone) }()
+	go func() { e.h.Serve(sc, e.tenant, "alice", "", true); close(standbyDone) }()
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		e.h.mu.Lock()

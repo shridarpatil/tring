@@ -145,7 +145,9 @@ services:
   # port on loopback (TRING_GATEWAY_CONTROL_URL).
   #
   # Browsers open /rtc on the app (TRING_GATEWAY_PUBLIC_URL = the app's URL),
-  # which relays each socket to the gateway holding the call:
+  # which holds agents' presence sockets itself (a gateway restart leaves idle
+  # agents connected) and relays each call socket to the gateway holding the
+  # call:
   #   TRING_GATEWAY_CIDRS          addresses the app relays (and sends calls) to
   #   TRING_GATEWAY_RTC_ADVERTISE  where the gateway says its /rtc is; unset,
   #                                it works it out: here 127.0.0.1:8087, both
