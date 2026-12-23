@@ -38,6 +38,14 @@ func (noFlowDIDs) ResolveDID(context.Context, string) (uuid.UUID, string, error)
 
 func pullQueue(t *testing.T) *inq.Queue {
 	t.Helper()
+	return inq.New(testRedis(t))
+}
+
+// testRedis returns a client on the signaling tests' Redis DB (13), flushed
+// before and after the test. Tests sharing it must not run in parallel with
+// each other.
+func testRedis(t *testing.T) *redis.Client {
+	t.Helper()
 	addr := os.Getenv("TRING_TEST_REDIS")
 	if addr == "" {
 		t.Skip("TRING_TEST_REDIS not set")
@@ -49,7 +57,7 @@ func pullQueue(t *testing.T) *inq.Queue {
 	}
 	rdb.FlushDB(ctx)
 	t.Cleanup(func() { rdb.FlushDB(ctx); rdb.Close() })
-	return inq.New(rdb)
+	return rdb
 }
 
 func parkedCall(id string) inq.Call {

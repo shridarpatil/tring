@@ -32,6 +32,7 @@ import (
 	"github.com/shridarpatil/tring/internal/audiostore"
 	"github.com/shridarpatil/tring/internal/callcdr"
 	"github.com/shridarpatil/tring/internal/campaign"
+	"github.com/shridarpatil/tring/internal/ctlq"
 	"github.com/shridarpatil/tring/internal/db"
 	"github.com/shridarpatil/tring/internal/events"
 	"github.com/shridarpatil/tring/internal/flowstore"
@@ -309,10 +310,14 @@ func startGateway(d *deps) (*gatewayRole, error) {
 	}
 
 	// The heartbeat tells the api this gateway is alive; the queue loops pull
-	// parked calls and write the records of calls that ended before pickup.
-	// All three run until shutdown: a draining gateway pulls nothing new but
-	// still beats and still records missed calls. The presence refresh too: it
-	// keeps the agents on draining calls busy.
+	// parked calls and write the records of calls that ended before pickup;
+	// the control queues bring the api's requests (new calls from the shared
+	// list, transfers from this gateway's own). All run until shutdown, which
+	// comes after the drain: a draining gateway pulls nothing new (CanTakeCall
+	// is false) but still beats, still records missed calls and still serves
+	// its own control list, so its remaining calls can be transferred until
+	// the last one ends. The presence refresh too: it keeps the agents on
+	// draining calls busy.
 	qctx, stopQueue := context.WithCancel(context.Background())
 	g.stopQueue = stopQueue
 	g.queueDone.Go(func() { sig.RunPresenceRefresh(qctx) })
@@ -323,6 +328,10 @@ func startGateway(d *deps) (*gatewayRole, error) {
 				return gwbeat.Info{ID: gatewayID, Calls: calls, Max: phoneMax, Draining: draining, RTC: rtcAddr}
 			}, sig.HeldRooms)
 		})
+		g.queueDone.Go(func() {
+			ctlq.Serve(qctx, d.rdb, gatewayID, sig.ControlHandler(), sig.CanTakeCall, logger)
+		})
+		logger.Info("control queues: pulling", "gateway", gatewayID)
 	}
 	if inbound != nil {
 		g.queueDone.Go(func() { sig.RunInbound(qctx) })

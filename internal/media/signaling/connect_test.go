@@ -16,7 +16,9 @@ import (
 	"github.com/pion/rtp"
 
 	"github.com/shridarpatil/tring/internal/authtoken"
+	"github.com/shridarpatil/tring/internal/ctlq"
 	"github.com/shridarpatil/tring/internal/dial"
+	"github.com/shridarpatil/tring/internal/gwbeat"
 	"github.com/shridarpatil/tring/internal/ivr"
 	"github.com/shridarpatil/tring/internal/media/room"
 	"github.com/shridarpatil/tring/internal/media/sfu"
@@ -465,5 +467,58 @@ func TestConnectFollowsDialRules(t *testing.T) {
 	}
 	if _, err := srv.Connect(context.Background(), uuid.New(), "050-123-4567", "9812345678"); !errors.Is(err, errDialInvalidNumber) {
 		t.Errorf("a foreign number without its country code: err = %v, want errDialInvalidNumber", err)
+	}
+}
+
+// TestControlThroughQueue runs the control handler behind ctlq.Serve, as the
+// gateway does, and checks the api side gets the handler's own answers.
+func TestControlThroughQueue(t *testing.T) {
+	t.Parallel()
+	rdb := testRedis(t)
+	s := newConnectServer(t, newConnectOriginator(), newConnectCallLog())
+	h := s.ControlHandler()
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Go(func() { ctlq.Serve(ctx, rdb, "gw-queue", h, s.CanTakeCall, s.log) })
+	wg.Go(func() {
+		gwbeat.Run(ctx, rdb, func() gwbeat.Info {
+			calls, draining := s.Load()
+			return gwbeat.Info{ID: "gw-queue", Calls: calls, Draining: draining}
+		}, s.HeldRooms)
+	})
+	t.Cleanup(func() { cancel(); wg.Wait() })
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		live, _ := gwbeat.Live(context.Background(), rdb)
+		if len(live) == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("gateway never listed")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	tok := controlToken(t, authtoken.AudControl, uuid.New(), time.Minute)
+	c := ctlq.NewClient(rdb)
+	rctx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer rcancel()
+
+	rep, err := c.All(rctx, "/control/transfer", tok, []byte(`{"room":"no-such-room","sip":"agent1","to_sip":"agent2"}`))
+	if err != nil || rep.Status != http.StatusNotFound {
+		t.Fatalf("transfer: %+v, %v; want 404", rep, err)
+	}
+
+	bad := `{"agent_number":"1","client_number":"9812345678"}` // not a phone number
+	req := httptest.NewRequest(http.MethodPost, "/control/connect", strings.NewReader(bad))
+	req.Header.Set("Authorization", "Bearer "+tok)
+	direct := httptest.NewRecorder()
+	h.ServeHTTP(direct, req)
+	if direct.Code < 400 || direct.Code >= 500 {
+		t.Fatalf("direct connect status %d, want 4xx", direct.Code)
+	}
+	rep, err = c.Any(rctx, "/control/connect", tok, []byte(bad))
+	if err != nil || rep.Status != direct.Code {
+		t.Fatalf("connect: %+v, %v; want %d", rep, err, direct.Code)
 	}
 }
