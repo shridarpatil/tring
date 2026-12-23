@@ -59,13 +59,20 @@ func beat(t *testing.T, rdb *redis.Client, info gwbeat.Info) {
 	t.Fatalf("gateway %s never listed", info.ID)
 }
 
-// serve runs Serve until the test ends, and waits for it to return so a
-// leftover gateway can't take the next test's jobs.
+// serve runs Serve until the test ends with a gateway that has room while
+// canTake says so (and never drains).
 func serve(t *testing.T, rdb *redis.Client, id string, h http.Handler, canTake func() bool) {
+	t.Helper()
+	serveWith(t, rdb, id, h, func() (func(), bool) { return func() {}, canTake() }, nil)
+}
+
+// serveWith runs Serve with take and open until the test ends, and waits for
+// it to return so a leftover gateway can't take the next test's jobs.
+func serveWith(t *testing.T, rdb *redis.Client, id string, h http.Handler, take func() (func(), bool), open func() bool) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { Serve(ctx, rdb, id, h, canTake, quietLog()); close(done) }()
+	go func() { Serve(ctx, rdb, id, h, take, open, quietLog()); close(done) }()
 	t.Cleanup(func() { cancel(); <-done })
 }
 
@@ -209,9 +216,10 @@ func TestLateReplyExpires(t *testing.T) {
 	returned := make(chan struct{})
 	serve(t, rdb, "gw-a", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer close(returned)
-		time.Sleep(600 * time.Millisecond)
+		time.Sleep(1600 * time.Millisecond)
 	}), yes)
-	_, err := NewClient(rdb).Any(ctxFor(t, 200*time.Millisecond), "/control/call", "tok", []byte(`{}`))
+	// Over minLeft, so the gateway starts it; the handler outlasts it.
+	_, err := NewClient(rdb).Any(ctxFor(t, 1300*time.Millisecond), "/control/call", "tok", []byte(`{}`))
 	if !errors.Is(err, ErrNoReply) {
 		t.Fatalf("err = %v, want ErrNoReply", err)
 	}
@@ -280,11 +288,11 @@ func TestAllSilentGatewayButAnswerFound(t *testing.T) {
 	beat(t, rdb, gwbeat.Info{ID: "gw-b"})
 	serve(t, rdb, "gw-b", answer(http.StatusAccepted, `{}`), yes)
 	start := time.Now()
-	rep, err := NewClient(rdb).All(ctxFor(t, 400*time.Millisecond), "/control/transfer", "tok", []byte(`{}`))
+	rep, err := NewClient(rdb).All(ctxFor(t, 1300*time.Millisecond), "/control/transfer", "tok", []byte(`{}`))
 	if err != nil || rep.Status != http.StatusAccepted {
 		t.Fatalf("reply = %+v, %v; want 202", rep, err)
 	}
-	if el := time.Since(start); el < 350*time.Millisecond {
+	if el := time.Since(start); el < 1250*time.Millisecond {
 		t.Fatalf("All returned after %v, before the deadline: it did not wait for the silent gateway", el)
 	}
 	if n, _ := rdb.LLen(context.Background(), GatewayKey("gw-a")).Result(); n != 0 {
@@ -297,7 +305,7 @@ func TestAllSilentGatewayNoAnswer(t *testing.T) {
 	beat(t, rdb, gwbeat.Info{ID: "gw-a"})
 	beat(t, rdb, gwbeat.Info{ID: "gw-b"})
 	serve(t, rdb, "gw-b", answer(http.StatusNotFound, `{}`), yes)
-	_, err := NewClient(rdb).All(ctxFor(t, 400*time.Millisecond), "/control/transfer", "tok", []byte(`{}`))
+	_, err := NewClient(rdb).All(ctxFor(t, 1300*time.Millisecond), "/control/transfer", "tok", []byte(`{}`))
 	if !errors.Is(err, ErrNoReply) {
 		t.Fatalf("err = %v, want ErrNoReply", err)
 	}
@@ -327,5 +335,169 @@ func TestGatewayQueueExpires(t *testing.T) {
 	}
 	if err := <-done; !errors.Is(err, ErrNoReply) {
 		t.Fatalf("err = %v, want ErrNoReply", err)
+	}
+}
+
+// faultHook makes a client's Redis calls fail on cue.
+type faultHook struct {
+	failBlpop   atomic.Int32 // fail this many reply waits, as a dropped connection would
+	loseExec    atomic.Int32 // run this many pushes, then report an error as if the answer was lost
+	refuseKey   string       // fail, unsent, any push to this key
+	failedPops  atomic.Int32
+	refusedPush atomic.Int32
+}
+
+func (h *faultHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (h *faultHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if cmd.Name() == "blpop" && h.failBlpop.Add(-1) >= 0 {
+			h.failedPops.Add(1)
+			err := errors.New("test: connection reset")
+			cmd.SetErr(err)
+			return err
+		}
+		return next(ctx, cmd)
+	}
+}
+
+func (h *faultHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		push := false // only pushes: the connection's own setup runs as a pipeline too
+		for _, c := range cmds {
+			if c.Name() != "rpush" {
+				continue
+			}
+			push = true
+			if a := c.Args(); h.refuseKey != "" && len(a) > 1 && a[1] == h.refuseKey {
+				h.refusedPush.Add(1)
+				err := errors.New("test: push refused")
+				for _, c := range cmds {
+					c.SetErr(err)
+				}
+				return err
+			}
+		}
+		err := next(ctx, cmds)
+		if push && err == nil && h.loseExec.Add(-1) >= 0 {
+			err = errors.New("test: EXEC answer lost")
+			for _, c := range cmds {
+				c.SetErr(err)
+			}
+		}
+		return err
+	}
+}
+
+// faultyClient is an api-side client on rdb's Redis with h installed.
+func faultyClient(t *testing.T, rdb *redis.Client, h *faultHook) *Client {
+	o := *rdb.Options()
+	f := redis.NewClient(&o)
+	f.AddHook(h)
+	t.Cleanup(func() { f.Close() })
+	return NewClient(f)
+}
+
+// A push whose EXEC landed but whose answer was lost is an error to the
+// caller, so the job must not stay queued for a gateway to run.
+func TestPushErrorLeavesNoJob(t *testing.T) {
+	rdb := testRedis(t)
+	beat(t, rdb, gwbeat.Info{ID: "gw-a"})
+	h := &faultHook{}
+	h.loseExec.Store(1)
+	_, err := faultyClient(t, rdb, h).Any(ctxFor(t, 2*time.Second), "/control/call", "tok", []byte(`{}`))
+	if err == nil || errors.Is(err, ErrNoReply) {
+		t.Fatalf("err = %v, want the push error", err)
+	}
+	if n, _ := rdb.LLen(context.Background(), CallsKey).Result(); n != 0 {
+		t.Fatalf("LLEN %s = %d, want 0: a job the caller was told failed is still queued", CallsKey, n)
+	}
+}
+
+// A Redis error while waiting (a dropped connection) is not the end of the
+// wait: once Redis answers again the reply is still collected.
+func TestWaitSurvivesDroppedConnection(t *testing.T) {
+	rdb := testRedis(t)
+	beat(t, rdb, gwbeat.Info{ID: "gw-a"})
+	serve(t, rdb, "gw-a", answer(http.StatusCreated, `{"call_id":"x"}`), yes)
+	h := &faultHook{}
+	h.failBlpop.Store(2)
+	rep, err := faultyClient(t, rdb, h).Any(ctxFor(t, 3*time.Second), "/control/call", "tok", []byte(`{}`))
+	if err != nil || rep.Status != http.StatusCreated {
+		t.Fatalf("reply = %+v, %v; want 201 after the connection came back", rep, err)
+	}
+	if h.failedPops.Load() != 2 {
+		t.Fatalf("failed waits = %d, want 2", h.failedPops.Load())
+	}
+}
+
+// A context already past its deadline queues nothing.
+func TestPastDeadlineQueuesNothing(t *testing.T) {
+	rdb := testRedis(t)
+	beat(t, rdb, gwbeat.Info{ID: "gw-a"})
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	c := NewClient(rdb)
+	if _, err := c.Any(ctx, "/control/call", "tok", []byte(`{}`)); !errors.Is(err, ErrNoReply) {
+		t.Fatalf("Any err = %v, want ErrNoReply", err)
+	}
+	if _, err := c.All(ctx, "/control/transfer", "tok", []byte(`{}`)); !errors.Is(err, ErrNoReply) {
+		t.Fatalf("All err = %v, want ErrNoReply", err)
+	}
+	if keys, _ := rdb.Keys(context.Background(), "tring:ctl:*").Result(); len(keys) != 0 {
+		t.Fatalf("queued %v for a request already out of time", keys)
+	}
+}
+
+func TestAllLowestNonNotFoundWins(t *testing.T) {
+	rdb := testRedis(t)
+	beat(t, rdb, gwbeat.Info{ID: "gw-a"})
+	beat(t, rdb, gwbeat.Info{ID: "gw-b"})
+	serve(t, rdb, "gw-a", answer(http.StatusConflict, `{"error":"busy"}`), yes)
+	serve(t, rdb, "gw-b", answer(http.StatusAccepted, `{}`), yes)
+	rep, err := NewClient(rdb).All(ctxFor(t, 5*time.Second), "/control/transfer", "tok", []byte(`{}`))
+	if err != nil || rep.Status != http.StatusAccepted {
+		t.Fatalf("reply = %+v, %v; want 202 (the lower of 409 and 202)", rep, err)
+	}
+}
+
+// A reply with no real status is no answer: with the other gateway at 404,
+// the outcome is unknown.
+func TestAllStatusZeroIsSilent(t *testing.T) {
+	rdb := testRedis(t)
+	ctx := context.Background()
+	beat(t, rdb, gwbeat.Info{ID: "gw-a"})
+	beat(t, rdb, gwbeat.Info{ID: "gw-b"})
+	serve(t, rdb, "gw-b", answer(http.StatusNotFound, `{}`), yes)
+	go func() { // gw-a, by hand: answers with status 0
+		res, err := rdb.BLPop(ctx, 3*time.Second, GatewayKey("gw-a")).Result()
+		if err != nil {
+			return
+		}
+		var j Job
+		_ = json.Unmarshal([]byte(res[1]), &j)
+		raw, _ := json.Marshal(Reply{Status: 0})
+		rdb.RPush(ctx, replyKey(j.ID), raw)
+	}()
+	_, err := NewClient(rdb).All(ctxFor(t, 3*time.Second), "/control/transfer", "tok", []byte(`{}`))
+	if !errors.Is(err, ErrNoReply) {
+		t.Fatalf("err = %v, want ErrNoReply", err)
+	}
+}
+
+// A gateway whose job could not be queued counts as silent.
+func TestAllPushErrorIsSilent(t *testing.T) {
+	rdb := testRedis(t)
+	beat(t, rdb, gwbeat.Info{ID: "gw-a"})
+	beat(t, rdb, gwbeat.Info{ID: "gw-b"})
+	serve(t, rdb, "gw-a", answer(http.StatusAccepted, `{}`), yes)
+	serve(t, rdb, "gw-b", answer(http.StatusNotFound, `{}`), yes)
+	h := &faultHook{refuseKey: GatewayKey("gw-a")}
+	_, err := faultyClient(t, rdb, h).All(ctxFor(t, 3*time.Second), "/control/transfer", "tok", []byte(`{}`))
+	if !errors.Is(err, ErrNoReply) {
+		t.Fatalf("err = %v, want ErrNoReply", err)
+	}
+	if h.refusedPush.Load() != 1 {
+		t.Fatalf("refused pushes = %d, want 1", h.refusedPush.Load())
 	}
 }

@@ -2,20 +2,26 @@
 // the api needs no gateway address and any number of gateways can serve them.
 //
 // There are two kinds of queue. A request that starts a new call (connect,
-// call, campaign) goes on one shared list, tring:ctl:calls; a gateway with
-// room pulls it, the same way gateways pull inbound calls (internal/inq), so
-// load spreads by capacity with no picker. A request about something a
-// gateway may already hold (a transfer) goes to every live gateway's own list,
-// tring:ctl:gw:<id>, which that gateway reads whether or not it has room. A
-// gateway runs each job through its control HTTP handler in-process and
-// pushes the reply to tring:ctl:reply:<job id>, where the api waits for it.
+// call, campaign) goes on one shared list, tring:ctl:calls; a gateway pulls it
+// only after reserving a phone slot for it, the same way gateways pull inbound
+// calls (internal/inq), so load spreads by capacity with no picker. A request
+// about something a gateway may already hold (a transfer) goes to every live
+// gateway's own list, tring:ctl:gw:<id>, which that gateway reads whether or
+// not it has room. A gateway runs each job through its control HTTP handler
+// in-process and pushes the reply to tring:ctl:reply:<job id>, where the api
+// waits for it.
 //
 // A job is never requeued or retried, by either side. A new-call job is a
 // customer about to be dialled: running it twice dials them twice, and
 // running it after the api gave up dials them after the CRM was told the call
 // failed. So a job the api stops waiting for is taken back off the list, a
-// gateway drops a job whose deadline has passed without replying, and a job
-// that fails (bad request, panicking handler) gets its error as the reply.
+// gateway drops a job that is past or close to its deadline without replying,
+// and a job that fails (bad request, panicking handler) gets its error as the
+// reply. The one job that goes back on a list is one that never ran: a
+// gateway whose drain began while its pop was blocked puts the job it was
+// handed back at the head of the shared list, unrun and unchanged (so the
+// api's LREM still finds it), for a gateway that still takes calls. Nothing
+// about it has happened yet, so it cannot be dialled twice.
 //
 // Every job carries its deadline as a Redis-clock time (Unix ms), and the
 // gateway checks it against the Redis clock too: the api and the gateways may
@@ -23,16 +29,21 @@
 // api reads TIME once per request and a gateway once per job.
 //
 // The race this leaves. When the api gives up it removes its job with LREM,
-// but a gateway may have popped the job a moment before: the job then runs,
-// within its deadline, after the api has answered "no reply" (a 502). The
-// gateway's check against the Redis-clock deadline closes most of that
-// window: a job popped after the deadline is dropped, and a job popped before
-// it runs with a request context that ends at the deadline, so a handler that
-// honours its context gives up when the api does. What is left is a handler
-// that has already committed the call (sent the dial) before the deadline and
-// whose reply lands after it: at most the time a single dial takes to start,
-// and only for a request that was already about to time out. Callers treat
-// ErrNoReply as "outcome unknown", not "not dialled".
+// but a gateway may have popped the job a moment before: the job then runs
+// after the api has answered "no reply" (a 502). Two things close most of
+// that window. A gateway starts a job only with at least a second left on the
+// Redis clock (minLeft), so a job popped in the api's last second is dropped
+// unrun. And a job it starts runs with a request context that ends at the
+// deadline, so the handler's own steps (the call record, the claim) fail once
+// the api has given up, and the call is never placed. What is left is a
+// handler that places its call in the last moment before the deadline, within
+// about one Redis round trip of it (the api's deadline and the Redis-clock one
+// are matched at the TIME read), whose reply then lands after the api stopped
+// waiting. Callers treat ErrNoReply as "outcome unknown", not "not dialled".
+//
+// It needs Redis 6 or newer: the api's wait uses BLPOP with a fractional
+// timeout. And a client whose read timeout is at least a second (waitChunk):
+// the app's clients come from cache.Options, which keeps go-redis's 3 s.
 //
 // Like internal/inq and internal/gwbeat this assumes a single Redis node, not
 // Redis Cluster: the client reads gateway beats with a multi-key MGET, and
@@ -118,6 +129,11 @@ func NewClient(rdb *redis.Client) *Client { return &Client{rdb: rdb} }
 // Any queues a new-call request for whichever gateway has room first and
 // waits for its reply until ctx's deadline (10 s if it has none).
 func (c *Client) Any(ctx context.Context, path, token string, body []byte) (Reply, error) {
+	ctx, cancel := withDeadline(ctx)
+	defer cancel()
+	if ctx.Err() != nil {
+		return Reply{}, ErrNoReply
+	}
 	live, err := gwbeat.Live(ctx, c.rdb)
 	if err != nil {
 		return Reply{}, err
@@ -132,8 +148,6 @@ func (c *Client) Any(ctx context.Context, path, token string, body []byte) (Repl
 	if !taking {
 		return Reply{}, ErrNoGateway
 	}
-	ctx, cancel := withDeadline(ctx)
-	defer cancel()
 	expires, err := c.expires(ctx)
 	if err != nil {
 		return Reply{}, err
@@ -146,8 +160,14 @@ func (c *Client) Any(ctx context.Context, path, token string, body []byte) (Repl
 // until ctx's deadline (10 s if it has none). The first reply that is not a
 // 404 wins (the lowest status if there are several); if every gateway
 // answered 404, that 404 is the reply. Otherwise, some gateway stayed silent
+// (no reply, a job that could not be queued, or a reply with no real status)
 // and none claimed the request, so the outcome is unknown: ErrNoReply.
 func (c *Client) All(ctx context.Context, path, token string, body []byte) (Reply, error) {
+	ctx, cancel := withDeadline(ctx)
+	defer cancel()
+	if ctx.Err() != nil {
+		return Reply{}, ErrNoReply
+	}
 	live, err := gwbeat.Live(ctx, c.rdb)
 	if err != nil {
 		return Reply{}, err
@@ -155,8 +175,6 @@ func (c *Client) All(ctx context.Context, path, token string, body []byte) (Repl
 	if len(live) == 0 {
 		return Reply{}, ErrNoGateway
 	}
-	ctx, cancel := withDeadline(ctx)
-	defer cancel()
 	expires, err := c.expires(ctx)
 	if err != nil {
 		return Reply{}, err
@@ -181,6 +199,9 @@ func (c *Client) All(ctx context.Context, path, token string, body []byte) (Repl
 	var silent error
 	for i := range answers {
 		a := &answers[i]
+		if a.err == nil && a.rep.Status < 100 {
+			a.err = ErrNoReply // not an HTTP status: no answer to go by
+		}
 		switch {
 		case a.err != nil:
 			if silent == nil {
@@ -215,14 +236,19 @@ func withDeadline(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(ctx, defaultDeadline)
 }
 
-// expires turns the time left on ctx into a Redis-clock deadline.
+// expires turns the time left on ctx into a Redis-clock deadline. A deadline
+// already passed is ErrNoReply: nothing is queued that no one would wait for.
 func (c *Client) expires(ctx context.Context) (int64, error) {
 	now, err := c.rdb.Time(ctx).Result()
 	if err != nil {
 		return 0, fmt.Errorf("ctlq: read redis clock: %w", err)
 	}
 	dl, _ := ctx.Deadline() // withDeadline set one
-	return now.UnixMilli() + time.Until(dl).Milliseconds(), nil
+	left := time.Until(dl)
+	if left <= 0 {
+		return 0, ErrNoReply
+	}
+	return now.UnixMilli() + left.Milliseconds(), nil
 }
 
 func newJob(path, token string, body []byte, expires int64) Job {
@@ -245,21 +271,36 @@ func (c *Client) ask(ctx context.Context, key string, ttl time.Duration, job Job
 		}
 		return nil
 	}); err != nil {
+		// The EXEC may have landed with only its answer lost: take the job
+		// back off as for a timeout, or a gateway would run a request the
+		// caller was told failed.
+		c.unqueue(key, raw)
 		return Reply{}, fmt.Errorf("ctlq: queue job: %w", err)
 	}
 	if rep, ok := c.wait(ctx, replyKey(job.ID)); ok {
 		return rep, nil
 	}
-	// Fresh context: ctx is usually the one that just ended.
-	rctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
-	defer cancel()
-	_ = c.rdb.LRem(rctx, key, 1, raw).Err() // best-effort: the gateway also drops it once expired
+	c.unqueue(key, raw)
 	return Reply{}, ErrNoReply
 }
 
-// wait pops the reply from key until ctx ends. A Redis error or an
-// unreadable reply counts as no reply: either way the caller cannot know the
-// outcome.
+// unqueue removes raw from key on a fresh context (the caller's is usually
+// the one that just ended). Best-effort: a gateway also drops the job once
+// it is past its deadline.
+func (c *Client) unqueue(key string, raw []byte) {
+	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+	defer cancel()
+	_ = c.rdb.LRem(ctx, key, 1, raw).Err()
+}
+
+// waitRetry is the pause before waiting again after a Redis error: long
+// enough not to spin on a Redis that is down, short against the deadline.
+const waitRetry = 100 * time.Millisecond
+
+// wait pops the reply from key until ctx ends. A Redis error is taken as
+// passing (a dropped connection, a failover) and the wait goes on after a
+// short pause; an unreadable reply counts as no reply, since the outcome
+// can't be known from it.
 func (c *Client) wait(ctx context.Context, key string) (Reply, bool) {
 	dl, _ := ctx.Deadline()
 	for ctx.Err() == nil {
@@ -276,7 +317,11 @@ func (c *Client) wait(ctx context.Context, key string) (Reply, bool) {
 		if errors.Is(err, redis.Nil) {
 			continue
 		}
-		if err != nil || len(res) != 2 {
+		if err != nil {
+			pause(ctx, min(waitRetry, left))
+			continue
+		}
+		if len(res) != 2 {
 			return Reply{}, false
 		}
 		var rep Reply

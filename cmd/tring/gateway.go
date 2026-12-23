@@ -313,10 +313,12 @@ func startGateway(d *deps) (*gatewayRole, error) {
 	// parked calls and write the records of calls that ended before pickup;
 	// the control queues bring the api's requests (new calls from the shared
 	// list, transfers from this gateway's own). All run until shutdown, which
-	// comes after the drain: a draining gateway pulls nothing new (CanTakeCall
-	// is false) but still beats, still records missed calls and still serves
-	// its own control list, so its remaining calls can be transferred until
-	// the last one ends. The presence refresh too: it keeps the agents on
+	// comes after the drain: a draining gateway pulls nothing new (ReserveCall
+	// and CanTakeCall refuse) but still beats, still records missed calls and
+	// still serves its own control list, so its remaining calls can be
+	// transferred until the last one ends. A new call takes a phone slot
+	// before it is pulled from either queue (ReserveCall, inbound pulls), and
+	// both count against the same limit. The presence refresh too: it keeps the agents on
 	// draining calls busy.
 	qctx, stopQueue := context.WithCancel(context.Background())
 	g.stopQueue = stopQueue
@@ -329,7 +331,7 @@ func startGateway(d *deps) (*gatewayRole, error) {
 			}, sig.HeldRooms)
 		})
 		g.queueDone.Go(func() {
-			ctlq.Serve(qctx, d.rdb, gatewayID, sig.ControlHandler(), sig.CanTakeCall, logger)
+			ctlq.Serve(qctx, d.rdb, gatewayID, sig.ControlHandler(), sig.ReserveCall, sig.TakingCalls, logger)
 		})
 		logger.Info("control queues: pulling", "gateway", gatewayID)
 	}

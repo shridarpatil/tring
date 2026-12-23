@@ -472,14 +472,14 @@ func TestConnectFollowsDialRules(t *testing.T) {
 
 // TestControlThroughQueue runs the control handler behind ctlq.Serve, as the
 // gateway does, and checks the api side gets the handler's own answers.
+// Not parallel: it shares the signaling tests' Redis DB, which others flush.
 func TestControlThroughQueue(t *testing.T) {
-	t.Parallel()
 	rdb := testRedis(t)
 	s := newConnectServer(t, newConnectOriginator(), newConnectCallLog())
 	h := s.ControlHandler()
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
-	wg.Go(func() { ctlq.Serve(ctx, rdb, "gw-queue", h, s.CanTakeCall, s.log) })
+	wg.Go(func() { ctlq.Serve(ctx, rdb, "gw-queue", h, s.ReserveCall, s.TakingCalls, s.log) })
 	wg.Go(func() {
 		gwbeat.Run(ctx, rdb, func() gwbeat.Info {
 			calls, draining := s.Load()

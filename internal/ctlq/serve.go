@@ -25,17 +25,32 @@ const (
 	// unblockEvery is how often a stopping loop's pop is woken until the
 	// loop is gone: the first wake can land before the pop is sent.
 	unblockEvery = 50 * time.Millisecond
+	// minLeft is the least time a job must have left for a gateway to start
+	// it. A job started with milliseconds to go would place its call just as
+	// the api times out and tells the CRM it failed; dropping it unrun keeps
+	// "no reply" meaning "almost certainly not dialled".
+	minLeft = time.Second
 )
 
-// Serve runs the gateway side: it pulls jobs from the shared new-call list
-// while canTake reports room, and from gateway id's own list always, running
-// each through h. It blocks until ctx ends, then waits for running jobs.
-func Serve(ctx context.Context, rdb *redis.Client, id string, h http.Handler, canTake func() bool, log *slog.Logger) {
+// Serve runs the gateway side until ctx ends, then waits for running jobs.
+//
+// It pulls from the shared new-call list only while take grants a slot: the
+// slot is reserved before the pop, so a burst of queued jobs can't all land
+// on one gateway, and held until the job's handler returns. take's release
+// must be safe to call more than once. open reports whether the gateway
+// still takes new calls at all (false once it drains; nil means always): it
+// is asked again after a pop, because a drain can begin while the pop is
+// blocked, and a job handed over then goes back unrun for another gateway.
+// The reservation already covers room, so open need only say "not draining".
+//
+// It reads gateway id's own list always, with no reservation: those jobs
+// concern calls the gateway already holds.
+func Serve(ctx context.Context, rdb *redis.Client, id string, h http.Handler, take func() (release func(), ok bool), open func() bool, log *slog.Logger) {
 	s := &server{rdb: rdb, h: h, log: log}
 	var loops sync.WaitGroup
 	loops.Add(2)
-	go func() { defer loops.Done(); s.loop(ctx, CallsKey, canTake) }()
-	go func() { defer loops.Done(); s.loop(ctx, GatewayKey(id), nil) }()
+	go func() { defer loops.Done(); s.loop(ctx, CallsKey, take, open) }()
+	go func() { defer loops.Done(); s.loop(ctx, GatewayKey(id), nil, nil) }()
 	loops.Wait()
 	s.jobs.Wait() // no loop is left to Add
 }
@@ -47,8 +62,10 @@ type server struct {
 	jobs sync.WaitGroup
 }
 
-// loop pops jobs from key until ctx ends. A nil canTake means always.
-func (s *server) loop(ctx context.Context, key string, canTake func() bool) {
+func noRelease() {}
+
+// loop pops jobs from key until ctx ends. A nil take or open means always.
+func (s *server) loop(ctx context.Context, key string, take func() (func(), bool), open func() bool) {
 	p := &popper{rdb: s.rdb}
 	defer p.close()
 	stopped := make(chan struct{})
@@ -56,12 +73,18 @@ func (s *server) loop(ctx context.Context, key string, canTake func() bool) {
 	go p.unblockOnStop(ctx, stopped)
 
 	for ctx.Err() == nil {
-		if canTake != nil && !canTake() {
-			pause(ctx, fullPause)
-			continue
+		release := noRelease
+		if take != nil {
+			r, ok := take()
+			if !ok {
+				pause(ctx, fullPause)
+				continue
+			}
+			release = sync.OnceFunc(r)
 		}
 		raw, ok, err := p.pop(ctx, key)
 		if err != nil {
+			release()
 			if ctx.Err() != nil {
 				return
 			}
@@ -70,18 +93,59 @@ func (s *server) loop(ctx context.Context, key string, canTake func() bool) {
 			continue
 		}
 		if !ok {
+			release()
 			continue
 		}
 		var job Job
 		if err := json.Unmarshal([]byte(raw), &job); err != nil || job.ID == "" {
+			release()
 			s.log.Error("ctlq: dropping unreadable job", "key", key, "error", err)
+			continue
+		}
+		if open != nil && !open() {
+			s.putBack(key, raw, job)
+			release()
+			pause(ctx, fullPause)
 			continue
 		}
 		// A job popped as ctx ends still runs: it has left the list, and
 		// dropping it would leave the api waiting for nothing.
 		s.jobs.Add(1)
-		go func() { defer s.jobs.Done(); s.run(job) }()
+		go func() {
+			defer s.jobs.Done()
+			defer release()
+			s.run(job)
+		}()
 	}
+}
+
+// putBack returns a job this gateway was handed but will not run (its drain
+// began while the pop was blocked) to the head of key, byte for byte, so the
+// api's LREM still matches it. It never ran, so this is not a retry. A job
+// too close to its deadline, or one that can't be put back, is dropped: the
+// api then times out.
+func (s *server) putBack(key, raw string, job Job) {
+	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+	defer cancel()
+	left, err := s.timeLeft(ctx, job)
+	if err != nil || left < minLeft {
+		s.log.Warn("ctlq: draining; dropping a job too close to its deadline to hand on", "job", job.ID, "error", err)
+		return
+	}
+	if err := s.rdb.LPush(ctx, key, raw).Err(); err != nil {
+		s.log.Error("ctlq: draining; could not hand a job back, dropping it", "job", job.ID, "error", err)
+		return
+	}
+	s.log.Info("ctlq: draining; handed a job back", "job", job.ID, "path", job.Path)
+}
+
+// timeLeft is how long job has before its deadline, on the Redis clock.
+func (s *server) timeLeft(ctx context.Context, job Job) (time.Duration, error) {
+	now, err := s.rdb.Time(ctx).Result()
+	if err != nil {
+		return 0, err
+	}
+	return time.Duration(job.Expires-now.UnixMilli()) * time.Millisecond, nil
 }
 
 func pause(ctx context.Context, d time.Duration) {
@@ -93,10 +157,11 @@ func pause(ctx context.Context, d time.Duration) {
 	}
 }
 
-// run runs job if its deadline has not passed and pushes the reply.
+// run runs job if it has at least minLeft before its deadline and pushes the
+// reply.
 func (s *server) run(job Job) {
 	tctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
-	now, err := s.rdb.Time(tctx).Result()
+	left, err := s.timeLeft(tctx, job)
 	cancel()
 	if err != nil {
 		// Without the clock the deadline can't be checked; running late
@@ -104,9 +169,8 @@ func (s *server) run(job Job) {
 		s.log.Error("ctlq: dropping job, cannot read redis clock", "job", job.ID, "error", err)
 		return
 	}
-	left := time.Duration(job.Expires-now.UnixMilli()) * time.Millisecond
-	if left <= 0 {
-		s.log.Warn("ctlq: dropping expired job", "job", job.ID, "path", job.Path)
+	if left < minLeft {
+		s.log.Warn("ctlq: dropping job at or near its deadline", "job", job.ID, "path", job.Path, "left", left)
 		return
 	}
 	// Not Serve's context: a gateway shutting down must not cut a call
@@ -164,7 +228,13 @@ type recorder struct {
 
 func (r *recorder) Header() http.Header { return r.header }
 
+// WriteHeader records the final status. An informational (1xx) one is not
+// final, and anything lower is not a status: both are ignored, so a reply
+// never carries 0.
 func (r *recorder) WriteHeader(code int) {
+	if code < 200 {
+		return
+	}
 	if r.status == 0 {
 		r.status = code
 	}
