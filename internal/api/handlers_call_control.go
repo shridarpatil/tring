@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"strings"
 
@@ -199,28 +198,27 @@ func (s *Server) handleSdkTransfer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp, err := s.gatewayPost(r.Context(), claims.TenantID, "/control/transfer", map[string]string{
+	rep, err := s.gatewayPost(r.Context(), claims.TenantID, "/control/transfer", map[string]string{
 		"room": roomID, "sip": claims.SipUsername, "to_sip": req.ToSip, "to_team": req.ToTeam,
 	})
 	if err != nil {
-		s.log.Error("transfer: gateway unreachable", "url", s.gatewayControlURL, "err", err)
+		s.log.Error("transfer: gateway unreachable", "path", "/control/transfer", "err", err)
 		writeError(w, http.StatusBadGateway, "media gateway unavailable")
 		return
 	}
-	defer resp.Body.Close()
 	var out struct {
 		Error string `json:"error"`
 	}
-	_ = json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&out)
+	_ = json.Unmarshal(rep.Body, &out)
 	switch {
-	case resp.StatusCode < 300:
+	case rep.Status >= 200 && rep.Status < 300:
 		writeJSON(w, http.StatusOK, map[string]any{"transferred": true})
-	case resp.StatusCode == http.StatusBadRequest, resp.StatusCode == http.StatusNotFound, resp.StatusCode == http.StatusConflict:
+	case rep.Status == http.StatusBadRequest, rep.Status == http.StatusNotFound, rep.Status == http.StatusConflict:
 		// The gateway's refusals (bad target, agent not on that call, target
 		// unavailable, transfer already running); the agent keeps the call.
-		writeError(w, resp.StatusCode, out.Error)
+		writeError(w, rep.Status, out.Error)
 	default:
-		s.log.Error("transfer: gateway refused", "status", resp.StatusCode, "error", out.Error)
+		s.log.Error("transfer: gateway refused", "status", rep.Status, "error", out.Error)
 		writeError(w, http.StatusBadGateway, "transfer failed")
 	}
 }

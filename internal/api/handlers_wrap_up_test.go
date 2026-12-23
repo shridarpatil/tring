@@ -62,7 +62,7 @@ func newWrapFix(t *testing.T) *wrapFix {
 	f := dbtest.Setup(t)
 	gw := &fakeGatewayControl{status: http.StatusNoContent}
 	hooks := &fakeHooks{}
-	s := NewServer(Config{DB: f.DB, JWTSecret: "test-secret", GatewayControlURL: gw.start(t), Webhooks: hooks})
+	s := NewServer(Config{DB: f.DB, JWTSecret: "test-secret", Control: gw, Webhooks: hooks})
 	agent := f.AddUser(t, "agent", "wrap@example.com")
 	tok, _, err := s.IssueAgentToken(agent, f.TenantID, "wrap@example.com", time.Hour)
 	if err != nil {
@@ -600,7 +600,7 @@ func newEndingWrapFix(t *testing.T) (*wrapFix, *presence.Store, *busSink, *busSi
 	store := presence.NewMem()
 	bus, dash := &busSink{}, &busSink{}
 	s := NewServer(Config{
-		DB: f.DB, JWTSecret: "test-secret", GatewayControlURL: gw.start(t), Webhooks: hooks, Presence: store,
+		DB: f.DB, JWTSecret: "test-secret", Control: gw, Webhooks: hooks, Presence: store,
 		WrapUps: &wrapup.Ender{Presence: store, Events: dash, Bus: bus},
 	})
 	agent := f.AddUser(t, "agent", "wrap@example.com")

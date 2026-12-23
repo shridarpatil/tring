@@ -21,6 +21,7 @@ import (
 	"github.com/shridarpatil/tring/internal/brain"
 	"github.com/shridarpatil/tring/internal/cache"
 	"github.com/shridarpatil/tring/internal/campaign"
+	"github.com/shridarpatil/tring/internal/ctlq"
 	"github.com/shridarpatil/tring/internal/db"
 	"github.com/shridarpatil/tring/internal/dial"
 	"github.com/shridarpatil/tring/internal/events"
@@ -34,6 +35,12 @@ import (
 	"github.com/shridarpatil/tring/internal/widget"
 	"github.com/shridarpatil/tring/internal/wrapup"
 )
+
+// GatewayControl carries the api's control requests to gateways.
+type GatewayControl interface {
+	Any(ctx context.Context, path, token string, body []byte) (ctlq.Reply, error)
+	All(ctx context.Context, path, token string, body []byte) (ctlq.Reply, error)
+}
 
 // Config bundles the dependencies an api.Server needs at construction time.
 // Wiring it explicitly (vs. picking env vars inside api/) keeps the package
@@ -69,9 +76,10 @@ type Config struct {
 	// agent presence-socket holder, anything else to the gateway holding the
 	// socket's room. nil = /rtc is not served here (404).
 	RTC http.Handler
-	// GatewayControlURL is where the API reaches the gateway's loopback control
-	// listener (two-number connect, POST /v1/calls/connect).
-	GatewayControlURL string
+	// Control carries control requests (connect, click-to-call, campaign
+	// dispatch, transfer) to the gateways over the Redis queues. nil without
+	// Redis: every control request fails (502), with no fallback.
+	Control GatewayControl
 
 	// TTS synthesizes IVR node prompt text to an audio file at flow-save time
 	// (so both planes play it via the normal audio_file path). nil/disabled →
@@ -165,10 +173,9 @@ type Server struct {
 
 	// gatewayPublicURL: browser-reachable /rtc base URL (served by the api and
 	// relayed to a gateway), returned in token and guest mint responses.
-	gatewayPublicURL  string
-	gatewayControlURL string       // gateway control listener base URL (connect)
-	rtc               http.Handler // /rtc relay; nil = not served
-	gatewayHTTP       *http.Client // for gatewayControlURL
+	gatewayPublicURL string
+	control          GatewayControl // control requests to gateways; nil = none (502)
+	rtc              http.Handler   // /rtc relay; nil = not served
 
 	// tts pre-renders IVR node prompt text to an audio file on flow save. nil →
 	// text nodes stay silent (no Piper). See handlers_flows.go.
@@ -270,42 +277,41 @@ func NewServer(cfg Config) *Server {
 		pres = presence.New(cfg.Cache)
 	}
 	return &Server{
-		db:                cfg.DB,
-		q:                 q,
-		sounds:            sounds,
-		jwtSecret:         []byte(cfg.JWTSecret),
-		fs:                fs,
-		gwSync:            freeswitch.NewGatewaySync(fs.RescanExternalProfile, nil, logger),
-		cache:             cfg.Cache,
-		presence:          pres,
-		gatewayPublicURL:  cfg.GatewayPublicURL,
-		gatewayControlURL: strings.TrimRight(cfg.GatewayControlURL, "/"),
-		rtc:               cfg.RTC,
-		gatewayHTTP:       &http.Client{Timeout: 10 * time.Second},
-		tts:               cfg.TTS,
-		campaignLimits:    cfg.CampaignLimits,
-		audioDir:          cfg.AudioDir,
-		recordingsDir:     cfg.RecordingsDir,
-		blob:              cfg.Blob,
-		iceServers:        buildICEServers(cfg),
-		turnURL:           cfg.TURNURL,
-		turnSecret:        cfg.TURNSecret,
-		simManager:        newSimManager(cfg),
-		hub:               cfg.Hub,
-		events:            cfg.Events,
-		trustedProxies:    cfg.TrustedProxies,
-		loginByIP:         newAttemptLimiter(loginAttemptLimit, loginAttemptWindow, loginLimiterKeys),
-		loginByEmail:      newAttemptLimiter(loginAttemptLimit, loginAttemptWindow, loginLimiterKeys),
-		ssoStartByIP:      newAttemptLimiter(ssoStartAttemptLimit, loginAttemptWindow, loginLimiterKeys),
-		ssoHTTP:           safehttp.NewClient(cfg.OutboundAllow, 10*time.Second),
-		consolePublicURL:  strings.TrimRight(cfg.ConsolePublicURL, "/"),
-		outboundAllow:     cfg.OutboundAllow,
-		dial:              cfg.Dial,
-		secrets:           cfg.Secrets,
-		hooks:             cfg.Webhooks,
-		wrapUps:           cfg.WrapUps,
-		version:           cfg.Version,
-		log:               logger,
+		db:               cfg.DB,
+		q:                q,
+		sounds:           sounds,
+		jwtSecret:        []byte(cfg.JWTSecret),
+		fs:               fs,
+		gwSync:           freeswitch.NewGatewaySync(fs.RescanExternalProfile, nil, logger),
+		cache:            cfg.Cache,
+		presence:         pres,
+		gatewayPublicURL: cfg.GatewayPublicURL,
+		control:          cfg.Control,
+		rtc:              cfg.RTC,
+		tts:              cfg.TTS,
+		campaignLimits:   cfg.CampaignLimits,
+		audioDir:         cfg.AudioDir,
+		recordingsDir:    cfg.RecordingsDir,
+		blob:             cfg.Blob,
+		iceServers:       buildICEServers(cfg),
+		turnURL:          cfg.TURNURL,
+		turnSecret:       cfg.TURNSecret,
+		simManager:       newSimManager(cfg),
+		hub:              cfg.Hub,
+		events:           cfg.Events,
+		trustedProxies:   cfg.TrustedProxies,
+		loginByIP:        newAttemptLimiter(loginAttemptLimit, loginAttemptWindow, loginLimiterKeys),
+		loginByEmail:     newAttemptLimiter(loginAttemptLimit, loginAttemptWindow, loginLimiterKeys),
+		ssoStartByIP:     newAttemptLimiter(ssoStartAttemptLimit, loginAttemptWindow, loginLimiterKeys),
+		ssoHTTP:          safehttp.NewClient(cfg.OutboundAllow, 10*time.Second),
+		consolePublicURL: strings.TrimRight(cfg.ConsolePublicURL, "/"),
+		outboundAllow:    cfg.OutboundAllow,
+		dial:             cfg.Dial,
+		secrets:          cfg.Secrets,
+		hooks:            cfg.Webhooks,
+		wrapUps:          cfg.WrapUps,
+		version:          cfg.Version,
+		log:              logger,
 	}
 }
 

@@ -23,6 +23,7 @@ import (
 	"github.com/shridarpatil/tring/internal/bootstrap"
 	"github.com/shridarpatil/tring/internal/callcdr"
 	"github.com/shridarpatil/tring/internal/campaign"
+	"github.com/shridarpatil/tring/internal/ctlq"
 	"github.com/shridarpatil/tring/internal/db"
 	"github.com/shridarpatil/tring/internal/events"
 	"github.com/shridarpatil/tring/internal/flowstore"
@@ -195,37 +196,47 @@ func startAPI(d *deps, o options) (*apiRole, error) {
 	wrapUps := &wrapup.Ender{
 		Presence: d.presence, Events: d.pub, Bus: d.agentBus(), Availability: availability, Logger: logger,
 	}
+	// Control requests reach gateways over the Redis queues (internal/ctlq);
+	// there is no other way to one, so without Redis they all fail (502).
+	// Set only through this if: a nil *ctlq.Client in the interface would
+	// not read as nil.
+	var control api.GatewayControl
+	if d.rdb != nil {
+		control = ctlq.NewClient(d.rdb)
+	} else {
+		logger.Error("redis unavailable: outbound calls, campaigns and transfers cannot reach a gateway")
+	}
 	apiSrv := api.NewServer(api.Config{
-		DB:                database,
-		CampaignLimits:    campaign.Limits{Concurrent: k.Int("campaign_max_concurrent"), PerTenant: k.Int("campaign_tenant_concurrent"), StartsPerSecond: k.Int("campaign_starts_per_second"), TotalCalls: k.Int("campaign_total_call_capacity"), ReservedCalls: k.Int("campaign_reserved_calls")},
-		TTS:               ttsEngine,
-		JWTSecret:         k.String("jwt_secret"),
-		ESLAddr:           k.String("esl_addr"),
-		ESLPassword:       k.String("esl_password"),
-		STUNURL:           k.String("stun_url"),
-		TURNURL:           k.String("turn_url"),
-		TURNUsername:      k.String("turn_username"),
-		TURNPassword:      k.String("turn_password"),
-		TURNSecret:        k.String("turn_secret"),
-		GatewayPublicURL:  k.String("gateway_public_url"),
-		GatewayControlURL: k.String("gateway_control_url"),
-		RTC:               a.relay,
-		ConsolePublicURL:  k.String("console_public_url"),
-		AudioDir:          k.String("audio_dir"),
-		RecordingsDir:     k.String("recordings_dir"),
-		Blob:              d.recordingStores(database),
-		Cache:             d.cache,
-		Presence:          d.presence,
-		Hub:               a.hub,
-		Events:            d.agentBus(), // agent.kick and agent.status reach this api's own holder without Redis too
-		Webhooks:          notifier,
-		WrapUps:           wrapUps,
-		TrustedProxies:    csv(k.String("trusted_proxies")),
-		OutboundAllow:     d.outboundAllow,
-		Dial:              d.dial,
-		Secrets:           d.secrets,
-		Version:           version,
-		Logger:            logger,
+		DB:               database,
+		CampaignLimits:   campaign.Limits{Concurrent: k.Int("campaign_max_concurrent"), PerTenant: k.Int("campaign_tenant_concurrent"), StartsPerSecond: k.Int("campaign_starts_per_second"), TotalCalls: k.Int("campaign_total_call_capacity"), ReservedCalls: k.Int("campaign_reserved_calls")},
+		TTS:              ttsEngine,
+		JWTSecret:        k.String("jwt_secret"),
+		ESLAddr:          k.String("esl_addr"),
+		ESLPassword:      k.String("esl_password"),
+		STUNURL:          k.String("stun_url"),
+		TURNURL:          k.String("turn_url"),
+		TURNUsername:     k.String("turn_username"),
+		TURNPassword:     k.String("turn_password"),
+		TURNSecret:       k.String("turn_secret"),
+		GatewayPublicURL: k.String("gateway_public_url"),
+		Control:          control,
+		RTC:              a.relay,
+		ConsolePublicURL: k.String("console_public_url"),
+		AudioDir:         k.String("audio_dir"),
+		RecordingsDir:    k.String("recordings_dir"),
+		Blob:             d.recordingStores(database),
+		Cache:            d.cache,
+		Presence:         d.presence,
+		Hub:              a.hub,
+		Events:           d.agentBus(), // agent.kick and agent.status reach this api's own holder without Redis too
+		Webhooks:         notifier,
+		WrapUps:          wrapUps,
+		TrustedProxies:   csv(k.String("trusted_proxies")),
+		OutboundAllow:    d.outboundAllow,
+		Dial:             d.dial,
+		Secrets:          d.secrets,
+		Version:          version,
+		Logger:           logger,
 	})
 
 	a.campaignDone = make(chan struct{})

@@ -4,12 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 
 	"github.com/google/uuid"
 
 	"github.com/shridarpatil/tring/internal/callcdr"
+	"github.com/shridarpatil/tring/internal/ctlq"
 	"github.com/shridarpatil/tring/internal/dbtest"
 	"github.com/shridarpatil/tring/internal/events"
 	"github.com/shridarpatil/tring/internal/presence"
@@ -164,12 +164,7 @@ func kickRecorder(t *testing.T, s *Server) *[]string {
 	kicked := &[]string{}
 	sink := &kickSink{t: t, kicked: kicked}
 	s.events = sink
-	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		t.Errorf("gateway control request %s %s", r.Method, r.URL.Path)
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	t.Cleanup(gw.Close)
-	s.gatewayControlURL = gw.URL
+	s.control = failControl{t}
 	t.Cleanup(func() {
 		// Each kick is followed by the old name going offline.
 		for i, typ := range sink.types {
@@ -179,6 +174,18 @@ func kickRecorder(t *testing.T, s *Server) *[]string {
 		}
 	})
 	return kicked
+}
+
+// failControl fails the test on any gateway control request.
+type failControl struct{ t *testing.T }
+
+func (f failControl) Any(_ context.Context, path, _ string, _ []byte) (ctlq.Reply, error) {
+	f.t.Errorf("gateway control request %s", path)
+	return ctlq.Reply{Status: http.StatusNoContent}, nil
+}
+
+func (f failControl) All(ctx context.Context, path, tok string, body []byte) (ctlq.Reply, error) {
+	return f.Any(ctx, path, tok, body)
 }
 
 // SIP usernames are case-preserved (POST /v1/agents keeps case), so an edit
