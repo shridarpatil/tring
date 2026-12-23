@@ -257,7 +257,11 @@ func TestRingAllAcrossGateways(t *testing.T) {
 
 func TestDeclineAcrossGateways(t *testing.T) {
 	t.Parallel()
-	g := twoGateways(t, gwTeams{members: map[string][]string{"sales": {"alice", "bob"}}, strategy: "sequential", ring: 2}, nil)
+	// The ring time is far longer than the bound on bob's ring below, so only
+	// alice's decline, carried from A to B on the bus, can advance it in time:
+	// her ring running out would not.
+	const ringTime = 10 * time.Second
+	g := twoGateways(t, gwTeams{members: map[string][]string{"sales": {"alice", "bob"}}, strategy: "sequential", ring: int(ringTime / time.Second)}, nil)
 	alice := g.online(g.a, "alice")
 	bob := g.online(g.b, "bob")
 
@@ -266,15 +270,17 @@ func TestDeclineAcrossGateways(t *testing.T) {
 	g.a.readUntil(alice, msgIncoming)
 	t0 := time.Now()
 	g.a.send(alice, msg{Type: msgDecline, Room: name})
-	if m := g.a.readUntil(alice, msgCancelRing); m.Room != name {
+	if m := readWithin(t, alice, msgCancelRing, 2*time.Second); m.Room != name {
 		t.Fatalf("alice cancel %+v", m)
 	}
-	g.b.readUntil(bob, msgIncoming)
-	if d := time.Since(t0); d >= 2*time.Second {
+	if in := readWithin(t, bob, msgIncoming, 2*time.Second); in.Room != name {
+		t.Fatalf("bob's incoming %+v", in)
+	}
+	if d := time.Since(t0); d >= ringTime/2 {
 		t.Fatalf("bob rung %v after the decline: the ring waited out its time instead of advancing", d)
 	}
 	// bob does not answer: the next round rings bob again, not the decliner.
-	readWithin(t, bob, msgCancelRing, 5*time.Second)
+	readWithin(t, bob, msgCancelRing, ringTime+5*time.Second)
 	if in := readWithin(t, bob, msgIncoming, 5*time.Second); in.Room != name {
 		t.Fatalf("bob's second incoming %+v", in)
 	}

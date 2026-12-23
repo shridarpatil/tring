@@ -238,7 +238,9 @@ func startGateway(d *deps) (*gatewayRole, error) {
 	// live: forward each to the agent's presence socket if they're connected
 	// here. Best-effort: without Redis the agent only learns it on reconnect.
 	// Its own Hub, not the api role's: this one only uses On, and each Hub's
-	// registrations must finish before its Run.
+	// registrations must finish before its Run. Every On handler runs on the
+	// Hub's one read loop, shared with rings, so none may block: the push is
+	// queued on the agent's socket, and a team change only bumps a counter.
 	g.hub, err = events.NewHub(k.String("redis_addr"), k.String("redis_password"), logger)
 	if err != nil {
 		logger.Warn("redis unavailable for the gateway's event subscriber", "err", err)

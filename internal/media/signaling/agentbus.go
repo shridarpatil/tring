@@ -75,9 +75,10 @@ func (s *Server) toAgents(tenant string, outs []agentOut) {
 			continue
 		}
 		d := events.AgentDeliver{SIP: o.sip, Kind: o.kind, Msg: raw}
-		// expires_ms is this host's wall clock, read on the socket holder's:
-		// gateway hosts must keep time within a few seconds of each other. A
-		// skew larger than the ring time withdraws a popup early (or late).
+		// expires_ms is this host's wall clock, read on the socket holder's.
+		// It is the ring time plus ringExpirySlack, so the holder withdraws a
+		// popup before its ring ends only when its clock is ahead of this
+		// host's by more than the slack (and later when it is behind).
 		if !o.expires.IsZero() {
 			d.ExpiresMS = o.expires.UnixMilli()
 		}
@@ -200,6 +201,10 @@ type agentOutbox struct {
 type outboxItem struct {
 	m       msg
 	expires time.Time // a ring's: when to withdraw it if no cancel came
+	// run, when set, is done in m's place: work for this socket that writes to
+	// it or waits on Redis (an availability push), kept in order with the
+	// deliveries and off the bus's handler goroutine.
+	run func()
 }
 
 // outboxLocked returns c's delivery queue, starting it if c has none yet (a
@@ -231,9 +236,9 @@ func (s *Server) stopOutboxLocked(c *conn) {
 // runOutbox writes ob's messages to c in order. It also keeps every ring it
 // delivered until a cancel for that room goes out: when a ring's expiry passes
 // first (its cancel was lost), it withdraws the popup itself, once. The expiry
-// is the ringing gateway's wall clock compared with this host's: hosts must
-// keep time within a few seconds of each other, and a skew larger than the
-// ring time withdraws a popup early.
+// is the ringing gateway's wall clock compared with this host's, set at the
+// ring time plus ringExpirySlack: a popup goes before its ring ends only when
+// this host's clock is ahead of the ringing gateway's by more than the slack.
 func runOutbox(c *conn, ob *agentOutbox) {
 	rings := map[string]time.Time{} // room → when this socket withdraws its ring itself
 	for {
@@ -256,6 +261,10 @@ func runOutbox(c *conn, ob *agentOutbox) {
 			}
 			return
 		case it := <-ob.q:
+			if it.run != nil {
+				it.run()
+				break
+			}
 			switch it.m.Type {
 			case msgIncoming:
 				if !it.expires.IsZero() {

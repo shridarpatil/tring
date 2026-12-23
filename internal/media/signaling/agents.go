@@ -572,7 +572,11 @@ func (s *Server) publishPresence(tenant, sip, status string, idleSince time.Time
 	if !idleSince.IsZero() {
 		data["idle_since"] = idleSince
 	}
-	s.cfg.Events.Publish(context.Background(), tenant, events.TypeAgentPresence, data)
+	// Bounded like every other publish: a stalled Redis must not hold up the
+	// socket's delivery queue or a call's teardown.
+	ctx, cancel := context.WithTimeout(context.Background(), s.publishTimeout())
+	defer cancel()
+	s.cfg.Events.Publish(ctx, tenant, events.TypeAgentPresence, data)
 }
 
 // agentOnCall reports whether this gateway holds a call leg for the agent
@@ -917,17 +921,39 @@ func (s *Server) kickAgent(tenant, sip string) {
 // agent.status event, POST /v1/agents/{id}/availability) to the agent's
 // presence socket on this gateway, if they're connected here.
 //
+// It runs on the bus's one handler goroutine, so it only enqueues: the push
+// goes through the socket's delivery queue (agentOutbox), behind whatever was
+// delivered to that agent before it, and its socket write and presence reads
+// happen there. A stalled socket or a slow Redis then holds up only this
+// agent, never a ring for another.
+func (s *Server) PushAvailability(tenant, sip string, available bool) {
+	s.mu.Lock()
+	var ob *agentOutbox
+	c := s.agents[tenant][sip]
+	if c != nil {
+		ob = s.outboxLocked(c)
+	}
+	s.mu.Unlock()
+	if ob == nil {
+		return
+	}
+	it := outboxItem{run: func() { s.pushAvailability(c, tenant, sip, available) }}
+	select {
+	case ob.q <- it:
+	default:
+		s.log.Warn("agent bus: socket queue full, dropping an availability push", "tenant", tenant)
+	}
+}
+
+// pushAvailability does PushAvailability's work on the socket's delivery
+// goroutine: tell c, if it still owns the agent's rings, and republish a free
+// agent who is back to available.
+//
 // Back to available, a free agent's dashboard row is republished as online
 // with the idle clock the api restarted (it stamps MarkFreed before pushing),
 // read back with FreedAt. Whether they were Away before is the api's to know;
 // a repeated "available" republishes the same stamp.
-func (s *Server) PushAvailability(tenant, sip string, available bool) {
-	s.mu.Lock()
-	c := s.agents[tenant][sip]
-	s.mu.Unlock()
-	if c == nil {
-		return
-	}
+func (s *Server) pushAvailability(c *conn, tenant, sip string, available bool) {
 	c.availMu.Lock()
 	defer c.availMu.Unlock()
 	c.availPushed = true

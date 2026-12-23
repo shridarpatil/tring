@@ -347,11 +347,14 @@ func TestRingExpiresWithoutCancel(t *testing.T) {
 	s.DeliverAgent(tenant, deliverData("alice", events.KindRing, msg{Type: msgIncoming, Room: "lost"}, time.Now().Add(30*time.Millisecond)))
 	waitFrame(t, alice, msgCancelRing, "lost")
 
-	// The cancel arrives first: no second one.
-	s.DeliverAgent(tenant, deliverData("alice", events.KindRing, msg{Type: msgIncoming, Room: "kept"}, time.Now().Add(30*time.Millisecond)))
+	// The cancel arrives first: no second one. The expiry leaves the cancel,
+	// enqueued right behind the ring, ample time to land before it even on a
+	// loaded CI host.
+	keptExpiry := time.Now().Add(300 * time.Millisecond)
+	s.DeliverAgent(tenant, deliverData("alice", events.KindRing, msg{Type: msgIncoming, Room: "kept"}, keptExpiry))
 	s.DeliverAgent(tenant, deliverData("alice", events.KindCancel, msg{Type: msgCancelRing, Room: "kept"}, time.Time{}))
 	waitFrame(t, alice, msgCancelRing, "kept")
-	time.Sleep(60 * time.Millisecond) // past the expiry
+	time.Sleep(time.Until(keptExpiry) + 50*time.Millisecond) // past the expiry
 	cancels := 0
 	for _, m := range alice.msgs() {
 		if m.Type == msgCancelRing && m.Room == "kept" {
@@ -782,5 +785,72 @@ func TestResumeFactFollowsTheLeg(t *testing.T) {
 	dropCall(h)
 	if ops := rec.wait(t, 2); ops[0] != "set:r1" || ops[1] != "clear:r1" {
 		t.Fatalf("resume writes %v, want set then clear on expiry", ops)
+	}
+}
+
+// An availability push runs on the bus's handler goroutine too, like a ring:
+// with alice's socket stalled, her push must not hold up bob's ring.
+func TestStalledAvailabilityPushDelaysOnlyItsAgent(t *testing.T) {
+	t.Parallel()
+	bus := newRecordingBus(t)
+	s := busServer(t, bus, presence.NewMem(), gwA)
+	tenant := uuid.NewString()
+	stuck := &blockingConn{release: make(chan struct{})}
+	defer close(stuck.release)
+	s.mu.Lock()
+	s.agents[tenant] = map[string]*conn{"alice": {Conn: stuck}}
+	s.mu.Unlock()
+	bob := addSocket(s, tenant, "bob")
+
+	loop := make(chan struct{}) // the bus's one handler goroutine
+	go func() {
+		defer close(loop)
+		s.PushAvailability(tenant, "alice", false)
+		s.PushAvailability(tenant, "alice", true)
+		s.DeliverAgent(tenant, deliverData("bob", events.KindRing, msg{Type: msgIncoming, Room: "r-b"}, time.Time{}))
+	}()
+	select {
+	case <-loop:
+	case <-time.After(time.Second):
+		t.Fatal("the bus's handler goroutine is stuck on alice's stalled socket")
+	}
+	waitFrame(t, bob, msgIncoming, "r-b")
+}
+
+// Availability pushes reach the agent in the order they were published, also
+// mixed with rings.
+func TestAvailabilityPushesKeepTheirOrder(t *testing.T) {
+	t.Parallel()
+	bus := newRecordingBus(t)
+	s := busServer(t, bus, presence.NewMem(), gwA)
+	tenant := uuid.NewString()
+	alice := addSocket(s, tenant, "alice")
+
+	const n = 20
+	for i := range n {
+		s.PushAvailability(tenant, "alice", i%2 == 1)
+		if i == n/2 {
+			s.DeliverAgent(tenant, deliverData("alice", events.KindRing, msg{Type: msgIncoming, Room: "mid"}, time.Time{}))
+		}
+	}
+	got := waitFrames(t, alice, n+1)
+	var avail []bool
+	for i, m := range got {
+		switch m.Type {
+		case msgAvailability:
+			avail = append(avail, m.Available != nil && *m.Available)
+		case msgIncoming:
+			if i != n/2+1 {
+				t.Fatalf("ring at frame %d, want %d", i, n/2+1)
+			}
+		}
+	}
+	if len(avail) != n {
+		t.Fatalf("%d availability frames, want %d", len(avail), n)
+	}
+	for i, a := range avail {
+		if a != (i%2 == 1) {
+			t.Fatalf("availability frame %d = %v, want %v: %v", i, a, i%2 == 1, avail)
+		}
 	}
 }
