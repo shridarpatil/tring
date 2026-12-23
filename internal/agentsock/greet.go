@@ -12,8 +12,8 @@ import (
 // a standby takes over from a closed owner: greet it, then settle the last
 // ring (reconcileRing).
 func (h *Holder) takeOver(c *sock, tenant, sip string, offerCall bool) {
-	h.greet(c, tenant, sip, offerCall)
-	h.reconcileRing(c, tenant, sip)
+	resumed := h.greet(c, tenant, sip, offerCall)
+	h.reconcileRing(c, tenant, sip, resumed)
 }
 
 // reconcileRing settles the popup a socket that just took the agent over may
@@ -24,6 +24,11 @@ func (h *Holder) takeOver(c *sock, tenant, sip string, offerCall bool) {
 // shows no popup for as a no-op, and no incoming is re-sent: a socket only
 // withdraws popups, never raises one.
 //
+// The room a resume-call just offered on c (resumed) is skipped: the SDK holds
+// that offer as its pending popup for the room, and the call's ring, answered,
+// may read cancelled or live; a cancel for it, now or at its expiry, would
+// withdraw the offer.
+//
 // A promoted standby reconciles too: it may still show a popup from when it
 // owned the rings, whose cancel went to the newer owner.
 //
@@ -33,7 +38,7 @@ func (h *Holder) takeOver(c *sock, tenant, sip string, offerCall bool) {
 // so the fact is at least as new as anything c was sent. The read waits on
 // the store there, never on the register path, so it holds up nothing but
 // c's later deliveries.
-func (h *Holder) reconcileRing(c *sock, tenant, sip string) {
+func (h *Holder) reconcileRing(c *sock, tenant, sip, resumed string) {
 	h.mu.Lock()
 	var ob *outbox
 	if h.owners[agentKey(tenant, sip)] == c {
@@ -46,7 +51,11 @@ func (h *Holder) reconcileRing(c *sock, tenant, sip string) {
 	it := outboxItem{lastRing: func() (presence.Ring, bool) {
 		ctx, cancel := h.readCtx()
 		defer cancel()
-		return h.store.RingFor(ctx, tenant, sip)
+		r, ok := h.store.RingFor(ctx, tenant, sip)
+		if !ok || (resumed != "" && r.Room == resumed) {
+			return presence.Ring{}, false
+		}
+		return r, true
 	}}
 	select {
 	case ob.q <- it:
@@ -59,8 +68,9 @@ func (h *Holder) reconcileRing(c *sock, tenant, sip string) {
 // when a standby takes over from a closed owner — and replays what a page that
 // just became the active one needs: Away flag, a call to resume (only when
 // offerCall), a wrap-up. The call and the wrap-up may be any gateway's, so
-// both come from the shared facts.
-func (h *Holder) greet(c *sock, tenant, sip string, offerCall bool) {
+// both come from the shared facts. It returns the room a resume-call was sent
+// for, "" when none.
+func (h *Holder) greet(c *sock, tenant, sip string, offerCall bool) (resumed string) {
 	_ = c.Send(wire.Msg{Type: wire.MsgReady})
 	// Read after the caller registered c, so a change that lands meanwhile is
 	// either in this read or pushed to the socket by PushAvailability.
@@ -70,6 +80,7 @@ func (h *Holder) greet(c *sock, tenant, sip string, offerCall bool) {
 	if offerCall {
 		if m, ok := h.resumeOffer(tenant, sip); ok {
 			_ = c.Send(m)
+			resumed = m.Room
 		}
 	}
 	// A refreshed page has lost its wrap-up form too: show it again with the
@@ -77,6 +88,7 @@ func (h *Holder) greet(c *sock, tenant, sip string, offerCall bool) {
 	if m, ok := h.wrapUpOffer(tenant, sip); ok {
 		_ = c.Send(m)
 	}
+	return resumed
 }
 
 // resumeOffer is the resume-call for a socket that just connected, from the

@@ -396,23 +396,35 @@ func (s *Server) afterSipRename(ctx context.Context, tenantID uuid.UUID, u userR
 // the name go offline. Best-effort.
 func (s *Server) retireSip(ctx context.Context, tenantID uuid.UUID, sip string) {
 	tenant := tenantID.String()
-	s.invalidateAgentCache(ctx, tenantID, sip)
+	// The user row is already committed: what follows must happen even when
+	// the admin's client has gone, so it does not end with the request. Each
+	// step has its own bound instead, so a stalled Redis cannot hold up the
+	// response.
+	base := context.WithoutCancel(ctx)
+	step := func(do func(ctx context.Context)) {
+		sctx, cancel := context.WithTimeout(base, retireStepTimeout)
+		defer cancel()
+		do(sctx)
+	}
+	step(func(ctx context.Context) { s.invalidateAgentCache(ctx, tenantID, sip) })
 	// Not retried when it is lost: the socket stays up under the old name
 	// until it next drops, and the token check refuses its reconnect.
-	kctx, cancel := context.WithTimeout(ctx, kickPublishTimeout)
-	s.events.Publish(kctx, tenant, events.TypeAgentKick, events.AgentKick{SIP: sip})
-	cancel()
+	step(func(ctx context.Context) {
+		s.events.Publish(ctx, tenant, events.TypeAgentKick, events.AgentKick{SIP: sip})
+	})
 	// After the kick, so a presence refresh racing it can't leave a marker.
-	s.presence.Forget(ctx, tenant, sip)
-	s.events.Publish(ctx, tenant, events.TypeAgentPresence, map[string]any{
-		"sip_username": sip,
-		"status":       presence.StatusOffline,
+	step(func(ctx context.Context) { s.presence.Forget(ctx, tenant, sip) })
+	step(func(ctx context.Context) {
+		s.events.Publish(ctx, tenant, events.TypeAgentPresence, map[string]any{
+			"sip_username": sip,
+			"status":       presence.StatusOffline,
+		})
 	})
 }
 
-// kickPublishTimeout bounds publishing an agent.kick: a stalled Redis must not
-// hold up the rename or delete.
-const kickPublishTimeout = 500 * time.Millisecond
+// retireStepTimeout bounds each step of retireSip (a cache delete, the
+// agent.kick publish, the presence clear, the offline publish).
+const retireStepTimeout = 500 * time.Millisecond
 
 // invalidateAgentCache drops the gateway's cached reads of an agent by SIP
 // username — id + label (callcdr) and role + manager flag (flowstore, for

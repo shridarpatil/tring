@@ -864,6 +864,57 @@ func TestKickClosesAStalledSocket(t *testing.T) {
 	}
 }
 
+// slowCloseConn is a socket whose Close blocks until release (a TLS close
+// stuck writing its alert to a peer that stopped reading); reads block until
+// then, writes succeed.
+type slowCloseConn struct {
+	fakeConn
+	release chan struct{}
+	closed  chan struct{}
+	once    sync.Once
+}
+
+func (s *slowCloseConn) Write(p []byte) (int, error) { return len(p), nil }
+func (s *slowCloseConn) Read([]byte) (int, error)    { <-s.closed; return 0, io.EOF }
+func (s *slowCloseConn) Close() error {
+	<-s.release
+	s.once.Do(func() { close(s.closed) })
+	return nil
+}
+
+// A kick closes the owner, the socket that gets rung, without waiting on a
+// standby whose close blocks.
+func TestKickClosesTheOwnerFirst(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	owner := e.open("alice", false)
+	owner.wait(wire.MsgReady)
+	sc := &slowCloseConn{release: make(chan struct{}), closed: make(chan struct{})}
+	standbyDone := make(chan struct{})
+	go func() { e.h.Serve(sc, e.tenant, "alice", true); close(standbyDone) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		e.h.mu.Lock()
+		n := len(e.h.standbys[agentKey(e.ts(), "alice")])
+		e.h.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the standby never registered")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	e.h.KickFromBus(e.ts(), kickData("alice"))
+	owner.waitDone()
+	close(sc.release)
+	select {
+	case <-standbyDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the standby stayed open after the kick")
+	}
+}
+
 // Close closes every socket, each agent goes offline, and a later register
 // is refused.
 func TestCloseClosesEverySocket(t *testing.T) {

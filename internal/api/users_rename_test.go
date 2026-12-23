@@ -330,3 +330,36 @@ func TestUsersRenameSipMovesPresence(t *testing.T) {
 		t.Errorf("new availability = %v,%v, want false,true", avail, ok)
 	}
 }
+
+// ctxSink records each publish's type and whether its context was already
+// done.
+type ctxSink struct {
+	types []string
+	done  []bool
+}
+
+func (c *ctxSink) Publish(ctx context.Context, _, typ string, _ any) {
+	c.types = append(c.types, typ)
+	c.done = append(c.done, ctx.Err() != nil)
+}
+
+// The rename or delete is committed before retireSip runs: an admin whose
+// client went away (request context cancelled) must not leave the agent
+// connected, so the kick and the offline go out on a live context.
+func TestRetireSipOutlivesTheRequest(t *testing.T) {
+	t.Parallel()
+	s := NewServer(Config{JWTSecret: "test-secret", GatewayPublicURL: "http://gw.test"})
+	sink := &ctxSink{}
+	s.events = sink
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	s.retireSip(ctx, uuid.New(), "alice")
+	if len(sink.types) != 2 || sink.types[0] != events.TypeAgentKick || sink.types[1] != events.TypeAgentPresence {
+		t.Fatalf("published %v, want agent.kick then agent.presence", sink.types)
+	}
+	for i, done := range sink.done {
+		if done {
+			t.Errorf("%s published on a done context", sink.types[i])
+		}
+	}
+}

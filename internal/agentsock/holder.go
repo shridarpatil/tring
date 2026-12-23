@@ -427,18 +427,21 @@ func (h *Holder) clearOnline(tenant, sip string) {
 	}
 }
 
-// takeForKick returns the agent's sockets for a kick to close, standbys
-// first, and drops the standbys from the registry: one must not take over
-// under the stale identity when the owner's close would promote it.
+// takeForKick returns the agent's sockets for a kick to close, the owner
+// first (it is the one that gets rung, so a close blocking on a stalled
+// standby must not delay it), and drops the standbys from the registry: one
+// must not take over under the stale identity when the owner's close would
+// promote it.
 func (h *Holder) takeForKick(tenant, sip string) []*sock {
 	k := agentKey(tenant, sip)
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	socks := h.standbys[k]
-	delete(h.standbys, k)
+	var socks []*sock
 	if c := h.owners[k]; c != nil {
 		socks = append(socks, c)
 	}
+	socks = append(socks, h.standbys[k]...)
+	delete(h.standbys, k)
 	return socks
 }
 

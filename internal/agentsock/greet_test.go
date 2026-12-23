@@ -265,26 +265,111 @@ func TestReconnectMidRingWithdrawsCancelledRing(t *testing.T) {
 	}
 }
 
+// openReconciled opens sip's socket and returns once its ring reconcile has
+// run: a wrap-up fact makes the greeting's last message a wrap-up form, the
+// reconcile is queued right after the greeting, and a marker delivered once
+// the form arrived is written after it.
+func (e *env) openReconciled(sip string) *client {
+	e.t.Helper()
+	e.store.SetWrapUp(context.Background(), e.ts(), sip, "call-"+sip, time.Now().Add(time.Minute), false, time.Minute)
+	c := e.open(sip, false)
+	c.wait(wire.MsgWrapUp)
+	e.h.Deliver(e.ts(), deliverData(sip, events.KindCancel, wire.Msg{Type: wire.MsgCancelRing, Room: "marker"}, time.Time{}))
+	deadline := time.Now().Add(2 * time.Second)
+	for !c.has(wire.MsgCancelRing, "marker") {
+		if time.Now().After(deadline) {
+			c.t.Fatalf("no marker in %+v", c.msgs())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	return c
+}
+
+// has reports whether c was sent a message of type typ for room rm.
+func (c *client) has(typ, rm string) bool {
+	return c.countRoom(typ, rm) > 0
+}
+
+func (c *client) countRoom(typ, rm string) int {
+	n := 0
+	for _, m := range c.msgs() {
+		if m.Type == typ && m.Room == rm {
+			n++
+		}
+	}
+	return n
+}
+
 // A socket that registers while its ring is still live keeps the SDK's popup
 // (no cancel now, no incoming re-sent) and withdraws it at the ring's expiry,
-// as if the ring had just been delivered to it.
+// as if the ring had just been delivered to it: once, and not before.
 func TestReconnectMidRingArmsExpiry(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	expires := time.Now().Add(300 * time.Millisecond)
+	expires := time.Now().Add(600 * time.Millisecond)
 	e.setRing("alice", presence.Ring{Room: "r-live", ExpiresMS: expires.UnixMilli()})
 
-	alice := e.open("alice", false)
-	alice.wait(wire.MsgReady)
-	m := alice.wait(wire.MsgCancelRing)
-	if m.Room != "r-live" {
-		t.Fatalf("cancel %+v, want r-live", m)
+	alice := e.openReconciled("alice")
+	if !time.Now().Before(expires) {
+		t.Fatal("registering took past the ring's expiry: the test proved nothing")
+	}
+	if alice.has(wire.MsgCancelRing, "r-live") {
+		t.Fatalf("withdrew the live ring at once: %+v", alice.msgs())
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for !alice.has(wire.MsgCancelRing, "r-live") {
+		if time.Now().After(deadline) {
+			t.Fatalf("the armed expiry never withdrew the ring: %+v", alice.msgs())
+		}
+		time.Sleep(time.Millisecond)
 	}
 	if now := time.Now(); now.Before(expires) {
 		t.Fatalf("withdrew the live ring %v before its expiry", expires.Sub(now))
 	}
-	if alice.count(wire.MsgIncoming) != 0 {
-		t.Fatalf("re-sent the ring: %+v", alice.msgs())
+	time.Sleep(30 * time.Millisecond)
+	if n := alice.countRoom(wire.MsgCancelRing, "r-live"); n != 1 || alice.count(wire.MsgIncoming) != 0 {
+		t.Fatalf("%d cancels for r-live (want 1), messages %+v", n, alice.msgs())
+	}
+}
+
+// A refreshed page is offered its call back (resume-call), which the SDK
+// holds as the pending popup for that room. The call's ring fact names the
+// same room, cancelled (a ring-all cancels the answerer too) or live (an
+// answered click-to-call writes no cancel): the reconcile leaves that room
+// alone, now and at its expiry. A ring for another room is still settled.
+func TestReconnectKeepsResumeOffer(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	ctx := context.Background()
+	future := time.Now().Add(time.Minute).UnixMilli()
+	e.store.SetResume(ctx, e.ts(), "alice", testHolder, presence.Resume{Room: "x-alice"}, time.Minute)
+	e.setRing("alice", presence.Ring{Room: "x-alice", ExpiresMS: future})
+	if err := e.store.CancelRing(ctx, e.ts(), "alice", "x-alice"); err != nil {
+		t.Fatal(err)
+	}
+	expires := time.Now().Add(300 * time.Millisecond)
+	e.store.SetResume(ctx, e.ts(), "bob", testHolder, presence.Resume{Room: "x-bob"}, time.Minute)
+	e.setRing("bob", presence.Ring{Room: "x-bob", ExpiresMS: expires.UnixMilli()})
+	e.store.SetResume(ctx, e.ts(), "carol", testHolder, presence.Resume{Room: "x-carol"}, time.Minute)
+	e.setRing("carol", presence.Ring{Room: "y-carol", ExpiresMS: future})
+	if err := e.store.CancelRing(ctx, e.ts(), "carol", "y-carol"); err != nil {
+		t.Fatal(err)
+	}
+
+	alice, bob, carol := e.openReconciled("alice"), e.openReconciled("bob"), e.openReconciled("carol")
+	for c, rm := range map[*client]string{alice: "x-alice", bob: "x-bob", carol: "x-carol"} {
+		if m := c.wait(wire.MsgResumeCall); m.Room != rm {
+			t.Fatalf("resume-call %+v, want %s", m, rm)
+		}
+	}
+	if !carol.has(wire.MsgCancelRing, "y-carol") { // the marker followed the reconcile
+		t.Fatalf("carol's ring for another room was not withdrawn: %+v", carol.msgs())
+	}
+	time.Sleep(time.Until(expires) + 30*time.Millisecond) // past bob's ring expiry
+	for c, rm := range map[*client]string{alice: "x-alice", bob: "x-bob", carol: "x-carol"} {
+		if c.has(wire.MsgCancelRing, rm) {
+			t.Fatalf("withdrew the resume offer for %s: %+v", rm, c.msgs())
+		}
 	}
 }
 

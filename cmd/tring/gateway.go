@@ -265,7 +265,10 @@ func startGateway(d *deps) (*gatewayRole, error) {
 		g.hub.Close()
 		return nil, err
 	}
-	g.hub.On(events.TypeAgentStatus, func(tenant string, data json.RawMessage) {
+	// Both handlers only enqueue (PushAvailability) or bump a counter under a
+	// short lock (TeamMembersChanged), so they cannot hold up the bus's one
+	// handler goroutine.
+	agentStatus := func(tenant string, data json.RawMessage) {
 		var e struct {
 			Sip       string `json:"sip_username"`
 			Available bool   `json:"available_for_calls"`
@@ -276,13 +279,18 @@ func startGateway(d *deps) (*gatewayRole, error) {
 		// Team member lookups filter on available_for_calls (and a SIP rename
 		// publishes this too), so queued callers must re-read their team.
 		sig.TeamMembersChanged(tenant)
-	})
+	}
 	// A member added to (or removed from) a team reaches callers already
-	// queued for it. Without Redis, queued callers keep the membership they
-	// read on entering the queue.
-	g.hub.On(events.TypeTeamMembers, func(tenant string, _ json.RawMessage) {
+	// queued for it.
+	teamMembers := func(tenant string, _ json.RawMessage) {
 		sig.TeamMembersChanged(tenant)
-	})
+	}
+	// On the Hub with Redis; without it the api in this process publishes on
+	// the in-process bus (agentBus).
+	g.hub.On(events.TypeAgentStatus, agentStatus)
+	g.hub.On(events.TypeTeamMembers, teamMembers)
+	d.local.On(events.TypeAgentStatus, agentStatus)
+	d.local.On(events.TypeTeamMembers, teamMembers)
 	// Messages for agents' presence sockets, from whichever gateway runs the
 	// call (this one included), and their declines back. On the Hub with
 	// Redis, on the in-process bus without (a nil one ignores the call).
