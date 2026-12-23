@@ -1040,8 +1040,8 @@ func TestNewCallFailedWrapUpClearRetriedByRefresh(t *testing.T) {
 
 // A begin that fails with anything but a closed row may still have
 // committed (its reply lost): the gateway closes the row itself as timed out,
-// so the sweep never fires call.wrapped_up for a wrap-up the agent never saw,
-// and frees the agent as the row's winner.
+// so the sweep does not end it a second time at its deadline, and frees the
+// agent as the row's winner.
 func TestWrapUpBeginErrorClosesRow(t *testing.T) {
 	t.Parallel()
 	wl := newWrapCallLog(map[string]int{"": 30}, false)

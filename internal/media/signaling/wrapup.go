@@ -148,9 +148,10 @@ func (s *Server) startWrapUp(pid room.ParticipantID, leg agentLeg, d time.Durati
 		// end the wrap-up at its deadline: skip it. A row already closed (the
 		// agent placed a call meanwhile) lands here too; whoever closed it
 		// has freed the agent. Any other error may still have committed the
-		// begin (its reply lost), and the sweep would then time the row out
-		// and fire call.wrapped_up for a wrap-up the agent never saw: close
-		// it here.
+		// begin (its reply lost): close that row here, so this gateway is its
+		// one closer and the sweep does not end the wrap-up a second time at
+		// its deadline. Should this close fail too, the sweep does, and may
+		// announce the agent free once more.
 		s.log.Warn("wrap-up begin write failed; skipping wrap-up", "tenant", tenant, "sip", sip, "call", callID, "err", err)
 		// The timeout closes only a row whose wrap-up was begun, so a begin
 		// that never landed leaves the call alone; either way nobody else
