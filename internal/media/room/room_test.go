@@ -234,6 +234,73 @@ func TestReattachWithinGraceRecovers(t *testing.T) {
 	}
 }
 
+// A reattached page that goes away before its media connects must start the
+// grace window again: Reattach stopped the timer, and without a new one the
+// slot would be held for ever.
+func TestDropAfterReattachArmsGraceAgain(t *testing.T) {
+	m, clk, rec := newManager(t, 30*time.Second)
+	a, _ := m.Join("call", "A")
+	b, _ := m.Join("call", "B")
+	a.MarkConnected()
+	b.MarkConnected()
+	a.Drop()
+	if _, err := m.Reattach("call", a.Token()); err != nil {
+		t.Fatalf("reattach: %v", err)
+	}
+	if clk.pending() != 0 {
+		t.Fatalf("grace timers pending after reattach = %d, want 0", clk.pending())
+	}
+
+	a.Drop() // the reattached socket closed before MarkConnected
+	if clk.pending() != 1 {
+		t.Fatalf("grace timers pending after the second drop = %d, want 1", clk.pending())
+	}
+	a.Drop() // a repeat must not stack a second timer
+	if clk.pending() != 1 {
+		t.Fatalf("grace timers pending after a repeated drop = %d, want 1", clk.pending())
+	}
+	rec.mu.Lock()
+	n := 0
+	for _, e := range rec.events {
+		if e.Type == room.EventParticipantState && e.Participant == a.ID() && e.State == room.StateReconnecting {
+			n++
+		}
+	}
+	rec.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("reconnecting events = %d, want 1 (no repeat for a slot already reconnecting)", n)
+	}
+
+	clk.fireAll()
+	if st := a.State(); st != room.StateLeft {
+		t.Fatalf("state = %v, want left after the second grace window", st)
+	}
+	if st := b.State(); st != room.StateConnected {
+		t.Fatalf("B state = %v, want connected", st)
+	}
+}
+
+// A drop that arrives while a reattached page is still connecting (the old
+// transport closing late) starts a window the fresh connection then cancels.
+func TestConnectAfterReattachAndLateDropKeepsSlot(t *testing.T) {
+	m, clk, _ := newManager(t, 30*time.Second)
+	a, _ := m.Join("call", "A")
+	a.MarkConnected()
+	a.Drop()
+	if _, err := m.Reattach("call", a.Token()); err != nil {
+		t.Fatalf("reattach: %v", err)
+	}
+	a.Drop()
+	a.MarkConnected()
+	if clk.pending() != 0 {
+		t.Fatalf("grace timers pending after connect = %d, want 0", clk.pending())
+	}
+	clk.fireAll()
+	if st := a.State(); st != room.StateConnected {
+		t.Fatalf("state = %v, want connected", st)
+	}
+}
+
 func TestGraceExpiryEvictsSlot(t *testing.T) {
 	m, clk, rec := newManager(t, 30*time.Second)
 	a, _ := m.Join("call", "A")
