@@ -45,6 +45,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -137,6 +139,72 @@ func (c *Client) Any(ctx context.Context, path, token string, body []byte) (Repl
 		return Reply{}, err
 	}
 	return c.ask(ctx, CallsKey, 0, newJob(path, token, body, expires))
+}
+
+// All asks every live gateway, draining ones included (they still hold
+// calls), about something one of them may hold, and waits for every reply
+// until ctx's deadline (10 s if it has none). The first reply that is not a
+// 404 wins (the lowest status if there are several); if every gateway
+// answered 404, that 404 is the reply. Otherwise, some gateway stayed silent
+// and none claimed the request, so the outcome is unknown: ErrNoReply.
+func (c *Client) All(ctx context.Context, path, token string, body []byte) (Reply, error) {
+	live, err := gwbeat.Live(ctx, c.rdb)
+	if err != nil {
+		return Reply{}, err
+	}
+	if len(live) == 0 {
+		return Reply{}, ErrNoGateway
+	}
+	ctx, cancel := withDeadline(ctx)
+	defer cancel()
+	expires, err := c.expires(ctx)
+	if err != nil {
+		return Reply{}, err
+	}
+	type answer struct {
+		rep Reply
+		err error
+	}
+	answers := make([]answer, len(live))
+	var wg sync.WaitGroup
+	for i, g := range live {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rep, err := c.ask(ctx, GatewayKey(g.ID), gatewayTTL, newJob(path, token, body, expires))
+			answers[i] = answer{rep, err}
+		}()
+	}
+	wg.Wait()
+
+	var best, notFound *Reply
+	var silent error
+	for i := range answers {
+		a := &answers[i]
+		switch {
+		case a.err != nil:
+			if silent == nil {
+				silent = a.err
+			}
+		case a.rep.Status == http.StatusNotFound:
+			if notFound == nil {
+				notFound = &a.rep
+			}
+		case best == nil || a.rep.Status < best.Status:
+			best = &a.rep
+		}
+	}
+	switch {
+	case best != nil:
+		return *best, nil
+	case silent == nil:
+		return *notFound, nil
+	case errors.Is(silent, ErrNoReply):
+		return Reply{}, ErrNoReply
+	default:
+		// A job that could not even be queued is a gateway that never answered.
+		return Reply{}, fmt.Errorf("%w: %w", ErrNoReply, silent)
+	}
 }
 
 // withDeadline gives ctx the default deadline when it has none.

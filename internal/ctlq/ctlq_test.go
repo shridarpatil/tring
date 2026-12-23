@@ -229,3 +229,103 @@ func TestLateReplyExpires(t *testing.T) {
 		t.Fatalf("reply key TTL = %v, want within 30s", ttl)
 	}
 }
+
+func TestAllOneGatewayAnswers(t *testing.T) {
+	rdb := testRedis(t)
+	beat(t, rdb, gwbeat.Info{ID: "gw-a"})
+	beat(t, rdb, gwbeat.Info{ID: "gw-b"})
+	serve(t, rdb, "gw-a", answer(http.StatusNotFound, `{"error":"x"}`), yes)
+	serve(t, rdb, "gw-b", answer(http.StatusAccepted, `{"ok":true}`), yes)
+	rep, err := NewClient(rdb).All(ctxFor(t, 5*time.Second), "/control/transfer", "tok", []byte(`{}`))
+	if err != nil || rep.Status != http.StatusAccepted || string(rep.Body) != `{"ok":true}` {
+		t.Fatalf("reply = %d %q, %v; want 202", rep.Status, rep.Body, err)
+	}
+}
+
+func TestAllEveryone404(t *testing.T) {
+	rdb := testRedis(t)
+	beat(t, rdb, gwbeat.Info{ID: "gw-a"})
+	beat(t, rdb, gwbeat.Info{ID: "gw-b"})
+	serve(t, rdb, "gw-a", answer(http.StatusNotFound, `{"error":"x"}`), yes)
+	serve(t, rdb, "gw-b", answer(http.StatusNotFound, `{"error":"x"}`), yes)
+	rep, err := NewClient(rdb).All(ctxFor(t, 5*time.Second), "/control/transfer", "tok", []byte(`{}`))
+	if err != nil || rep.Status != http.StatusNotFound || string(rep.Body) != `{"error":"x"}` {
+		t.Fatalf("reply = %d %q, %v; want 404", rep.Status, rep.Body, err)
+	}
+}
+
+func TestAllNoGateway(t *testing.T) {
+	rdb := testRedis(t)
+	_, err := NewClient(rdb).All(ctxFor(t, time.Second), "/control/transfer", "tok", []byte(`{}`))
+	if !errors.Is(err, ErrNoGateway) {
+		t.Fatalf("err = %v, want ErrNoGateway", err)
+	}
+}
+
+// A draining gateway still holds its calls, so it is still asked about them,
+// even though it takes no new ones.
+func TestAllDrainingGatewayStillAsked(t *testing.T) {
+	rdb := testRedis(t)
+	beat(t, rdb, gwbeat.Info{ID: "gw-a", Draining: true})
+	serve(t, rdb, "gw-a", answer(http.StatusAccepted, `{}`), func() bool { return false })
+	rep, err := NewClient(rdb).All(ctxFor(t, 5*time.Second), "/control/transfer", "tok", []byte(`{}`))
+	if err != nil || rep.Status != http.StatusAccepted {
+		t.Fatalf("reply = %+v, %v; want 202", rep, err)
+	}
+}
+
+func TestAllSilentGatewayButAnswerFound(t *testing.T) {
+	rdb := testRedis(t)
+	beat(t, rdb, gwbeat.Info{ID: "gw-a"})
+	beat(t, rdb, gwbeat.Info{ID: "gw-b"})
+	serve(t, rdb, "gw-b", answer(http.StatusAccepted, `{}`), yes)
+	start := time.Now()
+	rep, err := NewClient(rdb).All(ctxFor(t, 400*time.Millisecond), "/control/transfer", "tok", []byte(`{}`))
+	if err != nil || rep.Status != http.StatusAccepted {
+		t.Fatalf("reply = %+v, %v; want 202", rep, err)
+	}
+	if el := time.Since(start); el < 350*time.Millisecond {
+		t.Fatalf("All returned after %v, before the deadline: it did not wait for the silent gateway", el)
+	}
+	if n, _ := rdb.LLen(context.Background(), GatewayKey("gw-a")).Result(); n != 0 {
+		t.Fatalf("LLEN gw-a = %d, want 0: the unread job is still queued", n)
+	}
+}
+
+func TestAllSilentGatewayNoAnswer(t *testing.T) {
+	rdb := testRedis(t)
+	beat(t, rdb, gwbeat.Info{ID: "gw-a"})
+	beat(t, rdb, gwbeat.Info{ID: "gw-b"})
+	serve(t, rdb, "gw-b", answer(http.StatusNotFound, `{}`), yes)
+	_, err := NewClient(rdb).All(ctxFor(t, 400*time.Millisecond), "/control/transfer", "tok", []byte(`{}`))
+	if !errors.Is(err, ErrNoReply) {
+		t.Fatalf("err = %v, want ErrNoReply", err)
+	}
+	if n, _ := rdb.LLen(context.Background(), GatewayKey("gw-a")).Result(); n != 0 {
+		t.Fatalf("LLEN gw-a = %d, want 0: the unread job is still queued", n)
+	}
+}
+
+func TestGatewayQueueExpires(t *testing.T) {
+	rdb := testRedis(t)
+	ctx := context.Background()
+	beat(t, rdb, gwbeat.Info{ID: "gw-a"})
+	done := make(chan error, 1)
+	go func() {
+		_, err := NewClient(rdb).All(ctxFor(t, time.Second), "/control/transfer", "tok", []byte(`{}`))
+		done <- err
+	}()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if n, _ := rdb.LLen(ctx, GatewayKey("gw-a")).Result(); n == 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if ttl, _ := rdb.TTL(ctx, GatewayKey("gw-a")).Result(); ttl <= 0 || ttl > 60*time.Second {
+		t.Fatalf("gateway list TTL = %v, want within 60s", ttl)
+	}
+	if err := <-done; !errors.Is(err, ErrNoReply) {
+		t.Fatalf("err = %v, want ErrNoReply", err)
+	}
+}
