@@ -3,6 +3,7 @@ package presence
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"sync"
 	"time"
 
@@ -32,6 +33,25 @@ type backend interface {
 	// probe is the one batched read: which of keys exist and which of zsets
 	// hold a member scored above min. ok=false when it could not answer.
 	probe(ctx context.Context, keys, zsets []string, min int64) (exists, above []bool, ok bool)
+	// zrangeAbove lists the members of zset scored above min. ok=false when it
+	// could not answer.
+	zrangeAbove(ctx context.Context, zset string, min int64) ([]string, bool)
+
+	// setAndZAdd is set of key and zadd of member to zset as one write.
+	setAndZAdd(ctx context.Context, key string, val []byte, ttl time.Duration,
+		zset, member string, score, pruneMax int64, zttl time.Duration) error
+	// compareDeleteAndZRem is compareDelete of key and, only when that
+	// deleted it, the removal of member from zset, as one write that no other
+	// write can land in the middle of. It prunes zset at or below pruneMax.
+	compareDeleteAndZRem(ctx context.Context, key, owner, zset, member string, pruneMax int64) (bool, error)
+	// setAll sets every key in vals with ttl as one write.
+	setAll(ctx context.Context, vals map[string][]byte, ttl time.Duration)
+	// compareDeleteWith is compareDelete of key plus, as one write, the
+	// unconditional delete of every key in also.
+	compareDeleteWith(ctx context.Context, key, owner string, also ...string) (bool, error)
+	// compareJSONDelete deletes key only while it holds a JSON object whose
+	// string fields named in want equal those values.
+	compareJSONDelete(ctx context.Context, key string, want map[string]string) (bool, error)
 }
 
 // cacheBackend is the Redis backend, over internal/cache.
@@ -75,6 +95,31 @@ func (b cacheBackend) zrem(ctx context.Context, key, member string, pruneMax int
 
 func (b cacheBackend) probe(ctx context.Context, keys, zsets []string, min int64) ([]bool, []bool, bool) {
 	return b.c.Probe(ctx, keys, zsets, min)
+}
+
+func (b cacheBackend) zrangeAbove(ctx context.Context, zset string, min int64) ([]string, bool) {
+	return b.c.ZRangeAbove(ctx, zset, min)
+}
+
+func (b cacheBackend) setAndZAdd(ctx context.Context, key string, val []byte, ttl time.Duration,
+	zset, member string, score, pruneMax int64, zttl time.Duration) error {
+	return b.c.SetAndZAdd(ctx, key, val, ttl, zset, member, score, pruneMax, zttl)
+}
+
+func (b cacheBackend) compareDeleteAndZRem(ctx context.Context, key, owner, zset, member string, pruneMax int64) (bool, error) {
+	return b.c.CompareDeleteAndZRem(ctx, key, owner, zset, member, pruneMax)
+}
+
+func (b cacheBackend) setAll(ctx context.Context, vals map[string][]byte, ttl time.Duration) {
+	b.c.SetAll(ctx, vals, ttl)
+}
+
+func (b cacheBackend) compareDeleteWith(ctx context.Context, key, owner string, also ...string) (bool, error) {
+	return b.c.CompareDeleteWith(ctx, key, owner, also...)
+}
+
+func (b cacheBackend) compareJSONDelete(ctx context.Context, key string, want map[string]string) (bool, error) {
+	return b.c.CompareJSONDelete(ctx, key, want)
 }
 
 // memSweepEvery bounds how often a write scans the whole in-process store for
@@ -243,6 +288,13 @@ func (m *memBackend) zadd(_ context.Context, key, member string, score, pruneMax
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := m.now()
+	m.zaddLocked(key, member, score, pruneMax, ttl, now)
+	m.wrote(now)
+	return nil
+}
+
+// zaddLocked is zadd's write. Caller holds mu.
+func (m *memBackend) zaddLocked(key, member string, score, pruneMax int64, ttl time.Duration, now time.Time) {
 	z, ok := m.liveZSet(key, now)
 	if !ok {
 		z = &memZSet{members: map[string]int64{}}
@@ -251,23 +303,114 @@ func (m *memBackend) zadd(_ context.Context, key, member string, score, pruneMax
 	z.prune(pruneMax)
 	z.members[member] = score
 	z.exp = expiry(now, ttl)
-	m.wrote(now)
-	return nil
 }
 
 func (m *memBackend) zrem(_ context.Context, key, member string, pruneMax int64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	z, ok := m.liveZSet(key, m.now())
+	m.zremLocked(key, member, pruneMax, m.now())
+	return nil
+}
+
+// zremLocked removes member (when non-empty) and prunes. Caller holds mu.
+func (m *memBackend) zremLocked(key, member string, pruneMax int64, now time.Time) {
+	z, ok := m.liveZSet(key, now)
 	if !ok {
-		return nil
+		return
 	}
-	delete(z.members, member)
+	if member != "" {
+		delete(z.members, member)
+	}
 	z.prune(pruneMax)
 	if len(z.members) == 0 { // Redis deletes an empty set
 		delete(m.zsets, key)
 	}
+}
+
+func (m *memBackend) zrangeAbove(_ context.Context, zset string, min int64) ([]string, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.reads++
+	z, ok := m.liveZSet(zset, m.now())
+	if !ok {
+		return []string{}, true
+	}
+	out := []string{}
+	for mem, score := range z.members {
+		if score > min {
+			out = append(out, mem)
+		}
+	}
+	return out, true
+}
+
+func (m *memBackend) setAndZAdd(_ context.Context, key string, val []byte, ttl time.Duration,
+	zset, member string, score, pruneMax int64, zttl time.Duration) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.now()
+	m.kv[key] = memVal{val: bytes.Clone(val), exp: expiry(now, ttl)}
+	m.zaddLocked(zset, member, score, pruneMax, zttl, now)
+	m.wrote(now)
 	return nil
+}
+
+func (m *memBackend) compareDeleteAndZRem(_ context.Context, key, owner, zset, member string, pruneMax int64) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.now()
+	v, ok := m.liveVal(key, now)
+	if !ok || string(v.val) != owner {
+		m.zremLocked(zset, "", pruneMax, now)
+		return false, nil
+	}
+	delete(m.kv, key)
+	m.zremLocked(zset, member, pruneMax, now)
+	return true, nil
+}
+
+func (m *memBackend) setAll(_ context.Context, vals map[string][]byte, ttl time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.now()
+	for k, v := range vals {
+		m.kv[k] = memVal{val: bytes.Clone(v), exp: expiry(now, ttl)}
+	}
+	m.wrote(now)
+}
+
+func (m *memBackend) compareDeleteWith(_ context.Context, key, owner string, also ...string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	deleted := false
+	if v, ok := m.liveVal(key, m.now()); ok && string(v.val) == owner {
+		delete(m.kv, key)
+		deleted = true
+	}
+	for _, k := range also {
+		delete(m.kv, k)
+	}
+	return deleted, nil
+}
+
+func (m *memBackend) compareJSONDelete(_ context.Context, key string, want map[string]string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	v, ok := m.liveVal(key, m.now())
+	if !ok {
+		return false, nil
+	}
+	var obj map[string]any
+	if json.Unmarshal(v.val, &obj) != nil {
+		return false, nil
+	}
+	for f, w := range want {
+		if got, ok := obj[f].(string); !ok || got != w {
+			return false, nil
+		}
+	}
+	delete(m.kv, key)
+	return true, nil
 }
 
 func (z *memZSet) prune(max int64) {

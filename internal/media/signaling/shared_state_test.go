@@ -156,7 +156,7 @@ func TestAgentInWrapUpElsewhereIsNotRung(t *testing.T) {
 	e := twoServers(t)
 	alice := e.agentOnA("alice")
 	call := uuid.NewString()
-	e.store.SetWrapUp(context.Background(), e.tenant, "alice", call, time.Minute) // B's wrap-up
+	e.store.SetWrapUp(context.Background(), e.tenant, "alice", call, time.Now().Add(time.Minute), false, time.Minute) // B's wrap-up
 
 	notRung(t, "alice", alice, e.ring(ivrdrive.Target{Team: "sales"}, false, "alice"))
 	if e.a.targetReachable(context.Background(), e.tenant, "alice", "") {
@@ -289,6 +289,10 @@ func (failingReads) Ringable(context.Context, string, []string) (map[string]bool
 func (failingReads) CachedAvailabilityMany(context.Context, string, []string) (map[string]bool, map[string]bool, bool) {
 	return nil, nil, false
 }
+
+func (failingReads) OnlineAgents(context.Context, string) ([]string, bool) { return nil, false }
+
+func (failingReads) IsOnline(context.Context, string, string) bool { return false }
 
 func TestStoreUnavailableRingsNobody(t *testing.T) {
 	t.Parallel()
@@ -478,9 +482,9 @@ func (d *droppingFacts) SetOnCall(ctx context.Context, tenant, sip, holder strin
 	}
 }
 
-func (d *droppingFacts) SetWrapUp(ctx context.Context, tenant, sip, callID string, ttl time.Duration) {
+func (d *droppingFacts) SetWrapUp(ctx context.Context, tenant, sip, callID string, endsAt time.Time, require bool, ttl time.Duration) {
 	if !d.dropWrapUp {
-		d.Store.SetWrapUp(ctx, tenant, sip, callID, ttl)
+		d.Store.SetWrapUp(ctx, tenant, sip, callID, endsAt, require, ttl)
 	}
 }
 

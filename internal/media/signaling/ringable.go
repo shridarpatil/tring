@@ -11,6 +11,8 @@ import (
 type factReader interface {
 	Ringable(ctx context.Context, tenant string, sips []string) (map[string]bool, bool)
 	CachedAvailabilityMany(ctx context.Context, tenant string, sips []string) (available, known map[string]bool, ok bool)
+	OnlineAgents(ctx context.Context, tenant string) ([]string, bool)
+	IsOnline(ctx context.Context, tenant, sip string) bool
 }
 
 // presenceReads returns where ring decisions read the presence facts.
@@ -83,6 +85,27 @@ func (s *Server) ringable(ctx context.Context, tenant string, sips []string) map
 		}
 	}
 	return out
+}
+
+// onlineAgents lists the tenant's online agents, for a ring-all with no
+// member list. Bounded like the other ring reads; a store that cannot answer
+// means nobody. Never call it with s.mu held.
+func (s *Server) onlineAgents(ctx context.Context, tenant string) []string {
+	ctx, cancel := s.ringCtx(ctx)
+	defer cancel()
+	sips, ok := s.presenceReads().OnlineAgents(ctx, tenant)
+	if !ok {
+		return nil
+	}
+	return sips
+}
+
+// agentOnline reports whether the agent's online fact is live: some process
+// holds their presence socket. A store that cannot answer in time means no.
+func (s *Server) agentOnline(ctx context.Context, tenant, sip string) bool {
+	ctx, cancel := s.ringCtx(ctx)
+	defer cancel()
+	return s.presenceReads().IsOnline(ctx, tenant, sip)
 }
 
 // busyHereLocked reports whether this gateway itself has the agent busy: a

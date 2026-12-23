@@ -13,6 +13,7 @@ import (
 	"github.com/gobwas/ws/wsutil"
 	"github.com/google/uuid"
 
+	"github.com/shridarpatil/tring/internal/events"
 	"github.com/shridarpatil/tring/internal/media/room"
 	"github.com/shridarpatil/tring/internal/presence"
 )
@@ -61,8 +62,8 @@ func (r *factRecorder) ClearOnCall(ctx context.Context, tenant, sip, holder stri
 	return err
 }
 
-func (r *factRecorder) SetWrapUp(ctx context.Context, tenant, sip, callID string, ttl time.Duration) {
-	r.Store.SetWrapUp(ctx, tenant, sip, callID, ttl)
+func (r *factRecorder) SetWrapUp(ctx context.Context, tenant, sip, callID string, endsAt time.Time, require bool, ttl time.Duration) {
+	r.Store.SetWrapUp(ctx, tenant, sip, callID, endsAt, require, ttl)
 	r.record(ctx, "SetWrapUp", tenant, sip)
 }
 
@@ -107,6 +108,10 @@ func newFactsEnv(t *testing.T) *factsEnv {
 		log:       slog.Default(),
 		facts:     rec,
 	}
+	bus := events.NewLocal()
+	t.Cleanup(bus.Close)
+	wire(bus, s)
+	s.cfg.Bus = bus
 	return &factsEnv{t: t, s: s, store: store, rec: rec, wl: wl, rooms: room.NewManager(room.Options{}), tenant: uuid.NewString()}
 }
 
@@ -497,9 +502,9 @@ func (f *stallingFacts) ClearOnCall(ctx context.Context, tenant, sip, holder str
 	return f.Store.ClearOnCall(ctx, tenant, sip, holder)
 }
 
-func (f *stallingFacts) SetWrapUp(ctx context.Context, tenant, sip, callID string, ttl time.Duration) {
+func (f *stallingFacts) SetWrapUp(ctx context.Context, tenant, sip, callID string, endsAt time.Time, require bool, ttl time.Duration) {
 	if !f.stall(ctx, sip) {
-		f.Store.SetWrapUp(ctx, tenant, sip, callID, ttl)
+		f.Store.SetWrapUp(ctx, tenant, sip, callID, endsAt, require, ttl)
 	}
 }
 

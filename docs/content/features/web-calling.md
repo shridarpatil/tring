@@ -79,7 +79,7 @@ For waiting music, upload an audio file to the audio library and select it as th
    The response is `{ token, expires_at, gateway_url, ice_servers }`. The path accepts the agent UUID or its `sip_username`, so you can key agents by your own user id.
 
 2. Your page loads the [agent widget](/tring/sdk/agent-widget/) (or the [JavaScript API](/tring/sdk/javascript-api/)) pointing at your token endpoint. It opens a **presence** socket to `/rtc` and registers as online. Presence is kept in Redis and refreshed every 10 seconds; an agent that disconnects drops out within 30 seconds.
-3. When routing picks the agent, the gateway pushes an `incoming` message with a caller label. The agent accepts by joining the call's room on a second socket, or declines (the router moves to the next agent at once).
+3. When routing picks the agent, the gateway running the call publishes an `incoming` message with a caller label on the events bus, and the gateway holding the agent's presence socket sends it down that socket. The agent accepts by joining the call's room on a second socket, or declines (the router moves to the next agent at once).
 4. While joined, the agent can hold, resume, transfer and send DTMF. See [Call control](/tring/features/call-control/).
 
 The token is only used to open sockets, so a 5-minute lifetime is enough; the widget fetches a fresh one from your endpoint when it reconnects. Agents cannot place calls from the browser through the SDK; outbound calls go through your backend (see [Outbound calls](/tring/features/outbound-calls/)).

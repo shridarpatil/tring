@@ -109,6 +109,15 @@ type Config struct {
 	// Events publishes dashboard live-update events (presence, queue depth) to
 	// the shared Redis bus the api Hub subscribes to. nil = events disabled.
 	Events events.Sink
+	// Bus carries messages for agents' presence sockets (agent.deliver) and
+	// their declines (agent.decline) between the gateway running a call and the
+	// process holding the agent's socket (*events.Publisher with Redis, an
+	// *events.Local without). Whoever builds it registers DeliverAgent and
+	// DeclineFromBus on its subscriber. Kept apart from Events, the dashboard
+	// feed: these are per-agent /rtc payloads, not dashboard events. nil: New
+	// uses an in-process bus wired to this server, as a lone gateway without
+	// Redis does.
+	Bus events.Sink
 	// Supervisors records supervisor session audit (internal/callcdr implements
 	// it). nil → no audit. Best-effort.
 	Supervisors SupervisorLog
@@ -295,6 +304,7 @@ type Server struct {
 	agentDials   map[string]int                                       // "tenant|sip" → that agent's outbound calls in progress
 	wrapUps      map[string]*wrapUp                                   // "tenant|sip" → agent in after-call wrap-up run by this gateway: its timer and form (wrapup.go); rings read the shared fact
 	clears       map[pendingClear]time.Time                           // fact clears that failed → when the fact lapses by itself; refreshFacts retries them (agents.go)
+	outboxes     map[*conn]*agentOutbox                               // presence socket → its ordered delivery queue for bus messages (agentbus.go)
 	pulled       pulls                                                // queued calls pulled, awaiting their INVITE (inbound.go)
 
 	draining  atomic.Bool  // shutting down: no new calls (drain.go)
@@ -330,6 +340,9 @@ type Server struct {
 	// ringTimeout bounds the reads behind one ring decision (ringReadTimeout;
 	// shortened by tests).
 	ringTimeout time.Duration
+	// busTimeout bounds publishing one batch of bus messages
+	// (busPublishTimeout; lengthened by tests).
+	busTimeout time.Duration
 	// onlineClearHook, when set, runs on a closing presence socket just
 	// before it decides whether to clear the online fact (tests only).
 	onlineClearHook func()
@@ -378,6 +391,16 @@ func New(cfg Config) *Server {
 		dialing:      make(map[room.RoomID]bool),
 		agentDials:   make(map[string]int),
 		wrapUps:      make(map[string]*wrapUp),
+		outboxes:     make(map[*conn]*agentOutbox),
+	}
+	// Rings, cancels and wrap-up forms reach an agent's socket only through
+	// the bus, also when the socket is on this gateway. A server given none
+	// (a gateway without Redis, tests) gets an in-process one of its own.
+	if cfg.Bus == nil {
+		local := events.NewLocal()
+		local.On(events.TypeAgentDeliver, s.DeliverAgent)
+		local.On(events.TypeAgentDecline, s.DeclineFromBus)
+		s.cfg.Bus = local
 	}
 	// Build the shared routing engine from Redis-backed backends when a cache is
 	// wired (so the queue/reservations/depth line up with the FreeSWITCH plane on
@@ -759,7 +782,15 @@ func (s *Server) readLoop(c *conn, p *room.Participant, tenant uuid.UUID, isAgen
 		s.mu.Unlock()
 		_ = c.Close()
 		if current {
+			// A slot already reconnecting (a reattached page closed before its
+			// media came back) gets no new state event from Drop, so its
+			// resume fact is re-asserted here: the next reload, on whichever
+			// process, must still be offered the call.
+			held := p.State() == room.StateReconnecting
 			p.Drop() // live socket lost → reconnecting; grace expiry (or bye) finalizes teardown
+			if held {
+				s.legDropped(p.ID())
+			}
 		}
 	}()
 	for {
@@ -915,6 +946,16 @@ func (s *Server) routeEvent(e room.Event) {
 	// NOTE: the "agent answered" CDR + recording-sink wiring lives in handleWS
 	// (where the agent's JWT SIP is known), not here — this emitter fires DURING
 	// rooms.Join, before s.conns/identity is set.
+	// An agent leg's reconnect window is a shared fact (the resume-call a
+	// reloaded page is offered, from any process).
+	if e.Type == room.EventParticipantState {
+		switch e.State {
+		case room.StateReconnecting:
+			s.legDropped(e.Participant)
+		case room.StateConnected:
+			s.legBack(e.Participant)
+		}
+	}
 	if e.Type == room.EventParticipantLeft {
 		s.sfu.Leave(e.Room, e.Participant)
 		s.dropConn(e.Participant)

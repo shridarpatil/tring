@@ -15,6 +15,18 @@ The `tring-gateway` container drains on restart: it stops taking new calls and l
 
 The `tring` container (REST API and console) holds no calls. To restart or upgrade only it, leaving live calls alone, run `docker compose up -d tring`.
 
+## One-time: rings travel on the events bus
+
+From this release a gateway rings an agent by publishing the ring on the events bus (Redis pub/sub), and the gateway holding the agent's presence socket delivers it, also when that is the same gateway. Cancels and the wrap-up form travel the same way. See [rings on the events bus](/tring/architecture/state-and-ha/#rings-on-the-events-bus).
+
+1. Restart the api and the gateway together, outside call hours (`docker compose pull && docker compose up -d`).
+2. While old and new code run side by side, rings are lost and time out as no-answers, and a ring-all can miss agents whose presence socket is on a gateway still on the old code. This ends once both are on the new release.
+3. Redis pub/sub is now on the path of every ring. A ring published during a Redis blip is lost and times out as a no-answer; nothing is retried.
+4. The gateway now refuses to start when Redis is configured but only partly reachable at boot (some of the presence cache, the event publisher and the event subscriber connected, some did not). The startup error names the failed part and the process exits. (If the part that failed is the presence cache and gateway auth is on, the gateway exits earlier with the auth error, which does not name a part.) Fix Redis, or unset `TRING_REDIS_ADDR` to run a single gateway without Redis. A Redis that is wholly unreachable at boot is handled as before: see [database and cache](/tring/getting-started/configuration/#2-database-and-cache).
+5. Keep the hosts' clocks within a few seconds of each other: each ring carries an expiry, its ring time plus 5 s, that the gateway holding the socket compares with its own clock. A popup is withdrawn early only when that clock is ahead of the ringing gateway's by more than 5 s.
+
+An inbound call pulled by any gateway can now ring any agent. More than one gateway is still not supported: restarting the gateway that holds the presence sockets disconnects every agent until their widget reconnects, and click-to-call, connect, campaigns and the api's control requests still go to one gateway address.
+
 ## One-time: agent state moves to three keys in Redis
 
 From this release the gateway decides whether to ring an agent from three Redis facts (online, on a call, in wrap-up) instead of its own memory. See [agent state in Redis](/tring/architecture/state-and-ha/#agent-state-in-redis).
@@ -25,7 +37,7 @@ From this release the gateway decides whether to ring an agent from three Redis 
 4. With Redis, a wrap-up now survives a gateway restart: the agent stays in wrap-up for the remaining time plus 10 s, click-to-call for them answers "agent busy" meanwhile, and they have no form to save that would end it early.
 5. If Redis is unreachable, nobody is rung until it is back.
 
-This release does not yet make a second gateway usable: a ring is delivered only by the gateway holding the agent's presence socket.
+In that release a second gateway was not yet usable: a ring was delivered only by the gateway holding the agent's presence socket. [Rings on the events bus](#one-time-rings-travel-on-the-events-bus) changes that.
 
 ## One-time: the api serves `/rtc`
 

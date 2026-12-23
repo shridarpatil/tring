@@ -231,3 +231,34 @@ func TestLastPrunedWithLastSubscriber(t *testing.T) {
 		t.Fatalf("after drop last = %d entries, want 0", n)
 	}
 }
+
+// A message is its channel's tenant's, whatever its envelope claims: it reaches
+// that tenant's handlers and subscribers, never the named one's.
+func TestTenantComesFromTheChannel(t *testing.T) {
+	h := newTestHub()
+	h.Forward(TypeCallEnded)
+	var gotTenant string
+	h.On(TypeAgentStatus, func(tenant string, _ json.RawMessage) { gotTenant = tenant })
+	mine, theirs := h.Subscribe("t1"), h.Subscribe("t2")
+
+	for _, typ := range []string{TypeAgentStatus, TypeCallEnded} {
+		payload, err := encode("t2", typ, map[string]any{}, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.receive(Channel("t1"), string(payload))
+	}
+	if gotTenant != "t1" {
+		t.Fatalf("handler got tenant %q, want the channel's t1", gotTenant)
+	}
+	select {
+	case <-mine.Frames():
+	default:
+		t.Fatal("the channel's tenant got no frame")
+	}
+	select {
+	case f := <-theirs.Frames():
+		t.Fatalf("the envelope's tenant got %q", f)
+	default:
+	}
+}

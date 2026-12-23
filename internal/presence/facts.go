@@ -2,6 +2,7 @@ package presence
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 )
 
@@ -18,24 +19,33 @@ func wrapUpKey(tenant, sip string) string {
 }
 
 // SetOnline records that holder (the process with the agent's presence
-// socket) has the agent online, or refreshes it, for TTL. It overwrites
-// another holder's value: the newest presence socket owns the agent.
+// socket) has the agent online, or refreshes it, for the online TTL. It
+// overwrites another holder's value: the newest presence socket owns the
+// agent. The agent's entry in the tenant's online set (OnlineAgents), scored
+// with the same expiry in wall-clock ms, is written in the same write, and
+// lapsed entries are pruned.
 func (s *Store) SetOnline(ctx context.Context, tenant, sip, holder string) {
 	if !s.Enabled() {
 		return
 	}
-	s.b.set(ctx, onlineKey(tenant, sip), []byte(holder), TTL)
+	now := s.now()
+	_ = s.b.setAndZAdd(ctx, onlineKey(tenant, sip), []byte(holder), s.onlineTTL,
+		onlineSetKey(tenant), sip, now.Add(s.onlineTTL).UnixMilli(), now.UnixMilli(), 2*s.onlineTTL)
 }
 
 // ClearOnline removes the online fact only if holder still holds it, so an
-// older socket closing never logs out the agent a newer one took over. It
-// returns an error only when the store could not be asked: another holder's
-// value, or none, is not a failure.
+// older socket closing never logs out the agent a newer one took over. The
+// agent leaves the tenant's online set in the same atomic write, and only
+// when the fact was holder's: a newer holder's SetOnline can never land
+// between the two and be left without its entry. It returns an error only
+// when the store could not be asked: another holder's value, or none, is not
+// a failure.
 func (s *Store) ClearOnline(ctx context.Context, tenant, sip, holder string) error {
 	if !s.Enabled() {
 		return nil
 	}
-	_, err := s.b.compareDelete(ctx, onlineKey(tenant, sip), holder)
+	_, err := s.b.compareDeleteAndZRem(ctx, onlineKey(tenant, sip), holder,
+		onlineSetKey(tenant), sip, s.now().UnixMilli())
 	return err
 }
 
@@ -64,25 +74,35 @@ func (s *Store) ClearOnCall(ctx context.Context, tenant, sip, holder string) err
 }
 
 // SetWrapUp records that the agent is in wrap-up after callID until ttl
-// passes, replacing an earlier call's wrap-up. A non-positive ttl writes
-// nothing: a wrap-up key without expiry would keep the agent unringable for
-// good.
-func (s *Store) SetWrapUp(ctx context.Context, tenant, sip, callID string, ttl time.Duration) {
+// passes, replacing an earlier call's wrap-up, together with what the form
+// needs (WrapUpFor): its deadline endsAt, kept at millisecond precision as
+// wall-clock ms, and whether a disposition is required. Both keys are written
+// with the same ttl in one write, so a refresh re-asserts both. A non-positive
+// ttl writes nothing: a wrap-up key without expiry would keep the agent
+// unringable for good.
+func (s *Store) SetWrapUp(ctx context.Context, tenant, sip, callID string, endsAt time.Time, require bool, ttl time.Duration) {
 	if !s.Enabled() || ttl <= 0 {
 		return
 	}
-	s.b.set(ctx, wrapUpKey(tenant, sip), []byte(callID), ttl)
+	form, _ := json.Marshal(wrapUpFormVal{EndsAtMS: endsAt.UnixMilli(), Require: require})
+	s.b.setAll(ctx, map[string][]byte{
+		wrapUpKey(tenant, sip):             []byte(callID),
+		wrapUpFormKey(tenant, sip, callID): form,
+	}, ttl)
 }
 
 // ClearWrapUp ends the wrap-up only if it is still for callID, so a late clear
-// for an earlier call never cuts short a newer one. It returns an error only
-// when the store could not be asked: a wrap-up for another call, or none, is
-// not a failure, so a caller retrying until success never fights a newer one.
+// for an earlier call never cuts short a newer one. callID's form goes in the
+// same write either way: it is that call's alone, so it is stale once the call
+// is cleared, and another call's form is never touched. It returns an error
+// only when the store could not be asked: a wrap-up for another call, or
+// none, is not a failure, so a caller retrying until success never fights a
+// newer one.
 func (s *Store) ClearWrapUp(ctx context.Context, tenant, sip, callID string) error {
 	if !s.Enabled() {
 		return nil
 	}
-	_, err := s.b.compareDelete(ctx, wrapUpKey(tenant, sip), callID)
+	_, err := s.b.compareDeleteWith(ctx, wrapUpKey(tenant, sip), callID, wrapUpFormKey(tenant, sip, callID))
 	return err
 }
 

@@ -223,6 +223,7 @@ func startGateway(d *deps) (*gatewayRole, error) {
 		Campaigns:        campaignStore, // CDRs + recordings (one path for web + phone)
 		Cache:            redisCache,    // publish web team-queue depth for the dashboard
 		Events:           d.pub,
+		Bus:              d.agentBus(),   // rings, cancels and wrap-up forms for agents' presence sockets
 		Supervisors:      supervisors,    // supervisor session audit (nil DB → nil, no audit)
 		HTTP:             ivrHTTP,        // SSRF-guarded client for IVR http_callback nodes
 		Webhooks:         webhooks,       // IVR node webhooks (nil without a DB)
@@ -237,10 +238,19 @@ func startGateway(d *deps) (*gatewayRole, error) {
 	// live: forward each to the agent's presence socket if they're connected
 	// here. Best-effort: without Redis the agent only learns it on reconnect.
 	// Its own Hub, not the api role's: this one only uses On, and each Hub's
-	// registrations must finish before its Run.
+	// registrations must finish before its Run. Every On handler runs on the
+	// Hub's one read loop, shared with rings, so none may block: the push is
+	// queued on the agent's socket, and a team change only bumps a counter.
 	g.hub, err = events.NewHub(k.String("redis_addr"), k.String("redis_password"), logger)
 	if err != nil {
-		logger.Warn("redis unavailable, live agent availability disabled", "err", err)
+		logger.Warn("redis unavailable for the gateway's event subscriber", "err", err)
+	}
+	// Rings travel the bus and are decided from the presence store: both must
+	// be Redis, or both in-process. A half-connected Redis would let this
+	// gateway pick agents it can never ring.
+	if err := checkGatewayBus(d.cache != nil, d.pub != nil, g.hub != nil); err != nil {
+		g.hub.Close()
+		return nil, err
 	}
 	g.hub.On(events.TypeAgentStatus, func(tenant string, data json.RawMessage) {
 		var e struct {
@@ -260,6 +270,13 @@ func startGateway(d *deps) (*gatewayRole, error) {
 	g.hub.On(events.TypeTeamMembers, func(tenant string, _ json.RawMessage) {
 		sig.TeamMembersChanged(tenant)
 	})
+	// Messages for agents' presence sockets, from whichever gateway runs the
+	// call (this one included), and their declines back. On the Hub with
+	// Redis, on the in-process bus without (a nil one ignores the call).
+	g.hub.On(events.TypeAgentDeliver, sig.DeliverAgent)
+	g.hub.On(events.TypeAgentDecline, sig.DeclineFromBus)
+	d.local.On(events.TypeAgentDeliver, sig.DeliverAgent)
+	d.local.On(events.TypeAgentDecline, sig.DeclineFromBus)
 	go g.hub.Run(context.Background())
 
 	// FreeSWITCH SIP plug (internal/fsplug) — inbound PSTN calls over

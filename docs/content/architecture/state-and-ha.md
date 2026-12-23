@@ -69,6 +69,7 @@ State falls into three classes. The design hinges on classifying each correctly.
 | State | Where today | Durable? |
 |---|---|---|
 | Agent state: online, on a call, in wrap-up (see below) | Redis (TTL keys) | ✅ already Redis |
+| Online list per tenant, call to resume, open wrap-up form | Redis (TTL keys) | ✅ already Redis |
 | Single-use token jti | Redis `SetNX` | ✅ already Redis |
 | Queue depth | Redis (orchestrator writes) | ✅ ephemeral, fine |
 | CDR "in progress" (which calls are live) | gateway `callcdr` in-memory + `calls.status='answered'` | ⚠️ row is durable but no liveness link |
@@ -89,14 +90,41 @@ What decides whether an agent can be rung is three separate facts, each written 
 
 The status the console shows is derived from them: on a call if any entry in the on-call set is unexpired (even with no presence socket), otherwise offline if there is no online key, otherwise in wrap-up if there is a wrap-up key, otherwise online. The wrap-up key is written before the on-call entry is cleared, so there is no moment when an agent looks free between the two.
 
-The gateway rings an agent only when all of these hold: online, not on a call, not in wrap-up, not Away, not reserved by another ring in progress, and the agent's presence socket is on this gateway. The gateway also keeps its own record of the legs and wrap-ups it holds and checks it as a second guard. Reads on the ring path are bounded at 500 ms.
+The gateway rings an agent only when all of these hold: online, not on a call, not in wrap-up, not Away, and not reserved by another ring in progress. Where the agent's presence socket is does not matter: the ring reaches it over the events bus (below). The gateway also keeps its own record of the legs and wrap-ups it holds and checks it as a second guard. Reads on the ring path are bounded at 500 ms.
 
-- **Redis unreachable:** a fact that cannot be read means the agent is not rung, so nobody is rung until Redis is back. The 500 ms bound holds against a Redis that has stopped answering, not only one that refuses connections: the Redis client gives up at the caller's deadline instead of waiting out its own 3 s read timeout. Writes are best-effort with the same 500 ms bound. Every 10 s the gateway sets again the facts it holds (its on-call entries and running wrap-ups) and retries the on-call and wrap-up clears that did not land. A retry is dropped once the fact has expired on its own, or when the gateway has set that fact again since (a new leg or a new wrap-up for the same agent), so a retry never frees an agent who is busy again. A failed online clear is not retried: the key expires in 30 s, and no gateway rings an agent whose presence socket it does not hold.
+Three more facts serve agents whose call or presence socket is on another gateway:
+
+| Fact | Key | Written by | Used for |
+|---|---|---|---|
+| Online list | `presence:onlineset:<tenant>`, a sorted set scored by each member's expiry | with every online key, by the same process | a ring-all with no member list rings the tenant's online agents |
+| Call to resume | `presence:resume:<tenant>:<agent>` | the gateway holding the agent's dropped call leg; lives for the grace window | a page that connects is offered `resume-call` for it |
+| Wrap-up form | `presence:wrapupform:<tenant>:<agent>:<call>` | with the wrap-up key, by the same gateway | a page that connects mid-wrap-up is shown the form |
+
+When a presence socket connects, its gateway reads the call to resume and the wrap-up form from these facts, and falls back to what it holds itself when there is no fact or Redis does not answer within 500 ms.
+
+- **Redis unreachable:** a fact that cannot be read means the agent is not rung, so nobody is rung until Redis is back. The 500 ms bound holds against a Redis that has stopped answering, not only one that refuses connections: the Redis client gives up at the caller's deadline instead of waiting out its own 3 s read timeout. Writes are best-effort with the same 500 ms bound. Every 10 s the gateway sets again the facts it holds (its on-call entries and running wrap-ups) and retries the on-call and wrap-up clears that did not land. A retry is dropped once the fact has expired on its own, or when the gateway has set that fact again since (a new leg or a new wrap-up for the same agent), so a retry never frees an agent who is busy again. A failed online clear is not retried: the key expires in 30 s, and until then a ring to that agent reaches no socket and times out as a no-answer.
 - **Away:** read from the cache, then from the database. If neither answers, the agent is not rung. A gateway started without its database connection has no Away lookup, so it does not ring an agent whose Away flag is not cached, although the console shows that agent as online.
 - **Wrap-up across a restart:** with Redis, a wrap-up outlives a gateway restart: the key stays for the remaining time plus 10 s, and only the gateway that wrote it could clear it early. Until it expires the agent is not rung, and click-to-call for that agent answers "agent busy". The restarted gateway does not have the wrap-up any more, so the agent has no form to save that would end it early. Without Redis the gateway's in-memory state, wrap-ups included, is lost on restart, and the agent is free as soon as they reconnect.
-- **Without Redis:** a process that runs the gateway role keeps the same facts in memory, so the console's online badge works without Redis. An api-only process without Redis cannot read them.
+- **Without Redis:** a process that runs the gateway role keeps the same facts in memory and carries rings on an in-process bus, so rings and the console's online badge work without Redis on a single gateway. An api-only process without Redis cannot read them.
 - **Clock:** on-call entries expire by wall-clock time, so keep the servers' clocks within a few seconds of each other.
-- **Still one gateway:** a ring is delivered only by the gateway holding the agent's presence socket, so these shared facts do not yet make a second gateway usable.
+- **Half-connected Redis:** the gateway role refuses to start when Redis is configured but only partly reachable at boot: some of the presence store, the event publisher and the event subscriber connected and some did not. They must all be on Redis or all in-process, since a mix would ring agents the gateway can never reach. The startup error names the failed parts and the process exits. (If the part that failed is the presence cache and gateway auth is on, the gateway exits earlier with the auth error, which does not name a part.) A Redis that is configured but wholly unreachable at boot is not a partial connection: each part logs a warning and falls back as if `TRING_REDIS_ADDR` were empty. With `gateway_require_auth` on (the default) the gateway then refuses to start anyway, because single-use call tokens need Redis. With it off, the gateway starts with presence and rings in-process, as a single gateway that a separate api process and other gateways cannot see, and it does not switch to Redis when Redis comes back: restart it.
+
+#### Rings on the events bus
+
+A gateway never writes a ring to a presence socket itself. It publishes it on the tenant's events channel (`tring:events:<tenant>`, Redis pub/sub; the in-process bus without Redis), and the process holding the agent's presence socket delivers it. A gateway also rings its own sockets this way, so there is one path for one gateway or several, and Redis pub/sub is on the path of every ring. These messages are never forwarded to the dashboard stream.
+
+| Message | From → to | Data |
+|---|---|---|
+| `agent.deliver` | the gateway running the call → the holder of the agent's socket | `sip`, `kind` (`ring`, `cancel`, `wrap-up`, `wrap-up-end`), `msg` (the `/rtc` message), `expires_ms` (rings only) |
+| `agent.decline` | the holder of the agent's socket → every gateway | `sip`, `room`; only the gateway ringing that room for that agent acts on it |
+
+- **What reaches the browser:** the holder accepts only the `/rtc` message type that matches `kind` (`incoming`, `incoming-cancel`, `wrap-up`, `wrap-up-end`), rebuilds it from that type's own fields and sends it to the agent's newest tab. Anything else is dropped and logged without its contents. The tenant is the channel's, never a field of the message. Number masking is applied by the ringing gateway when it builds the ring.
+- **Order:** messages for one agent reach the socket in the order they were published. Each presence socket has its own queue, so a stalled socket delays only its own agent.
+- **Answering:** the agent's call socket is relayed by the api to the gateway holding the room. That gateway still checks the answer against the invite it holds in memory, so only an agent it rang gets in.
+- **Lost messages are not retried.** Publishing is best-effort and bounded at 500 ms. A lost ring is a no-answer: the ring times out, the agent's claim is released and the router moves on. Every ring carries an expiry, its ring time plus 5 s: if its cancel is lost, the holder withdraws the popup itself then. Until the popup goes, the agent's widget declines at once any ring for another call, so the agent is not offered other calls meanwhile. A lost `wrap-up-end` is covered by the form's own deadline.
+- **Clock:** the expiry is the ringing gateway's wall clock compared on the holder's. It is the ring time plus 5 s, so a popup is withdrawn before its ring ends only when the holder's clock is ahead of the ringing gateway's by more than 5 s. A holder whose clock is behind keeps a popup whose cancel was lost up for that much longer. Keep the hosts' clocks within a few seconds of each other.
+- **A ring is counted as rung when it is published**, on the call's timeline too: the ringing gateway cannot know whether a socket received it.
+- **Late decline:** a decline is ignored when the ringing gateway no longer holds that agent's invite: the ring timed out, was cancelled or was answered. The agent may be rung again for that call in a later round.
 
 ### Class C — Durable record (already correct)
 Postgres (`calls`/CDR, tenants, agents, flows, numbers), finished recordings
@@ -116,7 +144,8 @@ and a lost folder loses nothing.
 | Gateway restart/crash | all its calls drop (media is in-process); the SDK's rejoin is refused (`call ended`) or times out at 28 s, and the call ends; **CDRs stuck `answered`**; presence self-heals (TTL): the dead gateway's on-call entries keep the agents who were on its calls unringable for up to 30 s, even after they reconnect to another gateway or the restarted one; a wrap-up outlives the restart for its remaining time plus 10 s (with Redis) | ⚠️ orphaned CDRs |
 | Orchestrator restart | FS-path calls drop; **masking pool lost** (active masked calls misroute) | ❌ masking loss |
 | Deploy (`docker compose up`) | hard kill mid-call | ❌ no drain |
-| Add a 2nd gateway | the api relays each call's `/rtc` sockets to the gateway holding the call, but an agent is rung only by the gateway their presence socket is on, so this release does not yet make more than one gateway work | ❌ not yet supported |
+| Add a 2nd gateway | the api relays each call's `/rtc` sockets to the gateway holding the call, and an inbound call on any gateway rings any agent over the events bus. Restarting the gateway that holds the presence sockets disconnects every agent until their widget reconnects; click-to-call, connect, campaigns and the api's control requests (wrap-up save, kick, live-call transfer) still go to one gateway address; recordings and per-gateway media addresses are separate work | ❌ not yet supported |
+| Redis pub/sub blip | rings and cancels published during it are lost: a lost ring times out as a no-answer and the router moves on; a lost cancel's popup is withdrawn at the ring's expiry, and until then the widget declines that agent's rings for other calls | ⚠️ accepted |
 | Gateway down, inbound phone call arrives | caller keeps ringing in FreeSWITCH (parked); answered when a gateway is back, else ends at `TRING_PARK_SECONDS` and is recorded as missed | ✅ handled (inbound queue) |
 | Gateway dies holding a call it pulled but had not answered | its heartbeat expires (15 s); the api puts the call back at the front of the queue | ✅ handled |
 | Redis or api down | inbound phone calls ring unanswered to the park limit (no fallback); a caller who hangs up while Redis is down leaves no missed-call record | ⚠️ accepted |

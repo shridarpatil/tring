@@ -336,18 +336,23 @@ func (h *Hub) Run(ctx context.Context) {
 			if !ok {
 				return
 			}
-			var evt Event
-			if err := json.Unmarshal([]byte(m.Payload), &evt); err != nil {
-				h.log.Warn("events: bad payload", "err", err)
-				continue
-			}
-			tenant := evt.TenantID
-			if tenant == "" {
-				tenant = strings.TrimPrefix(m.Channel, channelPrefix)
-			}
-			h.handle(tenant, evt)
+			h.receive(m.Channel, m.Payload)
 		}
 	}
+}
+
+// receive decodes one message read from a tenant's channel and handles it.
+// The tenant is the channel's, never the envelope's tenant_id: the channel is
+// what Redis routed the message by, and a message's own claim about its
+// tenant is not trusted (the Publisher always writes both the same).
+func (h *Hub) receive(channel, payload string) {
+	tenant := strings.TrimPrefix(channel, channelPrefix) // Run subscribes to channelPrefix* only
+	var evt Event
+	if err := json.Unmarshal([]byte(payload), &evt); err != nil {
+		h.log.Warn("events: bad payload", "err", err)
+		return
+	}
+	h.handle(tenant, evt)
 }
 
 // Close releases the Redis client. Safe on nil hub.

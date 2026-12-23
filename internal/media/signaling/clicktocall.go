@@ -16,6 +16,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/shridarpatil/tring/internal/events"
 	"github.com/shridarpatil/tring/internal/logging"
 	"github.com/shridarpatil/tring/internal/media/room"
 	"github.com/shridarpatil/tring/internal/routing"
@@ -68,10 +69,9 @@ func (s *Server) Call(ctx context.Context, tenant uuid.UUID, req CallRequest) (u
 		from = req.CallerID
 	}
 	agentKey := tenant.String() + "|" + req.AgentSIP
-	s.mu.Lock()
-	online := s.agents[tenant.String()][req.AgentSIP] != nil
-	s.mu.Unlock()
-	if !online {
+	// Online is the shared fact: the agent's socket may be on any gateway, and
+	// the ring reaches it over the bus.
+	if !s.agentOnline(ctx, tenant.String(), req.AgentSIP) {
 		return uuid.Nil, errAgentOffline
 	}
 	claim := routing.Acquire(ctx, s.reservations, tenant.String(), req.AgentSIP)
@@ -215,11 +215,12 @@ func (s *Server) runCall(roomID room.RoomID, name string, tenant uuid.UUID, req 
 }
 
 // ringCallAgent rings sip's widget with an auto-answer incoming for the room and
-// waits for them to join it, returning their participant id.
+// waits for them to join it, returning their participant id. The ring goes
+// over the bus to wherever their socket is; one that never arrives is waited
+// out like an agent who does not answer.
 func (s *Server) ringCallAgent(ctx context.Context, roomID room.RoomID, name, tenant, sip, label string, claim *routing.Claim) (room.ParticipantID, bool) {
 	ring := make(chan struct{})
 	s.mu.Lock()
-	c := s.agents[tenant][sip]
 	s.rings[roomID] = ring // closed by signalRing when the agent joins
 	s.invites[roomID] = map[string]bool{sip: true}
 	s.inviteClaims[roomID] = map[string]*routing.Claim{sip: claim}
@@ -246,19 +247,28 @@ func (s *Server) ringCallAgent(ctx context.Context, roomID room.RoomID, name, te
 	// Announce the room before the auto-answer ring (off s.mu: a Redis write):
 	// the widget answers at once, and the api must relay that join here.
 	s.holdRoom(roomID)
-	if ctx.Err() != nil || c == nil || c.send(msg{Type: msgIncoming, Room: name, From: s.callerLabelFor(tenant, sip, label, ""), Auto: true, Phone: true}) != nil {
+	if ctx.Err() != nil {
 		return "", false
+	}
+	timeout := callAgentTimeout
+	// The expiry is this host's wall clock, compared on the socket holder's
+	// (clocks must agree to within a few seconds; see runOutbox).
+	s.toAgent(tenant, sip, events.KindRing,
+		msg{Type: msgIncoming, Room: name, From: s.callerLabelFor(tenant, sip, label, ""), Auto: true, Phone: true},
+		time.Now().Add(timeout+ringExpirySlack))
+	cancelRing := func() {
+		s.toAgent(tenant, sip, events.KindCancel, msg{Type: msgCancelRing, Room: name}, time.Time{})
 	}
 	select {
 	case <-ring:
-	case <-time.After(callAgentTimeout):
-		_ = c.send(msg{Type: msgCancelRing, Room: name})
+	case <-time.After(timeout):
+		cancelRing()
 		return "", false
 	case <-ctx.Done():
-		_ = c.send(msg{Type: msgCancelRing, Room: name})
+		cancelRing()
 		return "", false
 	case <-declined:
-		_ = c.send(msg{Type: msgCancelRing, Room: name})
+		cancelRing()
 		return "", false
 	}
 	r, ok := s.rooms.Get(roomID)

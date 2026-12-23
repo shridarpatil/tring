@@ -160,3 +160,140 @@ func TestSortedSetLeases(t *testing.T) {
 		t.Error("ZRem did not remove a")
 	}
 }
+
+// The index-set and compare writes report a nil cache as an error (reads as
+// ok=false), like their neighbours, and SetAll is a no-op.
+func TestIndexedWritesNilCache(t *testing.T) {
+	var c *Cache
+	ctx := context.Background()
+	if _, ok := c.ZRangeAbove(ctx, "z", 1); ok {
+		t.Error("ZRangeAbove on nil cache returned ok=true")
+	}
+	if err := c.SetAndZAdd(ctx, "k", []byte("v"), time.Minute, "z", "m", 2, 1, time.Minute); err == nil {
+		t.Error("SetAndZAdd on nil cache returned nil error")
+	}
+	if _, err := c.CompareDeleteAndZRem(ctx, "k", "v", "z", "m", 1); err == nil {
+		t.Error("CompareDeleteAndZRem on nil cache returned nil error")
+	}
+	if _, err := c.CompareDeleteWith(ctx, "k", "v", "k2"); err == nil {
+		t.Error("CompareDeleteWith on nil cache returned nil error")
+	}
+	if _, err := c.CompareJSONDelete(ctx, "k", map[string]string{"a": "b"}); err == nil {
+		t.Error("CompareJSONDelete on nil cache returned nil error")
+	}
+	c.SetAll(ctx, map[string][]byte{"k": []byte("v")}, time.Minute) // must not panic
+}
+
+// SetAndZAdd writes a value and its index entry together; CompareDeleteAndZRem
+// removes the entry only with its owner's value; ZRangeAbove lists live members.
+func TestIndexedValue(t *testing.T) {
+	c := testRedis(t)
+	ctx := context.Background()
+	const k, z = "test:indexed:key", "test:indexed:set"
+	t.Cleanup(func() { _ = c.Delete(ctx, k); _ = c.Delete(ctx, z) })
+	_ = c.Delete(ctx, z)
+
+	if err := c.SetAndZAdd(ctx, "test:indexed:old", []byte("x"), time.Minute, z, "old", 100, 0, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.Delete(ctx, "test:indexed:old")
+	if err := c.SetAndZAdd(ctx, k, []byte("a"), time.Minute, z, "m", 300, 150, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := c.Get(ctx, k); !ok || string(v) != "a" {
+		t.Fatalf("Get = %q %v, want a", v, ok)
+	}
+	if ttl := c.rdb.PTTL(ctx, z).Val(); ttl <= 0 || ttl > time.Minute {
+		t.Errorf("set PTTL = %v, want within a minute", ttl)
+	}
+	if m, ok := c.ZRangeAbove(ctx, z, 0); !ok || len(m) != 1 || m[0] != "m" {
+		t.Fatalf("ZRangeAbove = %v %v, want [m] (old pruned)", m, ok)
+	}
+	if m, ok := c.ZRangeAbove(ctx, z, 300); !ok || len(m) != 0 {
+		t.Errorf("ZRangeAbove min is exclusive: got %v %v", m, ok)
+	}
+	if m, ok := c.ZRangeAbove(ctx, "test:indexed:missing", 0); !ok || len(m) != 0 {
+		t.Errorf("ZRangeAbove of a missing set = %v %v, want empty, true", m, ok)
+	}
+
+	if del, err := c.CompareDeleteAndZRem(ctx, k, "b", z, "m", 0); err != nil || del {
+		t.Fatalf("CompareDeleteAndZRem by another owner = %v %v, want false nil", del, err)
+	}
+	if m, _ := c.ZRangeAbove(ctx, z, 0); len(m) != 1 {
+		t.Error("another owner's clear removed the member")
+	}
+	if del, err := c.CompareDeleteAndZRem(ctx, k, "a", z, "m", 0); err != nil || !del {
+		t.Fatalf("CompareDeleteAndZRem = %v %v, want true nil", del, err)
+	}
+	if _, ok := c.Get(ctx, k); ok {
+		t.Error("key survived its owner's clear")
+	}
+	if m, _ := c.ZRangeAbove(ctx, z, 0); len(m) != 0 {
+		t.Errorf("member survived its owner's clear: %v", m)
+	}
+}
+
+// SetAll writes keys with one ttl; CompareDeleteWith deletes its extra keys
+// whether or not the compare matched, and the main key only when it did.
+func TestSetAllAndCompareDeleteWith(t *testing.T) {
+	c := testRedis(t)
+	ctx := context.Background()
+	const k, a, b = "test:cdw:key", "test:cdw:a", "test:cdw:b"
+	t.Cleanup(func() { _ = c.Delete(ctx, k); _ = c.Delete(ctx, a); _ = c.Delete(ctx, b) })
+	c.SetAll(ctx, map[string][]byte{k: []byte("own"), a: []byte("1"), b: []byte("2")}, time.Minute)
+	for _, key := range []string{k, a, b} {
+		if ttl := c.rdb.PTTL(ctx, key).Val(); ttl <= 0 || ttl > time.Minute {
+			t.Errorf("%s PTTL = %v, want within a minute", key, ttl)
+		}
+	}
+	if del, err := c.CompareDeleteWith(ctx, k, "other", a); err != nil || del {
+		t.Fatalf("CompareDeleteWith by another owner = %v %v, want false nil", del, err)
+	}
+	if _, ok := c.Get(ctx, k); !ok {
+		t.Error("another owner's compare deleted the key")
+	}
+	if _, ok := c.Get(ctx, a); ok {
+		t.Error("extra key kept on a failed compare")
+	}
+	if del, err := c.CompareDeleteWith(ctx, k, "own", b); err != nil || !del {
+		t.Fatalf("CompareDeleteWith = %v %v, want true nil", del, err)
+	}
+	if _, ok := c.Get(ctx, k); ok {
+		t.Error("key survived its owner's compare")
+	}
+	if _, ok := c.Get(ctx, b); ok {
+		t.Error("extra key survived")
+	}
+}
+
+// CompareJSONDelete deletes only when every named field matches.
+func TestCompareJSONDelete(t *testing.T) {
+	c := testRedis(t)
+	ctx := context.Background()
+	const k = "test:cjd:key"
+	t.Cleanup(func() { _ = c.Delete(ctx, k) })
+	c.Set(ctx, k, []byte(`{"holder":"gw-a","room":"r1","phone":true}`), time.Minute)
+	for _, want := range []map[string]string{
+		{"holder": "gw-b", "room": "r1"},
+		{"holder": "gw-a", "room": "r2"},
+		{"holder": "gw-a", "missing": "x"},
+	} {
+		if del, err := c.CompareJSONDelete(ctx, k, want); err != nil || del {
+			t.Errorf("CompareJSONDelete(%v) = %v %v, want false nil", want, del, err)
+		}
+	}
+	if del, err := c.CompareJSONDelete(ctx, "test:cjd:missing", map[string]string{"a": "b"}); err != nil || del {
+		t.Errorf("CompareJSONDelete of a missing key = %v %v, want false nil", del, err)
+	}
+	c.Set(ctx, "test:cjd:notjson", []byte("plain"), time.Minute)
+	t.Cleanup(func() { _ = c.Delete(ctx, "test:cjd:notjson") })
+	if del, err := c.CompareJSONDelete(ctx, "test:cjd:notjson", map[string]string{"a": "b"}); err != nil || del {
+		t.Errorf("CompareJSONDelete of a non-JSON value = %v %v, want false nil", del, err)
+	}
+	if del, err := c.CompareJSONDelete(ctx, k, map[string]string{"holder": "gw-a", "room": "r1"}); err != nil || !del {
+		t.Fatalf("CompareJSONDelete = %v %v, want true nil", del, err)
+	}
+	if _, ok := c.Get(ctx, k); ok {
+		t.Error("key survived a matching CompareJSONDelete")
+	}
+}
