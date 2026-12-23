@@ -27,6 +27,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	"github.com/shridarpatil/tring/internal/agentsock"
 	"github.com/shridarpatil/tring/internal/audiostore"
 	"github.com/shridarpatil/tring/internal/callcdr"
 	"github.com/shridarpatil/tring/internal/campaign"
@@ -197,6 +198,17 @@ func startGateway(d *deps) (*gatewayRole, error) {
 		rooms = roomHolder{rdb: d.rdb, id: gatewayID, log: logger}
 	}
 
+	// The agents' presence sockets a `register` on /rtc opens, on the same
+	// presence store and bus as the call code.
+	agents := agentsock.New(agentsock.Config{
+		Presence:     d.presence,
+		HolderID:     gatewayID,
+		Events:       d.pub,
+		Bus:          d.agentBus(),
+		Availability: availability, // agent's Away flag sent on connect (nil without a DB)
+		Logger:       logger,
+	})
+
 	sig := signaling.New(signaling.Config{
 		Rooms:            rooms,
 		Inbound:          inbound,
@@ -224,10 +236,11 @@ func startGateway(d *deps) (*gatewayRole, error) {
 		Cache:            redisCache,    // publish web team-queue depth for the dashboard
 		Events:           d.pub,
 		Bus:              d.agentBus(),   // rings, cancels and wrap-up forms for agents' presence sockets
+		Agents:           agents,         // serves `register`: the agents' presence sockets
 		Supervisors:      supervisors,    // supervisor session audit (nil DB → nil, no audit)
 		HTTP:             ivrHTTP,        // SSRF-guarded client for IVR http_callback nodes
 		Webhooks:         webhooks,       // IVR node webhooks (nil without a DB)
-		Availability:     availability,   // agent's Away flag sent on connect (nil without a DB)
+		Availability:     availability,   // agent's Away flag, read by rings when uncached (nil without a DB)
 		NumberMask:       numberMask,     // masks the caller number on masked agents' rings (nil without a DB)
 		AgentDirectory:   agentDirectory, // refuses a deleted or renamed agent's token (nil without a DB)
 		Logger:           logger,
@@ -258,7 +271,7 @@ func startGateway(d *deps) (*gatewayRole, error) {
 			Available bool   `json:"available_for_calls"`
 		}
 		if json.Unmarshal(data, &e) == nil {
-			sig.PushAvailability(tenant, e.Sip, e.Available)
+			agents.PushAvailability(tenant, e.Sip, e.Available)
 		}
 		// Team member lookups filter on available_for_calls (and a SIP rename
 		// publishes this too), so queued callers must re-read their team.
@@ -273,9 +286,9 @@ func startGateway(d *deps) (*gatewayRole, error) {
 	// Messages for agents' presence sockets, from whichever gateway runs the
 	// call (this one included), and their declines back. On the Hub with
 	// Redis, on the in-process bus without (a nil one ignores the call).
-	g.hub.On(events.TypeAgentDeliver, sig.DeliverAgent)
+	g.hub.On(events.TypeAgentDeliver, agents.Deliver)
 	g.hub.On(events.TypeAgentDecline, sig.DeclineFromBus)
-	d.local.On(events.TypeAgentDeliver, sig.DeliverAgent)
+	d.local.On(events.TypeAgentDeliver, agents.Deliver)
 	d.local.On(events.TypeAgentDecline, sig.DeclineFromBus)
 	go g.hub.Run(context.Background())
 

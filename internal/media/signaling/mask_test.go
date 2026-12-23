@@ -59,13 +59,8 @@ func TestIncomingMasksCallerNumberPerAgent(t *testing.T) {
 	s.cfg.NumberMask = fakeMask{"alice": true, "bob": false}
 	tenant := uuid.NewString()
 	clients := map[string]net.Conn{}
-	s.agents[tenant] = map[string]*conn{}
 	for _, sip := range []string{"alice", "bob", "carol"} {
-		serverConn, clientConn := net.Pipe()
-		t.Cleanup(func() { _ = clientConn.Close(); _ = serverConn.Close() })
-		s.agents[tenant][sip] = &conn{Conn: serverConn}
-		markOnline(s, tenant, sip)
-		clients[sip] = clientConn
+		clients[sip] = pipeSocket(t, s, tenant, sip)
 	}
 	got := map[string]<-chan msg{}
 	for sip, c := range clients {

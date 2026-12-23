@@ -11,8 +11,6 @@ package signaling
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -24,10 +22,10 @@ import (
 	"unicode/utf8"
 
 	"github.com/gobwas/ws"
-	"github.com/gobwas/ws/wsutil"
 	"github.com/google/uuid"
 	"github.com/pion/webrtc/v4"
 
+	"github.com/shridarpatil/tring/internal/agentsock"
 	"github.com/shridarpatil/tring/internal/brain"
 	"github.com/shridarpatil/tring/internal/cache"
 	"github.com/shridarpatil/tring/internal/dial"
@@ -112,12 +110,16 @@ type Config struct {
 	// Bus carries messages for agents' presence sockets (agent.deliver) and
 	// their declines (agent.decline) between the gateway running a call and the
 	// process holding the agent's socket (*events.Publisher with Redis, an
-	// *events.Local without). Whoever builds it registers DeliverAgent and
-	// DeclineFromBus on its subscriber. Kept apart from Events, the dashboard
-	// feed: these are per-agent /rtc payloads, not dashboard events. nil: New
-	// uses an in-process bus wired to this server, as a lone gateway without
-	// Redis does.
+	// *events.Local without). Whoever builds it registers the holder's Deliver
+	// and DeclineFromBus on its subscriber. Kept apart from Events, the
+	// dashboard feed: these are per-agent /rtc payloads, not dashboard events.
+	// nil: New uses an in-process bus wired to this server and its holder, as
+	// a lone gateway without Redis does.
 	Bus events.Sink
+	// Agents holds the agents' presence sockets a `register` on /rtc opens
+	// (internal/agentsock), on the same Presence store and Bus. nil: New
+	// builds one from this config.
+	Agents *agentsock.Holder
 	// Supervisors records supervisor session audit (internal/callcdr implements
 	// it). nil → no audit. Best-effort.
 	Supervisors SupervisorLog
@@ -137,9 +139,9 @@ type Config struct {
 	Inbound *Inbound
 	// Webhooks sends the IVR's node webhooks (webhook.Notifier); nil = off.
 	Webhooks Webhooks
-	// Availability reads an agent's backend Away/Break flag when their presence
-	// socket connects (internal/flowstore implements it). nil → the agent is
-	// told nothing and the SDK shows plain Online.
+	// Availability reads an agent's backend Away/Break flag when a ring finds
+	// it uncached (internal/flowstore implements it). nil → an uncached flag is
+	// unknown, and the agent is not rung.
 	Availability AvailabilityResolver
 	// AgentDirectory resolves an agent's user id by SIP username
 	// (internal/callcdr implements it). Every agent token on /rtc is checked
@@ -169,9 +171,7 @@ type AgentDirectory interface {
 }
 
 // AvailabilityResolver reads an agent's available_for_calls by SIP username.
-type AvailabilityResolver interface {
-	AgentAvailable(ctx context.Context, tenantID uuid.UUID, sip string) (bool, error)
-}
+type AvailabilityResolver = presence.AvailabilityResolver
 
 // Webhooks sends an event to one registered webhook, in the background.
 type Webhooks interface {
@@ -281,8 +281,6 @@ type Server struct {
 
 	mu           sync.Mutex
 	conns        map[room.ParticipantID]*conn
-	agents       map[string]map[string]*conn      // online agents: tenant → sip → presence socket
-	standbys     map[string][]*conn               // "tenant|sip" → superseded presence sockets still open, oldest first; the newest takes over when the owner closes (agents.go)
 	rings        map[room.RoomID]chan struct{}    // pending transfer rings → closed when an agent joins
 	declines     map[room.RoomID]func(sip string) // registered per active ring → an agent rejecting advances the router now
 	campaignLegs map[room.RoomID]room.ParticipantID
@@ -304,8 +302,11 @@ type Server struct {
 	agentDials   map[string]int                                       // "tenant|sip" → that agent's outbound calls in progress
 	wrapUps      map[string]*wrapUp                                   // "tenant|sip" → agent in after-call wrap-up run by this gateway: its timer and form (wrapup.go); rings read the shared fact
 	clears       map[pendingClear]time.Time                           // fact clears that failed → when the fact lapses by itself; refreshFacts retries them (agents.go)
-	outboxes     map[*conn]*agentOutbox                               // presence socket → its ordered delivery queue for bus messages (agentbus.go)
 	pulled       pulls                                                // queued calls pulled, awaiting their INVITE (inbound.go)
+
+	// holder holds the agents' presence sockets (cfg.Agents, or the one New
+	// built): a `register` on /rtc is served there.
+	holder *agentsock.Holder
 
 	draining  atomic.Bool  // shutting down: no new calls (drain.go)
 	portCalls atomic.Int64 // phone/connect calls in progress (drain.go)
@@ -343,9 +344,6 @@ type Server struct {
 	// busTimeout bounds publishing one batch of bus messages
 	// (busPublishTimeout; lengthened by tests).
 	busTimeout time.Duration
-	// onlineClearHook, when set, runs on a closing presence socket just
-	// before it decides whether to clear the online fact (tests only).
-	onlineClearHook func()
 }
 
 // New builds a signaling Server. The room Manager's emitter routes membership
@@ -372,8 +370,6 @@ func New(cfg Config) *Server {
 		setAudience:  cfg.SFU.SetAudience,
 		brain:        brain.NewRunner(cfg.Logger),
 		conns:        make(map[room.ParticipantID]*conn),
-		agents:       make(map[string]map[string]*conn),
-		standbys:     make(map[string][]*conn),
 		rings:        make(map[room.RoomID]chan struct{}),
 		declines:     make(map[room.RoomID]func(sip string)),
 		pstnCalls:    make(map[room.RoomID]room.CallID),
@@ -391,16 +387,26 @@ func New(cfg Config) *Server {
 		dialing:      make(map[room.RoomID]bool),
 		agentDials:   make(map[string]int),
 		wrapUps:      make(map[string]*wrapUp),
-		outboxes:     make(map[*conn]*agentOutbox),
 	}
 	// Rings, cancels and wrap-up forms reach an agent's socket only through
 	// the bus, also when the socket is on this gateway. A server given none
-	// (a gateway without Redis, tests) gets an in-process one of its own.
+	// (a gateway without Redis, tests) gets an in-process one of its own,
+	// wired to this server and its holder.
+	var local *events.Local
 	if cfg.Bus == nil {
-		local := events.NewLocal()
-		local.On(events.TypeAgentDeliver, s.DeliverAgent)
-		local.On(events.TypeAgentDecline, s.DeclineFromBus)
+		local = events.NewLocal()
 		s.cfg.Bus = local
+	}
+	s.holder = cfg.Agents
+	if s.holder == nil {
+		s.holder = agentsock.New(agentsock.Config{
+			Presence: cfg.Presence, HolderID: cfg.HolderID, Events: cfg.Events,
+			Bus: s.cfg.Bus, Availability: cfg.Availability, Logger: cfg.Logger,
+		})
+	}
+	if local != nil {
+		local.On(events.TypeAgentDeliver, s.holder.Deliver)
+		local.On(events.TypeAgentDecline, s.DeclineFromBus)
 	}
 	// Build the shared routing engine from Redis-backed backends when a cache is
 	// wired (so the queue/reservations/depth line up with the FreeSWITCH plane on
@@ -470,7 +476,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		s.log.Error("ws upgrade failed", "err", err)
 		return
 	}
-	c := &conn{Conn: netConn}
+	c := newConn(netConn)
 
 	// First message decides the socket's role: `register` = an available agent
 	// (presence, can be rung into a call); `join` = a call participant. Bound
@@ -494,7 +500,9 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			_ = netConn.Close()
 			return
 		}
-		s.handleAgentPresence(c, tenant, princ.sip, first.Standby)
+		// The holder runs the socket from here: it is a presence socket,
+		// never a call participant.
+		s.holder.Serve(netConn, princ.tenant, princ.sip, first.Standby)
 		return
 	}
 	if first.Type != msgJoin {
@@ -1101,22 +1109,17 @@ func (s *Server) iceServers(userid string) []ICEServer {
 	return out
 }
 
-// conn is one client WebSocket. It implements sfu.Signaler (SendOffer /
-// SendCandidate) and serializes writes.
+// conn is one client WebSocket: an agentsock.Conn (framing, size cap and
+// bounded, serialised writes) that also implements sfu.Signaler (SendOffer /
+// SendCandidate) for the call it joined.
 type conn struct {
-	net.Conn
-	pid     room.ParticipantID
-	peer    *sfu.Peer
-	writeMu sync.Mutex
-	// writeTimeout bounds one send (0 → sendTimeout). Tests shorten it.
-	writeTimeout time.Duration
-
-	// Agent presence sockets only: availMu orders the on-connect availability
-	// lookup against live pushes; availPushed means a push has landed, so the
-	// (older) lookup result must not overwrite it (agents.go).
-	availMu     sync.Mutex
-	availPushed bool
+	*agentsock.Conn
+	pid  room.ParticipantID
+	peer *sfu.Peer
 }
+
+// newConn wraps an upgraded WebSocket.
+func newConn(nc net.Conn) *conn { return &conn{Conn: agentsock.NewConn(nc)} }
 
 // TokenStore burns single-use token ids (Redis SETNX in production;
 // *cache.Cache satisfies it, and a nil *cache.Cache fails closed).
@@ -1127,92 +1130,9 @@ type TokenStore interface {
 // defaultJoinTimeout bounds the wait for a socket's first (join/register) message.
 const defaultJoinTimeout = 10 * time.Second
 
-// maxWSMessageBytes caps one client message. The largest legitimate one is an
-// SDP answer (a few KiB, more with screen share); 64 KiB leaves ample room.
-const maxWSMessageBytes = 64 << 10
+func (c *conn) read() (msg, error) { return c.ReadMsg() }
 
-var errMessageTooLarge = errors.New("ws message too large")
-
-func (c *conn) read() (msg, error) {
-	data, err := readClientText(c.Conn, maxWSMessageBytes)
-	if err != nil {
-		return msg{}, err
-	}
-	var m msg
-	if err := json.Unmarshal(data, &m); err != nil {
-		return msg{}, err
-	}
-	return m, nil
-}
-
-// readClientText is wsutil.ReadClientText with a size cap: a frame whose header
-// declares more than max bytes is refused before reading it, and fragments
-// can't add up past max either. Binary messages are discarded; control frames
-// (ping/close) are answered as before.
-func readClientText(rw io.ReadWriter, max int64) ([]byte, error) {
-	ctl := wsutil.ControlFrameHandler(rw, ws.StateServerSide)
-	rd := wsutil.Reader{
-		Source:         rw,
-		State:          ws.StateServerSide,
-		CheckUTF8:      true,
-		MaxFrameSize:   max,
-		OnIntermediate: ctl,
-	}
-	for {
-		hdr, err := rd.NextFrame()
-		if err != nil {
-			return nil, err
-		}
-		if hdr.OpCode.IsControl() {
-			if err := ctl(hdr, &rd); err != nil {
-				return nil, err
-			}
-			continue
-		}
-		if hdr.OpCode&ws.OpText == 0 {
-			if err := rd.Discard(); err != nil {
-				return nil, err
-			}
-			continue
-		}
-		data, err := io.ReadAll(io.LimitReader(&rd, max+1))
-		if err != nil {
-			return nil, err
-		}
-		if int64(len(data)) > max {
-			return nil, errMessageTooLarge
-		}
-		return data, nil
-	}
-}
-
-// sendTimeout bounds a single WebSocket write. Many sends happen under s.mu
-// (ringing agents, withdrawing popups), so one peer that stops reading must not
-// hold the gateway-wide lock for as long as TCP takes to give up.
-const sendTimeout = 5 * time.Second
-
-func (c *conn) send(m msg) error {
-	b, err := json.Marshal(m)
-	if err != nil {
-		return err
-	}
-	timeout := c.writeTimeout
-	if timeout == 0 {
-		timeout = sendTimeout
-	}
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	_ = c.SetWriteDeadline(time.Now().Add(timeout))
-	err = wsutil.WriteServerMessage(c.Conn, ws.OpText, b)
-	_ = c.SetWriteDeadline(time.Time{})
-	if err != nil {
-		// A frame may be half-written, so the stream is unusable anyway. Closing
-		// makes every later send fail at once and ends the read loop, which runs
-		// the socket's normal disconnect cleanup.
-		_ = c.Conn.Close()
-	}
-	return err
-}
+func (c *conn) send(m msg) error { return c.Send(m) }
 
 // SendOffer implements sfu.Signaler.
 func (c *conn) SendOffer(sdp string) error { return c.send(msg{Type: msgOffer, SDP: sdp}) }

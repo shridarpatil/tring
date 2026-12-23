@@ -11,6 +11,7 @@ import (
 	"github.com/gobwas/ws/wsutil"
 	"github.com/google/uuid"
 
+	"github.com/shridarpatil/tring/internal/agentsock"
 	"github.com/shridarpatil/tring/internal/media/room"
 	"github.com/shridarpatil/tring/internal/media/sfu"
 )
@@ -53,7 +54,7 @@ func startLoop(t *testing.T, s *Server, rid room.RoomID, isAgent bool) (*loopCli
 	}
 	srv, cli := net.Pipe()
 	t.Cleanup(func() { _ = cli.Close() })
-	c := &conn{Conn: srv, pid: p.ID()}
+	c := &conn{Conn: agentsock.NewConn(srv), pid: p.ID()}
 	go s.readLoop(c, p, uuid.New(), isAgent, "alice")
 
 	lc := &loopClient{t: t, conn: cli, msgs: make(chan msg, 16)}

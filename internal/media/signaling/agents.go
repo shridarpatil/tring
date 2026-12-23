@@ -3,7 +3,6 @@ package signaling
 import (
 	"context"
 	"hash/fnv"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -19,13 +18,12 @@ import (
 	"github.com/shridarpatil/tring/internal/routing"
 )
 
-// factWriter is the presence facts this server writes (*presence.Store). Each
+// factWriter is the presence facts this server's calls write (*presence.Store;
+// the online fact is the presence-socket holder's, internal/agentsock). Each
 // write is best-effort: a failed set heals at the next refresh, which
 // re-asserts it, and a failed on-call or wrap-up clear is retried there too
 // (pendingClear), so the clears report their error.
 type factWriter interface {
-	SetOnline(ctx context.Context, tenant, sip, holder string)
-	ClearOnline(ctx context.Context, tenant, sip, holder string) error
 	SetOnCall(ctx context.Context, tenant, sip, holder string)
 	ClearOnCall(ctx context.Context, tenant, sip, holder string) error
 	SetWrapUp(ctx context.Context, tenant, sip, callID string, endsAt time.Time, require bool, ttl time.Duration)
@@ -556,279 +554,23 @@ func (s *Server) agentCallLeg(tenant, sip string, rid room.RoomID) (*room.Partic
 	return nil, nil
 }
 
-// publishPresence emits an agent.presence event for the dashboard live feed.
-// Called only on actual transitions (connect / on_call flip / disconnect /
-// back from Away), never on the TTL refresh tick. A non-zero idleSince (the
-// freed-at stamp) restarts the dashboard's idle timer. Frontend matches agents
-// by sip_username.
+// publishPresence emits an agent.presence event for the dashboard live feed
+// (presence.Publish). Called only on actual transitions (on_call flip, back
+// from a call or wrap-up), never on the refresh tick. A non-zero idleSince
+// (the freed-at stamp) restarts the dashboard's idle timer.
 func (s *Server) publishPresence(tenant, sip, status string, idleSince time.Time) {
-	if s.cfg.Events == nil || sip == "" {
-		return
-	}
-	data := map[string]any{
-		"sip_username": sip,
-		"status":       status,
-	}
-	if !idleSince.IsZero() {
-		data["idle_since"] = idleSince
-	}
-	// Bounded like every other publish: a stalled Redis must not hold up the
-	// socket's delivery queue or a call's teardown.
+	// Bounded like every other publish: a stalled Redis must not hold up a
+	// call's teardown.
 	ctx, cancel := context.WithTimeout(context.Background(), s.publishTimeout())
 	defer cancel()
-	s.cfg.Events.Publish(ctx, tenant, events.TypeAgentPresence, data)
+	presence.Publish(ctx, s.cfg.Events, tenant, sip, status, idleSince)
 }
 
-// agentOnCall reports whether this gateway holds a call leg for the agent
-// (what a reconnecting presence socket publishes, and wrap-up's "already on a
-// new call").
+// agentOnCall reports whether this gateway holds a call leg for the agent.
 func (s *Server) agentOnCall(tenant, sip string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.legCountLocked(tenant, sip) > 0
-}
-
-// handleAgentPresence runs an agent's presence socket: it registers the agent as
-// available, then blocks reading (keepalive / close) while it can receive
-// `incoming` pushes from a transfer ring. The agent answers by opening a normal
-// `join` on another socket. Deregisters on disconnect.
-//
-// handleAgentPresence's standby flag marks a reconnect that must not take the
-// rings: an SDK re-registering after a socket drop asks to join behind the
-// current owner, so a tab that merely lost its socket doesn't steal the rings
-// from the tab that has them. With no owner it registers normally.
-func (s *Server) handleAgentPresence(c *conn, tenant, sip string, standby bool) {
-	s.mu.Lock()
-	if s.agents[tenant] == nil {
-		s.agents[tenant] = make(map[string]*conn)
-	}
-	prev := s.agents[tenant][sip]
-	// Its delivery queue first: from the moment it is in the registry, bus
-	// messages for the agent may be handed to it.
-	s.outboxLocked(c)
-	// Joining behind a live owner: queue as a standby and leave the owner and
-	// presence alone.
-	behind := standby && prev != nil && prev != c
-	if behind {
-		if s.standbys == nil {
-			s.standbys = map[string][]*conn{}
-		}
-		s.standbys[tenant+"|"+sip] = append(s.standbys[tenant+"|"+sip], c)
-	} else {
-		s.agents[tenant][sip] = c
-		// The socket this one replaces stays open as a standby: if this one
-		// closes (the agent shut the newer tab), the standby takes the rings
-		// back instead of the agent silently going offline with a tab still open.
-		if prev != nil && prev != c {
-			if s.standbys == nil {
-				s.standbys = map[string][]*conn{}
-			}
-			s.standbys[tenant+"|"+sip] = append(s.standbys[tenant+"|"+sip], prev)
-		}
-	}
-	s.mu.Unlock()
-	// The newest socket (another tab/device) owns ringing. Tell the old one so
-	// it shows that and doesn't reconnect to steal it back — two sockets doing
-	// that would flap forever. A standby is told it never owned the rings. Sent
-	// outside s.mu as a write can block on a slow peer.
-	if behind {
-		_ = c.send(msg{Type: msgSuperseded})
-	} else if prev != nil && prev != c {
-		_ = prev.send(msg{Type: msgSuperseded})
-	}
-	// The online fact goes in before the greeting: with rings decided from the
-	// facts, a page that saw ready can be called at once (a CRM's click-to-call
-	// right after the widget connects). Under the agent's fact lock, ordered
-	// against an older socket's close: that close clears online only while no
-	// socket is registered, so its clear can never land after this set.
-	// Read once, before the fact that says this agent is online lands.
-	facts := s.presenceFacts()
-	if s.cfg.Presence != nil && !behind {
-		fl := s.factLock(tenant + "|" + sip)
-		fl.Lock()
-		s.writeFact(func(ctx context.Context) { facts.SetOnline(ctx, tenant, sip, s.cfg.HolderID) })
-		fl.Unlock()
-	}
-	if !behind {
-		s.log.Info("agent online", "tenant", tenant, "sip", sip)
-		// A standby register is a live tab whose socket dropped, not a
-		// refreshed page: it has no call to resume, and the agent's call is
-		// another tab's, rejoining on its own. Offering it here would let this
-		// tab auto-accept and take that tab's media.
-		s.greetAgent(c, tenant, sip, !standby)
-	}
-	// superseded is set on disconnect when a newer, still-live socket (another
-	// tab/device) replaced this one: that socket owns the agent's presence, so
-	// this one must not mark them offline. Deferred funcs run LIFO, so the
-	// registry defer below sets it before the presence defer reads it.
-	var superseded bool
-	// Publish to the shared presence store the API + admin console read, and
-	// refresh its TTL while the socket is up. Only the online fact is this
-	// socket's: on-call and wrap-up belong to the calls, whose writers keep
-	// them across a presence reconnect.
-	if pres := s.cfg.Presence; pres != nil {
-		if !behind {
-			// A presence socket can reconnect mid-call (network blip, token
-			// refresh) or mid-wrap-up: the dashboard keeps showing that.
-			if s.agentOnCall(tenant, sip) {
-				s.publishPresence(tenant, sip, presence.StatusOnCall, time.Time{})
-			} else if _, ok := s.agentWrapUp(tenant, sip); ok {
-				s.publishPresence(tenant, sip, presence.StatusWrapUp, time.Time{})
-			} else {
-				s.publishPresence(tenant, sip, presence.StatusOnline, time.Time{})
-			}
-		}
-		stopRefresh, refreshDone := make(chan struct{}), make(chan struct{})
-		go func() {
-			defer close(refreshDone)
-			t := time.NewTicker(presence.RefreshInterval)
-			defer t.Stop()
-			for {
-				select {
-				case <-stopRefresh:
-					return
-				case <-t.C:
-					// A superseded socket (kept open by an old SDK) must not
-					// re-assert presence: if the newer socket has since closed,
-					// that would hold an unringable agent online.
-					s.mu.Lock()
-					owner := s.agents[tenant][sip] == c
-					s.mu.Unlock()
-					if owner {
-						s.writeFact(func(ctx context.Context) { facts.SetOnline(ctx, tenant, sip, s.cfg.HolderID) })
-					}
-				}
-			}
-		}()
-		defer func() {
-			close(stopRefresh)
-			// A refresh mid-write must land before the clear, or it would
-			// bring the agent back online for a whole TTL.
-			<-refreshDone
-			if superseded {
-				return
-			}
-			if s.onlineClearHook != nil {
-				s.onlineClearHook()
-			}
-			// A new socket may have registered since this one left the
-			// registry: it owns the agent now, and the online fact (same
-			// holder ID) is its. Deciding that and clearing under the fact
-			// lock its SetOnline takes keeps the two ordered.
-			fl := s.factLock(tenant + "|" + sip)
-			fl.Lock()
-			s.mu.Lock()
-			taken := s.agents[tenant][sip] != nil
-			s.mu.Unlock()
-			if !taken {
-				// Not retried when it fails: the online fact lapses in
-				// presence.TTL without its refresh. Until then a ring may be
-				// published to an agent no process holds a socket for: nobody
-				// delivers it, and it times out as a no-answer.
-				s.writeFact(func(ctx context.Context) { _ = facts.ClearOnline(ctx, tenant, sip, s.cfg.HolderID) })
-			}
-			fl.Unlock()
-			if !taken {
-				s.publishPresence(tenant, sip, presence.StatusOffline, time.Time{})
-			}
-		}()
-	}
-
-	defer func() {
-		s.mu.Lock()
-		k := tenant + "|" + sip
-		var next *conn
-		if s.agents[tenant][sip] == c {
-			// The owner closed: its newest standby (the tab superseded last)
-			// takes over, so presence carries on under that socket.
-			if sb := s.standbys[k]; len(sb) > 0 {
-				next = sb[len(sb)-1]
-				s.standbys[k] = sb[:len(sb)-1]
-				s.agents[tenant][sip] = next
-				superseded = true
-			} else {
-				delete(s.agents[tenant], sip)
-			}
-		} else {
-			if sb := s.standbys[k]; len(sb) > 0 {
-				s.standbys[k] = slices.DeleteFunc(sb, func(o *conn) bool { return o == c })
-			}
-			// Only a live replacement owns presence. If it has already gone,
-			// nobody does: mark offline here.
-			superseded = s.agents[tenant][sip] != nil
-		}
-		if len(s.standbys[k]) == 0 {
-			delete(s.standbys, k)
-		}
-		s.stopOutboxLocked(c)
-		s.mu.Unlock()
-		if next != nil {
-			s.log.Info("agent standby took over", "tenant", tenant, "sip", sip)
-			// Off this goroutine: the availability lookup can take seconds and
-			// must not hold up closing this socket.
-			go s.greetAgent(next, tenant, sip, true)
-		}
-		_ = c.Close()
-		s.log.Info("agent offline", "tenant", tenant, "sip", sip)
-	}()
-
-	for {
-		_ = c.SetReadDeadline(time.Now().Add(90 * time.Second))
-		m, err := c.read()
-		if err != nil {
-			return
-		}
-		// The presence socket carries keepalives and one call-control message: a
-		// decline, which advances the router to the next agent immediately (the
-		// answer happens on a separate join socket). The ring may be another
-		// gateway's: the decline goes over the bus to whichever one rings it.
-		if m.Type == msgDecline {
-			s.publishDecline(tenant, sip, m.Room)
-		}
-	}
-}
-
-// greetAgent tells a socket it now owns the agent's presence — on register, or
-// when a standby takes over from a closed owner — and replays what a page that
-// just became the active one needs: Away flag, a call to resume (only when
-// offerCall), a wrap-up. The call and the wrap-up may be another gateway's, so
-// both come from the shared facts first.
-func (s *Server) greetAgent(c *conn, tenant, sip string, offerCall bool) {
-	_ = c.send(msg{Type: msgReady})
-	// Read after the caller registered c, so a change that lands meanwhile is
-	// either in this read or pushed to the socket by PushAvailability.
-	s.sendAvailability(c, tenant, sip)
-	// A refreshed page has lost its call: name the room still holding the agent's
-	// slot so the SDK rejoins it within the grace window (handleWS reattaches it).
-	if offerCall {
-		if m, ok := s.resumeOffer(tenant, sip); ok {
-			_ = c.send(m)
-		}
-	}
-	// A refreshed page has lost its wrap-up form too: show it again with the
-	// original deadline (the timer kept running).
-	if m, ok := s.wrapUpOffer(tenant, sip); ok {
-		_ = c.send(m)
-	}
-}
-
-// resumeOffer is the resume-call for a socket that just connected: the
-// resume fact, wherever the call is, or this gateway's own dropped leg when
-// the fact is missing or could not be read, so a Redis blip during a reload
-// does not cost a call this gateway holds.
-func (s *Server) resumeOffer(tenant, sip string) (msg, bool) {
-	ctx, cancel := s.ringCtx(context.Background())
-	r, ok := s.cfg.Presence.ResumeFor(ctx, tenant, sip)
-	cancel()
-	if ok {
-		return msg{Type: msgResumeCall, Room: r.Room, Phone: r.Phone, Auto: r.Auto}, true
-	}
-	p := s.droppedAgentLeg(tenant, sip)
-	if p == nil {
-		return msg{}, false
-	}
-	r = s.resumeOf(p.Room().ID(), tenant)
-	return msg{Type: msgResumeCall, Room: r.Room, Phone: r.Phone, Auto: r.Auto}, true
 }
 
 // resumeOf describes the call in roomID for a resume-call. phone/auto restore
@@ -844,136 +586,6 @@ func (s *Server) resumeOf(roomID room.RoomID, tenant string) presence.Resume {
 		Phone: s.sfu.HasPort(roomID),
 		Auto:  outbound,
 	}
-}
-
-// wrapUpOffer is the wrap-up form for a socket that just connected: from the
-// shared facts, wherever the wrap-up runs, or from this gateway's own wrap-up
-// when the facts are missing or could not be read.
-func (s *Server) wrapUpOffer(tenant, sip string) (msg, bool) {
-	ctx, cancel := s.ringCtx(context.Background())
-	f, ok := s.cfg.Presence.WrapUpFor(ctx, tenant, sip)
-	cancel()
-	if ok {
-		return msg{Type: msgWrapUp, CallID: f.CallID, EndsAt: f.EndsAt.UTC().Format(time.RFC3339), RequireDisposition: f.Require}, true
-	}
-	return s.agentWrapUp(tenant, sip)
-}
-
-// sendAvailability tells a just-connected agent their backend Away/Break flag.
-// Only Away is worth a message (the SDK assumes available), and a failed lookup
-// (or a gateway with no database to look in) leaves the agent showing Online
-// rather than blocking the connect. Ringing does not wait for this: every ring
-// reads the flag itself (ringable), and one that can't skips the agent.
-//
-// A live push that arrives while the lookup is in flight is newer than what
-// the lookup read, so the lookup then yields to it.
-func (s *Server) sendAvailability(c *conn, tenant, sip string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	available, ok := s.lookupAvailability(ctx, tenant, sip)
-	cancel()
-	if !ok {
-		available = true // unknown: shown Online, as before the Away flag reached the gateway
-	}
-	c.availMu.Lock()
-	defer c.availMu.Unlock()
-	if c.availPushed {
-		return
-	}
-	s.mu.Lock()
-	owner := s.agents[tenant][sip] == c
-	busy := s.busyHereLocked(tenant, sip)
-	s.mu.Unlock()
-	if !owner {
-		return
-	}
-	if !available {
-		_ = c.send(msg{Type: msgAvailability, Available: &available})
-		return
-	}
-	// Connecting as available starts the idle clock. A busy agent's starts
-	// when the call (or its wrap-up) ends.
-	if !busy && s.cfg.Presence != nil {
-		s.publishPresence(tenant, sip, presence.StatusOnline, s.markFreed(tenant, sip))
-	}
-}
-
-// kickAgent closes the agent's presence socket; handleAgentPresence's read
-// then fails and its deferred cleanup deregisters them and marks them offline.
-func (s *Server) kickAgent(tenant, sip string) {
-	s.mu.Lock()
-	c := s.agents[tenant][sip]
-	// Standbys go too, or one would take over under the stale identity. Dropped
-	// from the list first so the owner's close can't promote one meanwhile.
-	standbys := s.standbys[tenant+"|"+sip]
-	delete(s.standbys, tenant+"|"+sip)
-	s.mu.Unlock()
-	for _, sb := range standbys {
-		_ = sb.Close()
-	}
-	if c == nil {
-		return
-	}
-	_ = c.Close()
-	s.log.Info("agent kicked", "tenant", tenant, "sip", sip)
-}
-
-// PushAvailability forwards a backend availability change (the API's
-// agent.status event, POST /v1/agents/{id}/availability) to the agent's
-// presence socket on this gateway, if they're connected here.
-//
-// It runs on the bus's one handler goroutine, so it only enqueues: the push
-// goes through the socket's delivery queue (agentOutbox), behind whatever was
-// delivered to that agent before it, and its socket write and presence reads
-// happen there. A stalled socket or a slow Redis then holds up only this
-// agent, never a ring for another.
-func (s *Server) PushAvailability(tenant, sip string, available bool) {
-	s.mu.Lock()
-	var ob *agentOutbox
-	c := s.agents[tenant][sip]
-	if c != nil {
-		ob = s.outboxLocked(c)
-	}
-	s.mu.Unlock()
-	if ob == nil {
-		return
-	}
-	it := outboxItem{run: func() { s.pushAvailability(c, tenant, sip, available) }}
-	select {
-	case ob.q <- it:
-	default:
-		s.log.Warn("agent bus: socket queue full, dropping an availability push", "tenant", tenant)
-	}
-}
-
-// pushAvailability does PushAvailability's work on the socket's delivery
-// goroutine: tell c, if it still owns the agent's rings, and republish a free
-// agent who is back to available.
-//
-// Back to available, a free agent's dashboard row is republished as online
-// with the idle clock the api restarted (it stamps MarkFreed before pushing),
-// read back with FreedAt. Whether they were Away before is the api's to know;
-// a repeated "available" republishes the same stamp.
-func (s *Server) pushAvailability(c *conn, tenant, sip string, available bool) {
-	c.availMu.Lock()
-	defer c.availMu.Unlock()
-	c.availPushed = true
-	s.mu.Lock()
-	owner := s.agents[tenant][sip] == c
-	s.mu.Unlock()
-	if !owner {
-		return
-	}
-	_ = c.send(msg{Type: msgAvailability, Available: &available})
-	if !available || s.cfg.Presence == nil {
-		return
-	}
-	ctx, cancel := s.ringCtx(context.Background())
-	defer cancel()
-	if !s.factsFree(ctx, tenant, sip) {
-		return // on a call or wrapping up: the clock starts when that ends
-	}
-	freed, _ := s.cfg.Presence.FreedAt(ctx, tenant, sip)
-	s.publishPresence(tenant, sip, presence.StatusOnline, freed)
 }
 
 // TeamMembersChanged makes this gateway's queued callers in tenant re-read

@@ -261,17 +261,6 @@ func (s *Server) timeoutWrapUpRow(tenant, callID uuid.UUID) {
 	}
 }
 
-// agentWrapUp returns the agent's wrap-up message, if they are in one.
-func (s *Server) agentWrapUp(tenant, sip string) (msg, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	w := s.wrapUps[tenant+"|"+sip]
-	if w == nil {
-		return msg{}, false
-	}
-	return wrapUpMsg(w), true
-}
-
 func wrapUpMsg(w *wrapUp) msg {
 	return msg{Type: msgWrapUp, CallID: w.callID.String(), EndsAt: w.endsAt.UTC().Format(time.RFC3339), RequireDisposition: w.require}
 }

@@ -1,6 +1,7 @@
 package signaling
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -35,7 +36,7 @@ func TestControlAgentKick(t *testing.T) {
 	if rec := post(uuid.New(), `{"sip":"alice"}`); rec.Code != http.StatusNoContent {
 		t.Errorf("other tenant: status %d, want 204", rec.Code)
 	}
-	if !registered(h.srv, h.tenant.String(), "alice") {
+	if !online(h.srv, h.tenant.String(), "alice") {
 		t.Fatal("alice kicked by a request for another tenant/agent")
 	}
 
@@ -52,16 +53,16 @@ func TestControlAgentKick(t *testing.T) {
 		}
 	}
 	deadline := time.Now().Add(time.Second)
-	for registered(h.srv, h.tenant.String(), "alice") {
+	for online(h.srv, h.tenant.String(), "alice") {
 		if time.Now().After(deadline) {
-			t.Fatal("alice still registered after kick")
+			t.Fatal("alice still online after kick")
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
 }
 
-func registered(s *Server, tenant, sip string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.agents[tenant][sip] != nil
+// online reports whether the agent's online fact is up: the holder clears it
+// once their last presence socket has closed and left its registry.
+func online(s *Server, tenant, sip string) bool {
+	return s.cfg.Presence.IsOnline(context.Background(), tenant, sip)
 }

@@ -287,7 +287,7 @@ func (s *Server) handleControlAgentKick(w http.ResponseWriter, r *http.Request) 
 		controlError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	s.kickAgent(tenant.String(), req.SIP)
+	s.holder.Kick(tenant, req.SIP)
 	w.WriteHeader(http.StatusNoContent)
 }
 

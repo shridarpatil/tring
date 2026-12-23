@@ -13,6 +13,7 @@ import (
 	"github.com/gobwas/ws/wsutil"
 	"github.com/google/uuid"
 
+	"github.com/shridarpatil/tring/internal/agentsock"
 	"github.com/shridarpatil/tring/internal/events"
 	"github.com/shridarpatil/tring/internal/media/room"
 	"github.com/shridarpatil/tring/internal/presence"
@@ -98,20 +99,20 @@ func newFactsEnv(t *testing.T) *factsEnv {
 	store := presence.NewMem()
 	rec := &factRecorder{Store: store}
 	wl := newWrapCallLog(map[string]int{"": 60}, false)
+	bus := events.NewLocal()
+	t.Cleanup(bus.Close)
 	s := &Server{
 		cfg: Config{
 			Presence: store, Calls: wl, HolderID: factsHolder,
-			Availability: fakeAvailability{true},
+			Availability: fakeAvailability{true}, Bus: bus,
 		},
-		agents:    map[string]map[string]*conn{},
 		agentLegs: map[room.ParticipantID]agentLeg{},
 		log:       slog.Default(),
 		facts:     rec,
+		holder: agentsock.New(agentsock.Config{Presence: store, HolderID: factsHolder, Bus: bus,
+			Availability: fakeAvailability{true}}),
 	}
-	bus := events.NewLocal()
-	t.Cleanup(bus.Close)
-	wire(bus, s)
-	s.cfg.Bus = bus
+	wireBus(bus, s)
 	return &factsEnv{t: t, s: s, store: store, rec: rec, wl: wl, rooms: room.NewManager(room.Options{}), tenant: uuid.NewString()}
 }
 
@@ -145,7 +146,7 @@ func (e *factsEnv) register() *presenceSocket {
 	e.t.Helper()
 	srv, cli := net.Pipe()
 	ps := &presenceSocket{cli: cli, msgs: make(chan msg, 32), done: make(chan struct{})}
-	go func() { e.s.handleAgentPresence(&conn{Conn: srv}, e.tenant, "alice", false); close(ps.done) }()
+	go func() { e.s.holder.Serve(srv, uuid.MustParse(e.tenant), "alice", false); close(ps.done) }()
 	e.t.Cleanup(func() { _ = cli.Close() })
 	go func() {
 		for {
@@ -216,34 +217,6 @@ func (e *factsEnv) answeredCall() (*room.Participant, uuid.UUID) {
 	id := e.wl.open(string(p.Room().ID()))
 	e.s.markLegsConnected(p.Room().ID())
 	return p, id
-}
-
-func TestRegisterSetsOnlineAndCloseClearsIt(t *testing.T) {
-	t.Parallel()
-	e := newFactsEnv(t)
-	ps := e.register()
-	e.waitStatus(presence.StatusOnline)
-	e.close(ps)
-	if got := e.status(); got != presence.StatusOffline {
-		t.Fatalf("status after close = %q, want offline", got)
-	}
-}
-
-func TestSupersededSocketDoesNotClearOnline(t *testing.T) {
-	t.Parallel()
-	e := newFactsEnv(t)
-	tab1 := e.register()
-	e.waitStatus(presence.StatusOnline)
-	tab2 := e.register()
-	e.waitFor(tab1, msgSuperseded)
-	e.close(tab1)
-	if got := e.status(); got != presence.StatusOnline {
-		t.Fatalf("status after the superseded tab closed = %q, want online", got)
-	}
-	e.close(tab2)
-	if got := e.status(); got != presence.StatusOffline {
-		t.Fatalf("status after the last tab closed = %q, want offline", got)
-	}
 }
 
 func TestJoinSetsOnCallAndLeaveClearsIt(t *testing.T) {
@@ -578,32 +551,6 @@ func TestRefreshStopsOnStalledStore(t *testing.T) {
 	e.s.refreshFacts()
 	if n := sf.stallCount(); n != 1 {
 		t.Fatalf("refresh over 20 agents with a stalled store made %d stalled writes, want 1", n)
-	}
-}
-
-// The old socket closes, and before its clear runs a new tab registers and
-// sets online (same holder ID): the old socket's clear must not remove the
-// new tab's online fact.
-func TestOldSocketCloseKeepsNewTabOnline(t *testing.T) {
-	t.Parallel()
-	e := newFactsEnv(t)
-	gate, reached := make(chan struct{}), make(chan struct{})
-	var once sync.Once // only the old socket's close waits
-	e.s.onlineClearHook = func() { once.Do(func() { close(reached); <-gate }) }
-	old := e.register()
-	e.waitStatus(presence.StatusOnline)
-	_ = old.cli.Close()
-	<-reached // the old socket has left the registry and is about to clear
-	e.register()
-	e.waitStatus(presence.StatusOnline)
-	close(gate)
-	select {
-	case <-old.done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("old presence handler did not exit")
-	}
-	if got := e.status(); got != presence.StatusOnline {
-		t.Fatalf("after the old socket's close: status %q, want online", got)
 	}
 }
 

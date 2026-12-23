@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/pion/rtp"
 
+	"github.com/shridarpatil/tring/internal/agentsock"
 	"github.com/shridarpatil/tring/internal/ivr"
 	"github.com/shridarpatil/tring/internal/media/room"
 	"github.com/shridarpatil/tring/internal/media/sfu"
@@ -221,7 +222,7 @@ func TestHandleAgentDialSendsErrorWhenNoTrunkAvailable(t *testing.T) {
 	serverConn, clientConn := net.Pipe()
 	t.Cleanup(func() { _ = clientConn.Close() })
 	s.mu.Lock()
-	s.conns[agent.ID()] = &conn{Conn: serverConn, pid: agent.ID()}
+	s.conns[agent.ID()] = &conn{Conn: agentsock.NewConn(serverConn), pid: agent.ID()}
 	s.mu.Unlock()
 
 	go s.handleAgentDial(rid, uuid.New(), "alice", agent.ID(), "+919900001111")
@@ -261,7 +262,7 @@ func TestHandleAgentDialDisabledWithoutWiringSendsError(t *testing.T) {
 	serverConn, clientConn := net.Pipe()
 	t.Cleanup(func() { _ = clientConn.Close() })
 	s.mu.Lock()
-	s.conns[agent.ID()] = &conn{Conn: serverConn, pid: agent.ID()}
+	s.conns[agent.ID()] = &conn{Conn: agentsock.NewConn(serverConn), pid: agent.ID()}
 	s.mu.Unlock()
 
 	// This path returns synchronously (no Originate call), so it's safe to
@@ -351,7 +352,7 @@ func TestDialRejectedForVisitor(t *testing.T) {
 
 	serverConn, clientConn := net.Pipe()
 	t.Cleanup(func() { _ = clientConn.Close() })
-	c := &conn{Conn: serverConn, pid: visitor.ID()}
+	c := &conn{Conn: agentsock.NewConn(serverConn), pid: visitor.ID()}
 
 	done := make(chan struct{})
 	go func() {
@@ -487,7 +488,7 @@ func TestDialOriginateError(t *testing.T) {
 	serverConn, clientConn := net.Pipe()
 	t.Cleanup(func() { _ = clientConn.Close() })
 	s.mu.Lock()
-	s.conns[agent.ID()] = &conn{Conn: serverConn, pid: agent.ID()}
+	s.conns[agent.ID()] = &conn{Conn: agentsock.NewConn(serverConn), pid: agent.ID()}
 	s.mu.Unlock()
 
 	go s.handleAgentDial(rid, uuid.New(), "alice", agent.ID(), "+919900001111")
@@ -581,7 +582,7 @@ func TestDialNormalizesDestination(t *testing.T) {
 		serverConn, clientConn := net.Pipe()
 		t.Cleanup(func() { _ = clientConn.Close() })
 		s.mu.Lock()
-		s.conns[agent.ID()] = &conn{Conn: serverConn, pid: agent.ID()}
+		s.conns[agent.ID()] = &conn{Conn: agentsock.NewConn(serverConn), pid: agent.ID()}
 		s.mu.Unlock()
 
 		go s.handleAgentDial(rid, uuid.New(), "alice", agent.ID(), "12345")
@@ -787,7 +788,7 @@ func TestDialConcurrencyCaps(t *testing.T) {
 		serverConn, clientConn := net.Pipe()
 		t.Cleanup(func() { _ = clientConn.Close() })
 		s.mu.Lock()
-		s.conns[p.ID()] = &conn{Conn: serverConn, pid: p.ID()}
+		s.conns[p.ID()] = &conn{Conn: agentsock.NewConn(serverConn), pid: p.ID()}
 		s.mu.Unlock()
 		return p.ID(), clientConn
 	}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http/httptest"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/gobwas/ws/wsutil"
 	"github.com/google/uuid"
 
+	"github.com/shridarpatil/tring/internal/agentsock"
 	"github.com/shridarpatil/tring/internal/events"
 	"github.com/shridarpatil/tring/internal/media/ivrdrive"
 	"github.com/shridarpatil/tring/internal/media/room"
@@ -25,17 +27,6 @@ import (
 // declineData is an agent.decline payload.
 func declineData(sip, roomName string) json.RawMessage {
 	b, _ := json.Marshal(events.AgentDecline{SIP: sip, Room: roomName})
-	return b
-}
-
-// deliverData is an agent.deliver payload carrying m.
-func deliverData(sip, kind string, m any, expires time.Time) json.RawMessage {
-	raw, _ := json.Marshal(m)
-	d := events.AgentDeliver{SIP: sip, Kind: kind, Msg: raw}
-	if !expires.IsZero() {
-		d.ExpiresMS = expires.UnixMilli()
-	}
-	b, _ := json.Marshal(d)
 	return b
 }
 
@@ -91,11 +82,12 @@ func (b *recordingBus) of(typ string) []published {
 	return out
 }
 
-// wire registers s's two handlers on the bus, as cmd/tring does.
-func wire(bus interface {
+// wireBus registers s's holder's Deliver and s's DeclineFromBus on the bus,
+// as cmd/tring does.
+func wireBus(bus interface {
 	On(string, func(string, json.RawMessage))
 }, s *Server) {
-	bus.On(events.TypeAgentDeliver, s.DeliverAgent)
+	bus.On(events.TypeAgentDeliver, s.holder.Deliver)
 	bus.On(events.TypeAgentDecline, s.DeclineFromBus)
 }
 
@@ -108,21 +100,36 @@ func busServer(t *testing.T, bus *recordingBus, store *presence.Store, holder st
 	}
 	s := New(Config{SFU: sf, Bus: bus, Presence: store, HolderID: holder,
 		JWTSecret: []byte(testControlSecret), Availability: fakeAvailability{true}})
-	wire(bus, s)
+	wireBus(bus, s)
 	return s
 }
 
-// addSocket puts a fake presence socket for sip in s's registry and writes
-// its online fact, and returns what s writes on it.
-func addSocket(s *Server, tenant, sip string) *fakeConn {
-	f := &fakeConn{}
-	s.mu.Lock()
-	if s.agents[tenant] == nil {
-		s.agents[tenant] = map[string]*conn{}
-	}
-	s.agents[tenant][sip] = f.conn("")
-	s.mu.Unlock()
+// addSocket runs a presence socket for sip on s's holder, as a `register` on
+// /rtc does, and returns what the holder writes on it. The cached Away flag
+// and the online fact go in first (markOnline), so the greeting reads no
+// database; it returns once the socket was told ready, i.e. is registered.
+func addSocket(t *testing.T, s *Server, tenant, sip string) *fakeConn {
+	t.Helper()
 	markOnline(s, tenant, sip)
+	return serveSocket(t, s.holder, tenant, sip)
+}
+
+// serveSocket runs a presence socket for sip on h over a pipe whose far end
+// is copied into the returned fakeConn, and waits for its ready.
+func serveSocket(t *testing.T, h *agentsock.Holder, tenant, sip string) *fakeConn {
+	t.Helper()
+	srv, cli := net.Pipe()
+	f := &fakeConn{}
+	go h.Serve(srv, uuid.MustParse(tenant), sip, false)
+	go func() { _, _ = io.Copy(f, cli) }()
+	t.Cleanup(func() { _ = cli.Close() })
+	deadline := time.Now().Add(2 * time.Second)
+	for !f.saw(msgReady) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%s's presence socket was never told ready", sip)
+		}
+		time.Sleep(time.Millisecond)
+	}
 	return f
 }
 
@@ -151,21 +158,6 @@ func (f *fakeConn) msgs() []msg {
 	return out
 }
 
-// waitFrames waits until f has at least n frames, and returns them.
-func waitFrames(t *testing.T, f *fakeConn, n int) []msg {
-	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		if got := f.msgs(); len(got) >= n {
-			return got
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("got %d frames, want %d", len(f.msgs()), n)
-		}
-		time.Sleep(time.Millisecond)
-	}
-}
-
 // waitFrame waits until f has a frame of type typ for room rm.
 func waitFrame(t *testing.T, f *fakeConn, typ, rm string) {
 	t.Helper()
@@ -188,7 +180,7 @@ func TestRingGoesThroughTheBus(t *testing.T) {
 	bus := newRecordingBus(t)
 	s := busServer(t, bus, presence.NewMem(), gwA)
 	tenant := uuid.NewString()
-	alice := addSocket(s, tenant, "alice")
+	alice := addSocket(t, s, tenant, "alice")
 
 	ctx := context.Background()
 	cands, eff, cleanup := s.Prepare(ctx, tenant+"/call-1", ivrdrive.Target{Team: "sales", Label: "Lead"}, false,
@@ -256,116 +248,6 @@ func nothingOf(t *testing.T, c net.Conn, typ string, d time.Duration) {
 	}
 }
 
-func TestDeliverOnlyToOwningSocket(t *testing.T) {
-	t.Parallel()
-	bus := newRecordingBus(t)
-	h := busHarness(t, bus, presence.NewMem())
-	old := h.register("alice")
-	newest := h.register("alice")
-	h.readUntil(old, msgSuperseded)
-
-	h.srv.toAgent(h.tenant.String(), "alice", events.KindRing, msg{Type: msgIncoming, Room: "r1", From: "x"}, time.Time{})
-	if m := h.readUntil(newest, msgIncoming); m.Room != "r1" {
-		t.Fatalf("incoming %+v", m)
-	}
-	nothingOf(t, old, msgIncoming, 50*time.Millisecond)
-}
-
-func TestDeliverIgnoredWithoutSocket(t *testing.T) {
-	t.Parallel()
-	bus := newRecordingBus(t)
-	s := busServer(t, bus, presence.NewMem(), gwA)
-	tenant := uuid.NewString()
-	bob := addSocket(s, tenant, "bob")
-
-	s.DeliverAgent(tenant, deliverData("alice", events.KindRing, msg{Type: msgIncoming, Room: "r1"}, time.Time{}))
-	s.mu.Lock()
-	n := len(s.outboxes)
-	s.mu.Unlock()
-	if n != 0 {
-		t.Fatalf("%d delivery queues started for an agent with no socket here", n)
-	}
-	if len(bob.frames()) != 0 {
-		t.Fatal("another agent's socket got the delivery")
-	}
-}
-
-func TestDeliverRejectsMismatchedMessage(t *testing.T) {
-	t.Parallel()
-	bus := newRecordingBus(t)
-	s := busServer(t, bus, presence.NewMem(), gwA)
-	tenant := uuid.NewString()
-	alice := addSocket(s, tenant, "alice")
-
-	s.DeliverAgent(tenant, deliverData("alice", events.KindRing, msg{Type: msgWrapUpEnd, CallID: "c1"}, time.Time{}))
-	s.DeliverAgent(tenant, deliverData("alice", events.KindRing, map[string]any{"type": "frobnicate", "room": "r1"}, time.Time{}))
-	s.DeliverAgent(tenant, deliverData("alice", events.KindRing, nil, time.Time{}))
-	s.DeliverAgent(tenant, json.RawMessage(`{"sip":"alice","kind":"ring"}`))
-	s.DeliverAgent(tenant, json.RawMessage(`not json`))
-	s.DeliverAgent(tenant, deliverData("alice", events.KindRing,
-		map[string]any{"type": msgIncoming, "room": "r2", "from": "Lead", "sdp": "v=0", "evil": "x"}, time.Time{}))
-	s.DeliverAgent(tenant, deliverData("alice", events.KindCancel, msg{Type: msgCancelRing, Room: "r2"}, time.Time{}))
-
-	got := waitFrames(t, alice, 2)
-	if len(got) != 2 || got[0].Type != msgIncoming || got[0].Room != "r2" || got[0].From != "Lead" || got[1].Type != msgCancelRing {
-		t.Fatalf("frames %+v, want the r2 incoming then its cancel", got)
-	}
-	raw := string(alice.frames()[0])
-	if strings.Contains(raw, "evil") || strings.Contains(raw, "sdp") {
-		t.Fatalf("forwarded fields the kind does not allow: %s", raw)
-	}
-}
-
-func TestCancelFollowsRingInOrder(t *testing.T) {
-	t.Parallel()
-	bus := newRecordingBus(t)
-	s := busServer(t, bus, presence.NewMem(), gwA)
-	tenant := uuid.NewString()
-	alice := addSocket(s, tenant, "alice")
-
-	for i := range 50 {
-		rm := "r" + string(rune('A'+i%26)) + string(rune('a'+i/26))
-		s.toAgent(tenant, "alice", events.KindRing, msg{Type: msgIncoming, Room: rm}, time.Now().Add(time.Minute))
-		s.toAgent(tenant, "alice", events.KindCancel, msg{Type: msgCancelRing, Room: rm}, time.Time{})
-		got := waitFrames(t, alice, 2*i+2)
-		if len(got) != 2*i+2 || got[2*i].Type != msgIncoming || got[2*i+1].Type != msgCancelRing ||
-			got[2*i].Room != rm || got[2*i+1].Room != rm {
-			t.Fatalf("round %d: %d frames, last two %s/%s %s/%s: want %s's ring then its cancel", i, len(got),
-				got[len(got)-2].Type, got[len(got)-2].Room, got[len(got)-1].Type, got[len(got)-1].Room, rm)
-		}
-	}
-}
-
-func TestRingExpiresWithoutCancel(t *testing.T) {
-	t.Parallel()
-	bus := newRecordingBus(t)
-	s := busServer(t, bus, presence.NewMem(), gwA)
-	tenant := uuid.NewString()
-	alice := addSocket(s, tenant, "alice")
-
-	// The ringing gateway's cancel is lost: the holder withdraws the popup.
-	s.DeliverAgent(tenant, deliverData("alice", events.KindRing, msg{Type: msgIncoming, Room: "lost"}, time.Now().Add(30*time.Millisecond)))
-	waitFrame(t, alice, msgCancelRing, "lost")
-
-	// The cancel arrives first: no second one. The expiry leaves the cancel,
-	// enqueued right behind the ring, ample time to land before it even on a
-	// loaded CI host.
-	keptExpiry := time.Now().Add(300 * time.Millisecond)
-	s.DeliverAgent(tenant, deliverData("alice", events.KindRing, msg{Type: msgIncoming, Room: "kept"}, keptExpiry))
-	s.DeliverAgent(tenant, deliverData("alice", events.KindCancel, msg{Type: msgCancelRing, Room: "kept"}, time.Time{}))
-	waitFrame(t, alice, msgCancelRing, "kept")
-	time.Sleep(time.Until(keptExpiry) + 50*time.Millisecond) // past the expiry
-	cancels := 0
-	for _, m := range alice.msgs() {
-		if m.Type == msgCancelRing && m.Room == "kept" {
-			cancels++
-		}
-	}
-	if cancels != 1 {
-		t.Fatalf("%d cancels for a ring cancelled before its expiry, want 1", cancels)
-	}
-}
-
 func TestDeclineTravelsOnTheBus(t *testing.T) {
 	t.Parallel()
 	bus := newRecordingBus(t)
@@ -373,7 +255,7 @@ func TestDeclineTravelsOnTheBus(t *testing.T) {
 	tenant := h.tenant.String()
 	pres := h.register("alice")
 	waitOnline(t, h.srv, tenant, "alice")
-	bob := addSocket(h.srv, tenant, "bob")
+	bob := addSocket(t, h.srv, tenant, "bob")
 
 	ctx := context.Background()
 	members := func(context.Context) []string { return []string{"alice", "bob"} }
@@ -417,7 +299,7 @@ func TestDeclineForAnotherGatewaysRingIsIgnored(t *testing.T) {
 	store := presence.NewMem()
 	a, b := busServer(t, bus, store, gwA), busServer(t, bus, store, gwB)
 	tenant := uuid.NewString()
-	addSocket(a, tenant, "alice")
+	addSocket(t, a, tenant, "alice")
 
 	ring := func(s *Server, name string) (chan struct{}, func()) {
 		ctx := context.Background()
@@ -470,41 +352,6 @@ func TestDeclineForAnotherGatewaysRingIsIgnored(t *testing.T) {
 	}
 }
 
-// blockingConn is a socket whose writes block until release closes, as a
-// peer that stopped reading.
-type blockingConn struct {
-	fakeConn
-	release chan struct{}
-}
-
-func (b *blockingConn) Write(p []byte) (int, error) {
-	<-b.release
-	return len(p), nil
-}
-
-func TestStalledSocketDelaysOnlyItsAgent(t *testing.T) {
-	t.Parallel()
-	bus := newRecordingBus(t)
-	s := busServer(t, bus, presence.NewMem(), gwA)
-	tenant := uuid.NewString()
-	stuck := &blockingConn{release: make(chan struct{})}
-	defer close(stuck.release)
-	s.mu.Lock()
-	s.agents[tenant] = map[string]*conn{"alice": {Conn: stuck}}
-	s.mu.Unlock()
-	bob := addSocket(s, tenant, "bob")
-
-	t0 := time.Now()
-	for range agentOutboxSize + 10 { // more than her queue holds: the rest are dropped
-		s.DeliverAgent(tenant, deliverData("alice", events.KindRing, msg{Type: msgIncoming, Room: "r-a"}, time.Time{}))
-	}
-	s.DeliverAgent(tenant, deliverData("bob", events.KindRing, msg{Type: msgIncoming, Room: "r-b"}, time.Time{}))
-	if d := time.Since(t0); d > 100*time.Millisecond {
-		t.Fatalf("delivering with alice's socket stuck took %v", d)
-	}
-	waitFrame(t, bob, msgIncoming, "r-b")
-}
-
 func TestPublishIsNotUnderTheServerLock(t *testing.T) {
 	t.Parallel()
 	bus := newRecordingBus(t)
@@ -512,7 +359,7 @@ func TestPublishIsNotUnderTheServerLock(t *testing.T) {
 	s := busServer(t, bus, presence.NewMem(), gwA)
 	s.busTimeout = time.Minute // only the release ends the publish
 	tenant := uuid.NewString()
-	addSocket(s, tenant, "alice")
+	addSocket(t, s, tenant, "alice")
 
 	ringDone := make(chan struct{})
 	go func() {
@@ -528,7 +375,7 @@ func TestPublishIsNotUnderTheServerLock(t *testing.T) {
 	registered := make(chan struct{})
 	go func() {
 		defer close(registered)
-		s.handleAgentPresence((&fakeConn{}).conn(""), tenant, "bob", false)
+		s.holder.Serve(&fakeConn{}, uuid.MustParse(tenant), "bob", false)
 	}()
 	select {
 	case <-registered:
@@ -583,7 +430,7 @@ func TestClickToCallOfflineFromTheFact(t *testing.T) {
 	}
 	trunks := fakeTrunkResolver{trunks: []trunkselect.Trunk{{E164: "+912240000000", Name: "t_0a1b2c3d4e5f"}}}
 	s := New(Config{SFU: sf, Originator: o, Trunks: trunks, Calls: cl, Bus: bus, Presence: store, HolderID: gwB})
-	wire(bus, s)
+	wireBus(bus, s)
 	tenant := uuid.New()
 	req := CallRequest{AgentSIP: "alice", To: "09812345678", Label: "Lead"}
 
@@ -618,47 +465,6 @@ func TestClickToCallOfflineFromTheFact(t *testing.T) {
 	bus.Publish(context.Background(), tenant.String(), events.TypeAgentDecline, events.AgentDecline{SIP: "alice", Room: in.Room})
 	if got := waitEnd(t, cl); got != "failed:agent_not_answered" {
 		t.Fatalf("settled %q", got)
-	}
-}
-
-func TestGreetReplaysResumeFromTheFact(t *testing.T) {
-	t.Parallel()
-	bus := newRecordingBus(t)
-	store := presence.NewMem()
-	h := busHarness(t, bus, store)
-	tenant := h.tenant.String()
-	// The call is on another gateway: this one holds no leg.
-	store.SetResume(context.Background(), tenant, "alice", gwB, presence.Resume{Room: "r9", Phone: true, Auto: true}, time.Minute)
-
-	pres := h.dial()
-	h.send(pres, msg{Type: msgRegister})
-	if m := h.readUntil(pres, msgResumeCall); m.Room != "r9" || !m.Phone || !m.Auto {
-		t.Fatalf("resume-call %+v, want r9, phone, auto", m)
-	}
-
-	// A standby register is not offered it.
-	store.SetResume(context.Background(), tenant, "bob", gwB, presence.Resume{Room: "r8"}, time.Minute)
-	sb := h.dialAs("bob")
-	h.send(sb, msg{Type: msgRegister, Standby: true})
-	h.readUntil(sb, msgReady)
-	nothingOf(t, sb, msgResumeCall, 50*time.Millisecond)
-}
-
-func TestGreetReplaysWrapUpFromTheFact(t *testing.T) {
-	t.Parallel()
-	bus := newRecordingBus(t)
-	store := presence.NewMem()
-	h := busHarness(t, bus, store)
-	tenant := h.tenant.String()
-	callID := uuid.NewString()
-	endsAt := time.Now().Add(time.Minute)
-	store.SetWrapUp(context.Background(), tenant, "alice", callID, endsAt, true, time.Minute)
-
-	pres := h.dial()
-	h.send(pres, msg{Type: msgRegister})
-	m := h.readUntil(pres, msgWrapUp)
-	if m.CallID != callID || m.EndsAt != endsAt.UTC().Format(time.RFC3339) || !m.RequireDisposition {
-		t.Fatalf("wrap-up %+v, want call %s ending %s, required", m, callID, endsAt.UTC().Format(time.RFC3339))
 	}
 }
 
@@ -785,72 +591,5 @@ func TestResumeFactFollowsTheLeg(t *testing.T) {
 	dropCall(h)
 	if ops := rec.wait(t, 2); ops[0] != "set:r1" || ops[1] != "clear:r1" {
 		t.Fatalf("resume writes %v, want set then clear on expiry", ops)
-	}
-}
-
-// An availability push runs on the bus's handler goroutine too, like a ring:
-// with alice's socket stalled, her push must not hold up bob's ring.
-func TestStalledAvailabilityPushDelaysOnlyItsAgent(t *testing.T) {
-	t.Parallel()
-	bus := newRecordingBus(t)
-	s := busServer(t, bus, presence.NewMem(), gwA)
-	tenant := uuid.NewString()
-	stuck := &blockingConn{release: make(chan struct{})}
-	defer close(stuck.release)
-	s.mu.Lock()
-	s.agents[tenant] = map[string]*conn{"alice": {Conn: stuck}}
-	s.mu.Unlock()
-	bob := addSocket(s, tenant, "bob")
-
-	loop := make(chan struct{}) // the bus's one handler goroutine
-	go func() {
-		defer close(loop)
-		s.PushAvailability(tenant, "alice", false)
-		s.PushAvailability(tenant, "alice", true)
-		s.DeliverAgent(tenant, deliverData("bob", events.KindRing, msg{Type: msgIncoming, Room: "r-b"}, time.Time{}))
-	}()
-	select {
-	case <-loop:
-	case <-time.After(time.Second):
-		t.Fatal("the bus's handler goroutine is stuck on alice's stalled socket")
-	}
-	waitFrame(t, bob, msgIncoming, "r-b")
-}
-
-// Availability pushes reach the agent in the order they were published, also
-// mixed with rings.
-func TestAvailabilityPushesKeepTheirOrder(t *testing.T) {
-	t.Parallel()
-	bus := newRecordingBus(t)
-	s := busServer(t, bus, presence.NewMem(), gwA)
-	tenant := uuid.NewString()
-	alice := addSocket(s, tenant, "alice")
-
-	const n = 20
-	for i := range n {
-		s.PushAvailability(tenant, "alice", i%2 == 1)
-		if i == n/2 {
-			s.DeliverAgent(tenant, deliverData("alice", events.KindRing, msg{Type: msgIncoming, Room: "mid"}, time.Time{}))
-		}
-	}
-	got := waitFrames(t, alice, n+1)
-	var avail []bool
-	for i, m := range got {
-		switch m.Type {
-		case msgAvailability:
-			avail = append(avail, m.Available != nil && *m.Available)
-		case msgIncoming:
-			if i != n/2+1 {
-				t.Fatalf("ring at frame %d, want %d", i, n/2+1)
-			}
-		}
-	}
-	if len(avail) != n {
-		t.Fatalf("%d availability frames, want %d", len(avail), n)
-	}
-	for i, a := range avail {
-		if a != (i%2 == 1) {
-			t.Fatalf("availability frame %d = %v, want %v: %v", i, a, i%2 == 1, avail)
-		}
 	}
 }

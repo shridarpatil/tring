@@ -1,0 +1,459 @@
+// Package agentsock holds agents' presence sockets: the long-lived /rtc
+// WebSocket an agent's browser opens with `register`, over which the agent is
+// rung. It keeps a registry of the sockets this process holds (the newest
+// socket of an agent owns the rings, older ones stand by), writes the agent's
+// online fact while one is open, greets a socket that takes over (ready, the
+// Away flag, a call to resume, an open wrap-up form) and delivers to the
+// owning socket the rings, ring cancels and wrap-up forms the bus carries for
+// the agent (agent.deliver), and the backend's Away toggles (agent.status).
+// A decline read from a socket goes back over the bus (agent.decline).
+//
+// What it tells an agent or the dashboard is read from the shared presence
+// facts (internal/presence), never from a call: there is no call, room or
+// media code here, so the package can run in a process that holds no calls.
+package agentsock
+
+import (
+	"context"
+	"hash/fnv"
+	"log/slog"
+	"net"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/shridarpatil/tring/internal/agentsock/wire"
+	"github.com/shridarpatil/tring/internal/events"
+	"github.com/shridarpatil/tring/internal/presence"
+)
+
+// Config wires a Holder to its dependencies.
+type Config struct {
+	// Presence is the shared store of agent facts: the holder writes the
+	// online fact and reads everything it tells a socket from it. nil or
+	// disabled → an in-process store, as a lone gateway without Redis has.
+	Presence *presence.Store
+	// HolderID names this process in the online facts it writes, so it only
+	// ever clears its own. New on every process start; empty → New generates
+	// one.
+	HolderID string
+	// Events publishes agent.presence for the dashboard. nil → not published.
+	Events events.Sink
+	// Bus carries an agent's declines (agent.decline) to the gateway ringing
+	// them. Whoever builds the holder registers Deliver on the subscriber of
+	// the same bus (agent.deliver). nil → declines go nowhere.
+	Bus events.Sink
+	// Availability reads an agent's backend Away flag when it is not cached.
+	// nil → a flag that is not cached is unknown: the socket is told nothing
+	// (the SDK shows Online), and rings, which read the flag themselves, skip
+	// the agent.
+	Availability AvailabilityResolver
+	Logger       *slog.Logger
+}
+
+// AvailabilityResolver reads an agent's available_for_calls by SIP username.
+type AvailabilityResolver = presence.AvailabilityResolver
+
+// store is the presence reads and writes the holder makes (*presence.Store;
+// tests put a failing one here).
+type store interface {
+	SetOnline(ctx context.Context, tenant, sip, holder string)
+	ClearOnline(ctx context.Context, tenant, sip, holder string) error
+	Status(ctx context.Context, tenant, sip string) string
+	Available(ctx context.Context, tenant, sip string) bool
+	ResumeFor(ctx context.Context, tenant, sip string) (presence.Resume, bool)
+	WrapUpFor(ctx context.Context, tenant, sip string) (presence.WrapUpForm, bool)
+	LookupAvailability(ctx context.Context, db presence.AvailabilityResolver, tenant, sip string) (available, ok bool, err error)
+	MarkFreed(ctx context.Context, tenant, sip string) time.Time
+	FreedAt(ctx context.Context, tenant, sip string) (time.Time, bool)
+}
+
+const (
+	// factWriteTimeout bounds each online fact write (and the idle-clock
+	// stamp). The writes are best-effort and heal at the next refresh, and
+	// they are made holding the agent's online lock, so a stalled store costs
+	// a register or a close this long at most.
+	factWriteTimeout = 500 * time.Millisecond
+	// readTimeout bounds each read of the facts (status, resume call, wrap-up
+	// form, free or not).
+	readTimeout = 500 * time.Millisecond
+	// publishTimeout bounds publishing one event or decline: a stalled Redis
+	// must not hold up a socket's delivery queue or its close.
+	publishTimeout = 500 * time.Millisecond
+	// lookupTimeout bounds the Away-flag lookup on connect, which may go to
+	// the database. Nothing waits on it but the greeting.
+	lookupTimeout = 3 * time.Second
+	// readIdle is how long a presence socket may stay silent: the SDK pings
+	// well within it.
+	readIdle = 90 * time.Second
+	// onlineLockStripes is how many locks the agents' online fact writes are
+	// spread over.
+	onlineLockStripes = 64
+)
+
+// Holder is the registry of the presence sockets this process holds.
+type Holder struct {
+	cfg   Config
+	log   *slog.Logger
+	store store
+
+	// mu guards the registry and the delivery queues. Nothing is written to
+	// a socket, stored or published under it.
+	mu       sync.Mutex
+	owners   map[string]*sock   // "tenant|sip" → the socket that owns the agent's rings
+	standbys map[string][]*sock // "tenant|sip" → superseded sockets still open, oldest first; the newest takes over when the owner closes
+	outboxes map[*sock]*outbox  // socket → its ordered delivery queue (outbox.go)
+	closed   bool               // Close ran: no socket registers any more
+
+	// onlineLocks order, per agent, the online fact's writes against the
+	// registry state that decides them (onlineLock). Taken before mu, never
+	// under it.
+	onlineLocks [onlineLockStripes]sync.Mutex
+
+	// refresh is how often an owning socket re-asserts the online fact
+	// (presence.RefreshInterval; shortened by tests).
+	refresh time.Duration
+	// factTimeout, readTimeout and busTimeout are the bounds above (0 → the
+	// constant; tests change them).
+	factTimeout, readTimeout, busTimeout time.Duration
+	// onlineClearHook, when set, runs on a closing socket just before it
+	// decides whether to clear the online fact (tests only).
+	onlineClearHook func()
+}
+
+// sock is one presence socket.
+type sock struct {
+	*Conn
+	// availMu orders the on-connect availability lookup against live pushes;
+	// availPushed means a push has landed, so the (older) lookup result must
+	// not overwrite it (greet.go).
+	availMu     sync.Mutex
+	availPushed bool
+}
+
+// New builds a Holder.
+func New(cfg Config) *Holder {
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+	if !cfg.Presence.Enabled() {
+		cfg.Presence = presence.NewMem()
+	}
+	if cfg.HolderID == "" {
+		cfg.HolderID = uuid.NewString()
+	}
+	return &Holder{
+		cfg:      cfg,
+		log:      cfg.Logger.With("component", "agentsock"),
+		store:    cfg.Presence,
+		owners:   make(map[string]*sock),
+		standbys: make(map[string][]*sock),
+		outboxes: make(map[*sock]*outbox),
+		refresh:  presence.RefreshInterval,
+	}
+}
+
+// agentKey is the registry key of an agent. A tenant is a UUID, so the first
+// | splits it from the SIP username.
+func agentKey(tenant, sip string) string { return tenant + "|" + sip }
+
+// onlineLock returns the lock agent k's online fact writes hold from reading
+// the registry state that decides them until the write lands: a socket
+// registering sets the fact under it, and a closing socket decides whether it
+// may clear the fact, and clears it, under it. So a closing socket's clear can
+// never land after a newer socket's set. Striped, so agents rarely wait on
+// each other.
+func (h *Holder) onlineLock(k string) *sync.Mutex {
+	f := fnv.New32a()
+	_, _ = f.Write([]byte(k))
+	return &h.onlineLocks[f.Sum32()%onlineLockStripes]
+}
+
+func bound(d, def time.Duration) time.Duration {
+	if d > 0 {
+		return d
+	}
+	return def
+}
+
+// writeFact runs one fact write bounded by factWriteTimeout.
+func (h *Holder) writeFact(write func(ctx context.Context)) {
+	ctx, cancel := context.WithTimeout(context.Background(), bound(h.factTimeout, factWriteTimeout))
+	defer cancel()
+	write(ctx)
+}
+
+// readCtx bounds one read of the facts.
+func (h *Holder) readCtx() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), bound(h.readTimeout, readTimeout))
+}
+
+// publish emits an agent.presence event, bounded. Called only on actual
+// transitions (connect, disconnect, back from Away), never on the refresh
+// tick. A non-zero idleSince restarts the dashboard's idle timer.
+func (h *Holder) publish(tenant, sip, status string, idleSince time.Time) {
+	ctx, cancel := context.WithTimeout(context.Background(), bound(h.busTimeout, publishTimeout))
+	defer cancel()
+	presence.Publish(ctx, h.cfg.Events, tenant, sip, status, idleSince)
+}
+
+// owns reports whether c owns the agent's rings.
+func (h *Holder) owns(c *sock, tenant, sip string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.owners[agentKey(tenant, sip)] == c
+}
+
+// Serve runs one presence socket until it closes. nc is an upgraded
+// WebSocket whose register message has already been read; the caller has
+// authenticated the agent.
+//
+// The socket registers the agent: it becomes the owner of the agent's rings
+// and the older owner, if any, is told it was superseded and stands by. A
+// standby register marks a reconnect that must not take the rings: an SDK
+// re-registering after a socket drop asks to join behind the current owner,
+// so a tab that merely lost its socket doesn't steal the rings from the tab
+// that has them. With no owner it registers normally.
+func (h *Holder) Serve(nc net.Conn, tenantID uuid.UUID, sip string, standby bool) {
+	c := &sock{Conn: NewConn(nc)}
+	tenant := tenantID.String()
+	k := agentKey(tenant, sip)
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		_ = nc.Close()
+		return
+	}
+	prev := h.owners[k]
+	// Its delivery queue first: from the moment it is in the registry, bus
+	// messages for the agent may be handed to it.
+	h.outboxLocked(c)
+	// Joining behind a live owner: queue as a standby and leave the owner and
+	// presence alone.
+	behind := standby && prev != nil
+	if behind {
+		h.standbys[k] = append(h.standbys[k], c)
+	} else {
+		h.owners[k] = c
+		// The socket this one replaces stays open as a standby: if this one
+		// closes (the agent shut the newer tab), the standby takes the rings
+		// back instead of the agent silently going offline with a tab still open.
+		if prev != nil {
+			h.standbys[k] = append(h.standbys[k], prev)
+		}
+	}
+	h.mu.Unlock()
+	// The newest socket (another tab/device) owns ringing. Tell the old one so
+	// it shows that and doesn't reconnect to steal it back — two sockets doing
+	// that would flap forever. A standby is told it never owned the rings. Sent
+	// outside h.mu as a write can block on a slow peer.
+	if behind {
+		_ = c.Send(wire.Msg{Type: wire.MsgSuperseded})
+	} else if prev != nil {
+		_ = prev.Send(wire.Msg{Type: wire.MsgSuperseded})
+	}
+	if !behind {
+		// The online fact goes in before the greeting: with rings decided from
+		// the facts, a page that saw ready can be called at once (a CRM's
+		// click-to-call right after the widget connects).
+		ol := h.onlineLock(k)
+		ol.Lock()
+		h.writeFact(func(ctx context.Context) { h.store.SetOnline(ctx, tenant, sip, h.cfg.HolderID) })
+		ol.Unlock()
+		h.log.Info("agent online", "tenant", tenant, "sip", sip)
+		// A standby register is a live tab whose socket dropped, not a
+		// refreshed page: it has no call to resume, and the agent's call is
+		// another tab's, rejoining on its own. Offering it here would let this
+		// tab auto-accept and take that tab's media.
+		h.greet(c, tenant, sip, !standby)
+		// A presence socket can reconnect mid-call (network blip, token
+		// refresh) or mid-wrap-up, on whichever gateway: the dashboard keeps
+		// showing that.
+		h.publish(tenant, sip, h.registerStatus(tenant, sip), time.Time{})
+	}
+
+	// superseded is set on disconnect when a newer, still-live socket (another
+	// tab/device) owns the agent: this one must not mark them offline.
+	// Deferred funcs run LIFO, so the registry defer below sets it before the
+	// online defer reads it.
+	var superseded bool
+	stopRefresh, refreshDone := make(chan struct{}), make(chan struct{})
+	go h.refreshOnline(c, tenant, sip, stopRefresh, refreshDone)
+	defer func() {
+		close(stopRefresh)
+		// A refresh mid-write must land before the clear, or it would bring
+		// the agent back online for a whole TTL.
+		<-refreshDone
+		if !superseded {
+			h.clearOnline(tenant, sip)
+		}
+	}()
+	defer func() { superseded = h.deregister(c, tenant, sip) }()
+
+	for {
+		_ = c.SetReadDeadline(time.Now().Add(readIdle))
+		m, err := c.ReadMsg()
+		if err != nil {
+			return
+		}
+		// The presence socket carries keepalives and one call-control message: a
+		// decline, which advances the router to the next agent immediately (the
+		// answer happens on a separate join socket). The ring may be any
+		// gateway's: the decline goes over the bus to whichever one rings it.
+		if m.Type == wire.MsgDecline {
+			h.publishDecline(tenant, sip, m.Room)
+		}
+	}
+}
+
+// registerStatus is the status a socket that just took the agent over
+// publishes: the shared facts' (on a call, in wrap-up or online, wherever the
+// call is). Facts that read offline (the online write or the read failed) are
+// published as online: the socket is here, and the next refresh writes the
+// fact.
+func (h *Holder) registerStatus(tenant, sip string) string {
+	ctx, cancel := h.readCtx()
+	defer cancel()
+	if st := h.store.Status(ctx, tenant, sip); st != presence.StatusOffline {
+		return st
+	}
+	return presence.StatusOnline
+}
+
+// refreshOnline re-asserts the online fact every refresh interval while c
+// owns the agent. A superseded socket (kept open by an old SDK) must not: if
+// the newer socket has since closed, that would hold an unringable agent
+// online. Each write holds the agent's online lock, like every other online
+// write.
+func (h *Holder) refreshOnline(c *sock, tenant, sip string, stop <-chan struct{}, done chan<- struct{}) {
+	defer close(done)
+	t := time.NewTicker(h.refresh)
+	defer t.Stop()
+	ol := h.onlineLock(agentKey(tenant, sip))
+	for {
+		select {
+		case <-stop:
+			return
+		case <-t.C:
+			ol.Lock()
+			if h.owns(c, tenant, sip) {
+				h.writeFact(func(ctx context.Context) { h.store.SetOnline(ctx, tenant, sip, h.cfg.HolderID) })
+			}
+			ol.Unlock()
+		}
+	}
+}
+
+// deregister takes closed socket c out of the registry and stops its delivery
+// queue in the same lock hold. When c owned the agent, its newest standby (the
+// tab superseded last) takes over and is greeted. It reports whether a live
+// socket still owns the agent, in which case c must not clear the online fact.
+func (h *Holder) deregister(c *sock, tenant, sip string) (superseded bool) {
+	k := agentKey(tenant, sip)
+	var next *sock
+	h.mu.Lock()
+	if h.owners[k] == c {
+		if sb := h.standbys[k]; len(sb) > 0 {
+			next = sb[len(sb)-1]
+			h.standbys[k] = sb[:len(sb)-1]
+			h.owners[k] = next
+			superseded = true
+		} else {
+			delete(h.owners, k)
+		}
+	} else {
+		if sb := h.standbys[k]; len(sb) > 0 {
+			h.standbys[k] = slices.DeleteFunc(sb, func(o *sock) bool { return o == c })
+		}
+		// Only a live replacement owns presence. If it has already gone,
+		// nobody does: mark offline here.
+		superseded = h.owners[k] != nil
+	}
+	if len(h.standbys[k]) == 0 {
+		delete(h.standbys, k)
+	}
+	h.stopOutboxLocked(c)
+	h.mu.Unlock()
+	if next != nil {
+		h.log.Info("agent standby took over", "tenant", tenant, "sip", sip)
+		// Off this goroutine: the availability lookup can take seconds and
+		// must not hold up closing this socket.
+		go h.greet(next, tenant, sip, true)
+	}
+	_ = c.Close()
+	h.log.Info("agent offline", "tenant", tenant, "sip", sip)
+	return superseded
+}
+
+// clearOnline removes this holder's online fact for the agent when no socket
+// here owns them any more, and publishes them offline. A new socket may have
+// registered since the closing one left the registry: it owns the agent now,
+// and the online fact (same holder ID) is its. Deciding that and clearing
+// under the online lock its set takes keeps the two ordered.
+func (h *Holder) clearOnline(tenant, sip string) {
+	if h.onlineClearHook != nil {
+		h.onlineClearHook()
+	}
+	k := agentKey(tenant, sip)
+	ol := h.onlineLock(k)
+	ol.Lock()
+	h.mu.Lock()
+	taken := h.owners[k] != nil
+	h.mu.Unlock()
+	if !taken {
+		// Not retried when it fails: the online fact lapses in presence.TTL
+		// without its refresh. Until then a ring may be published to an agent
+		// no process holds a socket for: nobody delivers it, and it times out
+		// as a no-answer.
+		h.writeFact(func(ctx context.Context) { _ = h.store.ClearOnline(ctx, tenant, sip, h.cfg.HolderID) })
+	}
+	ol.Unlock()
+	if !taken {
+		h.publish(tenant, sip, presence.StatusOffline, time.Time{})
+	}
+}
+
+// Kick closes the agent's presence sockets (the api deleted or renamed them):
+// each one's read then fails and its cleanup deregisters the agent and marks
+// them offline.
+func (h *Holder) Kick(tenantID uuid.UUID, sip string) {
+	tenant := tenantID.String()
+	k := agentKey(tenant, sip)
+	h.mu.Lock()
+	c := h.owners[k]
+	// Standbys go too, or one would take over under the stale identity. Dropped
+	// from the list first so the owner's close can't promote one meanwhile.
+	standbys := h.standbys[k]
+	delete(h.standbys, k)
+	h.mu.Unlock()
+	for _, sb := range standbys {
+		_ = sb.Close()
+	}
+	if c == nil {
+		return
+	}
+	_ = c.Close()
+	h.log.Info("agent kicked", "tenant", tenant, "sip", sip)
+}
+
+// Close closes every socket this holder has, and refuses new ones. Each
+// owner's cleanup clears its online fact and publishes the agent offline.
+func (h *Holder) Close() {
+	h.mu.Lock()
+	h.closed = true
+	var all []*sock
+	// Standbys first, and out of the registry, so no owner's close promotes one.
+	for k, sb := range h.standbys {
+		all = append(all, sb...)
+		delete(h.standbys, k)
+	}
+	for _, c := range h.owners {
+		all = append(all, c)
+	}
+	h.mu.Unlock()
+	for _, c := range all {
+		_ = c.Close()
+	}
+}

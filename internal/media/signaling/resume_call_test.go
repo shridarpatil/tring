@@ -259,10 +259,9 @@ func waitNoOwner(h *callHarness) {
 	h.t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		h.srv.mu.Lock()
-		owner := h.srv.agents[h.tenant.String()]["alice"]
-		h.srv.mu.Unlock()
-		if owner == nil {
+		// The holder clears the online fact once the socket has left its
+		// registry.
+		if !h.srv.cfg.Presence.IsOnline(context.Background(), h.tenant.String(), "alice") {
 			return
 		}
 		if time.Now().After(deadline) {

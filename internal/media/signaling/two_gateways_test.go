@@ -99,7 +99,7 @@ func twoGateways(t *testing.T, teams gwTeams, wl *wrapCallLog) *gateways {
 		s.reservations = res
 		s.router = routing.NewRouter(routing.NewMemQueue(), res, routing.NewMemRR(), store, nil, nil, s.log)
 		s.agentRouter = brain.NewAgentRouter(teams, s.router, s, nil, s.log)
-		wire(bus, s)
+		wireBus(bus, s)
 		ts := httptest.NewServer(s.Handler())
 		t.Cleanup(ts.Close)
 		return &callHarness{t: t, srv: s, tenant: tenant, url: strings.Replace(ts.URL, "http://", "ws://", 1)}

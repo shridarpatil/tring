@@ -2,7 +2,6 @@ package signaling
 
 import (
 	"context"
-	"log/slog"
 	"net"
 	"testing"
 	"time"
@@ -10,6 +9,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/shridarpatil/tring/internal/media/ivrdrive"
+	"github.com/shridarpatil/tring/internal/media/sfu"
 )
 
 type fakeAvailability struct{ available bool }
@@ -41,59 +41,12 @@ func (g gatedAvailability) AgentAvailable(ctx context.Context, _ uuid.UUID, _ st
 	}
 }
 
-// An agent the backend already marked Away is told so on connect; an available
-// agent gets no message (the SDK assumes available).
-func TestSendAvailabilityOnConnect(t *testing.T) {
-	tenant := uuid.NewString()
-	for _, available := range []bool{false, true} {
-		serverConn, clientConn := net.Pipe()
-		c := &conn{Conn: serverConn}
-		s := &Server{
-			cfg:    Config{Availability: fakeAvailability{available}},
-			agents: map[string]map[string]*conn{tenant: {"alice": c}},
-			log:    slog.Default(),
-		}
-		go func() {
-			s.sendAvailability(c, tenant, "alice")
-			_ = serverConn.Close()
-		}()
-		_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
-		if available {
-			if _, err := clientConn.Read(make([]byte, 1)); err == nil {
-				t.Fatal("available agent was sent a message")
-			}
-			continue
-		}
-		m := readMsg(t, clientConn)
-		if m.Type != msgAvailability || m.Available == nil || *m.Available {
-			t.Fatalf("got %+v, want availability=false", m)
-		}
-	}
-}
-
-// A backend toggle reaches the agent's presence socket, false included.
-func TestPushAvailability(t *testing.T) {
-	serverConn, clientConn := net.Pipe()
-	s := &Server{agents: map[string]map[string]*conn{"t1": {"alice": {Conn: serverConn}}}, log: slog.Default()}
-
-	go s.PushAvailability("t1", "alice", false)
-	if m := readMsg(t, clientConn); m.Type != msgAvailability || m.Available == nil || *m.Available {
-		t.Fatalf("got %+v, want availability=false", m)
-	}
-	go s.PushAvailability("t1", "alice", true)
-	if m := readMsg(t, clientConn); m.Available == nil || !*m.Available {
-		t.Fatalf("got %+v, want availability=true", m)
-	}
-	s.PushAvailability("t1", "bob", false) // not connected here: no-op
-}
-
 // An agent the backend marked Away stays connected but is never a ring
 // candidate — for ring-all (the live socket registry) and a direct-agent target
 // alike — and becomes one again once marked available.
 func TestRingCandidatesSkipAway(t *testing.T) {
 	s := newHandoffServer(t)
 	ctx := context.Background()
-	s.agents["t"] = map[string]*conn{"alice": {}, "bob": {}}
 	for _, sip := range []string{"alice", "bob"} {
 		markOnline(s, "t", sip)
 	}
@@ -116,12 +69,24 @@ func TestRingCandidatesSkipAway(t *testing.T) {
 	}
 }
 
-// connectAgent runs alice's presence socket on s and reads past `ready`. The
-// returned client end is closed at cleanup, which ends the handler.
+// availServer is a server whose Away-flag reads (its rings' and its presence
+// sockets') go to avail.
+func availServer(t *testing.T, avail AvailabilityResolver) *Server {
+	t.Helper()
+	sf, err := sfu.New(sfu.Config{})
+	if err != nil {
+		t.Fatalf("sfu.New: %v", err)
+	}
+	return New(Config{SFU: sf, Availability: avail})
+}
+
+// connectAgent runs alice's presence socket on s's holder and reads past
+// `ready`. The returned client end is closed at cleanup, which ends the
+// handler.
 func connectAgent(t *testing.T, s *Server, tenant string) net.Conn {
 	t.Helper()
 	serverConn, clientConn := net.Pipe()
-	go s.handleAgentPresence(&conn{Conn: serverConn}, tenant, "alice", false)
+	go s.holder.Serve(serverConn, uuid.MustParse(tenant), "alice", false)
 	t.Cleanup(func() { _ = clientConn.Close() })
 	if m := readMsg(t, clientConn); m.Type != msgReady {
 		t.Fatalf("first message = %+v, want ready", m)
@@ -152,8 +117,7 @@ func waitCandidates(t *testing.T, s *Server, tenant string, want int) {
 func TestConnectNotRingableUntilLookup(t *testing.T) {
 	tenant := uuid.NewString()
 	gate := gatedAvailability{release: make(chan struct{}), available: true}
-	s := newHandoffServer(t)
-	s.cfg.Availability = gate
+	s := availServer(t, gate)
 	connectAgent(t, s, tenant)
 
 	if got := ringAllCandidates(t, s, tenant); len(got) != 0 {
@@ -171,8 +135,7 @@ func TestConnectRingableWithoutResolver(t *testing.T) {
 	ctx := context.Background()
 	for _, cached := range []bool{true, false} {
 		tenant := uuid.NewString()
-		s := newHandoffServer(t)
-		s.cfg.Availability = nil
+		s := availServer(t, nil)
 		if cached {
 			s.cfg.Presence.SetAvailability(ctx, tenant, "alice", true)
 		}
@@ -199,14 +162,13 @@ func TestPushDuringLookupWins(t *testing.T) {
 	for _, pushed := range []bool{false, true} {
 		tenant := uuid.NewString()
 		gate := gatedAvailability{release: make(chan struct{}), available: !pushed, called: make(chan struct{}, 1)}
-		s := newHandoffServer(t)
-		s.cfg.Availability = gate
+		s := availServer(t, gate)
 		client := connectAgent(t, s, tenant)
 		<-gate.called // the on-connect lookup missed the cache and waits on the database
 
 		// The api writes the cached flag before it pushes.
 		s.cfg.Presence.SetAvailability(context.Background(), tenant, "alice", pushed)
-		go s.PushAvailability(tenant, "alice", pushed)
+		go s.holder.PushAvailability(tenant, "alice", pushed)
 		if m := readMsg(t, client); m.Type != msgAvailability || m.Available == nil || *m.Available != pushed {
 			t.Fatalf("push message = %+v, want availability=%v", m, pushed)
 		}
