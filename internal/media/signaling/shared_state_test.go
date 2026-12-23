@@ -13,6 +13,7 @@ import (
 
 	"github.com/shridarpatil/tring/internal/agentsock"
 	"github.com/shridarpatil/tring/internal/brain"
+	"github.com/shridarpatil/tring/internal/events"
 	"github.com/shridarpatil/tring/internal/media/ivrdrive"
 	"github.com/shridarpatil/tring/internal/media/room"
 	"github.com/shridarpatil/tring/internal/media/sfu"
@@ -61,8 +62,11 @@ func twoServersOn(t *testing.T, store *presence.Store, avail *countingAvailabili
 		// read the Away flag itself, as when it runs in another process: the
 		// flag reaches the rings only through the cache and avail, which the
 		// tests count.
-		agents := agentsock.New(agentsock.Config{Presence: store, HolderID: holder})
-		s := New(Config{SFU: sf, Presence: store, HolderID: holder, Availability: avail, Agents: agents})
+		bus := events.NewLocal()
+		t.Cleanup(bus.Close)
+		agents := agentsock.New(agentsock.Config{Presence: store, HolderID: holder, Bus: bus})
+		s := New(Config{SFU: sf, Presence: store, HolderID: holder, Availability: avail, Agents: agents, Bus: bus})
+		wireBus(bus, s)
 		s.reservations = res
 		s.router = routing.NewRouter(routing.NewMemQueue(), res, routing.NewMemRR(), store, nil, nil, s.log)
 		s.agentRouter = brain.NewAgentRouter(nil, s.router, s, nil, s.log)

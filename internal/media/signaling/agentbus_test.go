@@ -593,3 +593,19 @@ func TestResumeFactFollowsTheLeg(t *testing.T) {
 		t.Fatalf("resume writes %v, want set then clear on expiry", ops)
 	}
 }
+
+// A holder passed in without the bus it publishes declines on is refused: the
+// in-process bus New would make is not that bus.
+func TestNewRefusesHolderWithoutItsBus(t *testing.T) {
+	t.Parallel()
+	sf, err := sfu.New(sfu.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if recover() == nil {
+			t.Fatal("New accepted Config.Agents with a nil Bus")
+		}
+	}()
+	New(Config{SFU: sf, Agents: agentsock.New(agentsock.Config{})})
+}

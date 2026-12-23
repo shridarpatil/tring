@@ -118,7 +118,10 @@ type Config struct {
 	Bus events.Sink
 	// Agents holds the agents' presence sockets a `register` on /rtc opens
 	// (internal/agentsock), on the same Presence store and Bus. nil: New
-	// builds one from this config.
+	// builds one from this config. A holder passed in must be built on this
+	// Config's Bus: New refuses (panics on) a holder given with a nil Bus,
+	// because the in-process bus New would make is not the one the holder
+	// publishes declines on.
 	Agents *agentsock.Holder
 	// Supervisors records supervisor session audit (internal/callcdr implements
 	// it). nil → no audit. Best-effort.
@@ -396,6 +399,9 @@ func New(cfg Config) *Server {
 	if cfg.Bus == nil {
 		local = events.NewLocal()
 		s.cfg.Bus = local
+	}
+	if cfg.Agents != nil && local != nil {
+		panic("signaling: Config.Agents needs the Config.Bus it was built on")
 	}
 	s.holder = cfg.Agents
 	if s.holder == nil {

@@ -45,10 +45,12 @@ type Config struct {
 	// them. Whoever builds the holder registers Deliver on the subscriber of
 	// the same bus (agent.deliver). nil → declines go nowhere.
 	Bus events.Sink
-	// Availability reads an agent's backend Away flag when it is not cached.
-	// nil → a flag that is not cached is unknown: the socket is told nothing
-	// (the SDK shows Online), and rings, which read the flag themselves, skip
-	// the agent.
+	// Availability reads an agent's backend Away flag on connect when it is
+	// not cached. nil → an uncached flag is unknown: the socket is told
+	// nothing on connect (the SDK shows Online), while rings, which read the
+	// flag themselves, fail closed and skip the agent. A process that holds
+	// agents' sockets for real should always pass a resolver; nil is for a
+	// process without a database (and tests).
 	Availability AvailabilityResolver
 	Logger       *slog.Logger
 }
@@ -311,8 +313,10 @@ func (h *Holder) Serve(nc net.Conn, tenantID uuid.UUID, sip string, standby bool
 // registerStatus is the status a socket that just took the agent over
 // publishes: the shared facts' (on a call, in wrap-up or online, wherever the
 // call is). Facts that read offline (the online write or the read failed) are
-// published as online: the socket is here, and the next refresh writes the
-// fact.
+// published as online: a deliberate guess for a degraded store, so the
+// dashboard has a row for an agent whose tab is open here. The next refresh
+// writes the fact, and if the agent is in fact busy, the call code's next
+// transition (on_call, wrap_up, online) corrects the row.
 func (h *Holder) registerStatus(tenant, sip string) string {
 	ctx, cancel := h.readCtx()
 	defer cancel()
@@ -325,23 +329,26 @@ func (h *Holder) registerStatus(tenant, sip string) string {
 // refreshOnline re-asserts the online fact every refresh interval while c
 // owns the agent. A superseded socket (kept open by an old SDK) must not: if
 // the newer socket has since closed, that would hold an unringable agent
-// online. Each write holds the agent's online lock, like every other online
-// write.
+// online.
+//
+// The write takes no online lock: a stalled store would otherwise hold the
+// lock stripe for a write timeout every tick, and registers and closes on the
+// stripe would queue behind it. The ordering does not need it: a closing
+// socket clears only when no socket here owns the agent, a socket's own
+// refresh is drained before its own clear, and a newer socket's refresh starts
+// only after its locked first write.
 func (h *Holder) refreshOnline(c *sock, tenant, sip string, stop <-chan struct{}, done chan<- struct{}) {
 	defer close(done)
 	t := time.NewTicker(h.refresh)
 	defer t.Stop()
-	ol := h.onlineLock(agentKey(tenant, sip))
 	for {
 		select {
 		case <-stop:
 			return
 		case <-t.C:
-			ol.Lock()
 			if h.owns(c, tenant, sip) {
 				h.writeFact(func(ctx context.Context) { h.store.SetOnline(ctx, tenant, sip, h.cfg.HolderID) })
 			}
-			ol.Unlock()
 		}
 	}
 }

@@ -566,13 +566,6 @@ func (s *Server) publishPresence(tenant, sip, status string, idleSince time.Time
 	presence.Publish(ctx, s.cfg.Events, tenant, sip, status, idleSince)
 }
 
-// agentOnCall reports whether this gateway holds a call leg for the agent.
-func (s *Server) agentOnCall(tenant, sip string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.legCountLocked(tenant, sip) > 0
-}
-
 // resumeOf describes the call in roomID for a resume-call. phone/auto restore
 // what the widget showed: a phone call hides screen share, and an outbound leg
 // means the agent placed it (keeps the keypad). Not under s.mu: the SFU has

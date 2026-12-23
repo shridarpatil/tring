@@ -836,3 +836,56 @@ func TestDeclineIsPublishedOnTheBus(t *testing.T) {
 		t.Fatalf("declines published %+v, want one for call-d", got)
 	}
 }
+
+// stalledSet is a store whose next SetOnline, once armed, blocks until
+// release or its context ends (a stalled Redis honours the deadline),
+// closing entered as it starts.
+type stalledSet struct {
+	*presence.Store
+	armed   atomic.Bool
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *stalledSet) SetOnline(ctx context.Context, tenant, sip, holder string) {
+	if s.armed.CompareAndSwap(true, false) {
+		close(s.entered)
+		select {
+		case <-s.release:
+		case <-ctx.Done():
+			return
+		}
+	}
+	s.Store.SetOnline(ctx, tenant, sip, holder)
+}
+
+// An owner's refresh write stuck in a stalled store holds no lock a register
+// needs: the agent's new tab (same online lock stripe) is told ready while the
+// old tab's refresh is still blocked.
+func TestStalledRefreshDoesNotDelayRegister(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	st := &stalledSet{Store: e.store, entered: make(chan struct{}), release: make(chan struct{})}
+	defer close(st.release)
+	e.h.store = st
+	e.h.factTimeout = 10 * time.Second // only the release ends the stalled write
+	e.h.refresh = 10 * time.Millisecond
+	old := e.open("alice", false)
+	old.wait(wire.MsgReady)
+
+	st.armed.Store(true)
+	select {
+	case <-st.entered: // the old owner's refresh is in its write
+	case <-time.After(2 * time.Second):
+		t.Fatal("the owner's refresh never wrote")
+	}
+	newer := e.open("alice", false)
+	deadline := time.Now().Add(time.Second)
+	for newer.count(wire.MsgReady) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("a new tab's register waited on the old tab's stalled refresh")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	old.wait(wire.MsgSuperseded)
+}
