@@ -49,8 +49,8 @@ One Go binary (`cmd/tring`) running two roles, one Postgres, one Redis, one (PRI
 
 | Role | Does | Faces | State | Ports |
 |---|---|---|---|---|
-| **api** | Public REST + admin console + token minting; serves `/rtc` and relays each socket to a gateway; outbound PSTN originate via FS ESL | integrators (server→server), operators | stateless | `8085` |
-| **gateway** | The call plane: **pion media plane** (browser media over UDP; its `/rtc` is reached only through the api) with the **brain** (IVR + agent routing + CDR) embedded **in-process** | browsers (WebRTC) | in-proc rooms | `8087` (private; `/rtc` is relayed to it by the api) |
+| **api** | Public REST + admin console + token minting; serves `/rtc`: holds agents' presence sockets itself and relays each call socket to a gateway; ends post-call wrap-ups; outbound PSTN originate via FS ESL | integrators (server→server), operators, agents' browsers (presence) | no call state; agents' presence sockets | `8085` |
+| **gateway** | The call plane: **pion media plane** (browser media over UDP; its `/rtc` is reached only through the api and serves call sockets only) with the **brain** (IVR + agent routing + CDR) embedded **in-process** | browsers (WebRTC) | in-proc rooms | `8087` (private; `/rtc` is relayed to it by the api) |
 
 Datastores: **Postgres** (the system of record — see §10), **Redis** (agent
 state: online, on a call, in wrap-up, + the events bus that carries rings to agents' sockets + single-use token jtis + cross-plane queue depth/reservations; a hard
@@ -137,17 +137,14 @@ has stopped to the front of the queue. There is one path for one gateway or
 many, and no fallback: without Redis or the api, callers ring to the park
 limit.
 
-Any gateway can ring any agent: a ring is published on the events bus and
-delivered by whichever gateway holds the agent's presence socket (see [rings on
-the events bus](/tring/architecture/state-and-ha/#rings-on-the-events-bus)), so
-an inbound call pulled by a second gateway rings agents connected to the first.
-More than one gateway is still not a supported setup. Restarting the gateway
-that holds the presence sockets disconnects every agent until their widget
-reconnects. Click-to-call, connect and campaigns, and the control requests the
-api sends a gateway (saving a wrap-up, kicking an agent, transferring a live
-call through the API), still go to the one
-gateway address in `gateway_control_url`. Recordings and per-gateway media
-addresses are separate work.
+Any gateway can ring any agent: agents' presence sockets are held by the api,
+and a ring is published on the events bus and delivered by the api (see [rings
+on the events bus](/tring/architecture/state-and-ha/#rings-on-the-events-bus)).
+A gateway restart therefore leaves idle agents connected and online.
+More than one gateway is still not a supported setup. Click-to-call, connect,
+campaigns and transferring a live call through the API still go to the one
+gateway address in `gateway_control_url`. Recordings and per-gateway media and
+SIP addresses are separate work.
 
 Outbound PSTN is originated through the same plug. **Swapping/adding a
 channel** = implementing `room.Plug` in a sibling package; nothing in
@@ -183,8 +180,8 @@ each participant's audio to the others.
 2. **Get a one-time ticket.** It fetches a short-lived, **single-use** call token
    from the CRM backend (`POST /v1/guest-credentials`). The token secretly pins
    *which IVR flow* runs, so the browser can't tamper with routing.
-3. **One connection up.** The browser opens a single WebSocket to the gateway
-   (`/rtc`) and sends `join` with the ticket.
+3. **One connection up.** The browser opens a single WebSocket to `/rtc` on the
+   api and sends `join` with the ticket. The api relays the socket to a gateway.
 4. **Gateway checks the ticket + opens a room.** It validates the token and burns
    its id so it can't be reused (if that check can't run, the call is refused —
    fail-closed). Then it creates a fresh room and adds the visitor as participant #1.
@@ -205,11 +202,10 @@ each participant's audio to the others.
    presents one of the tenant's own numbers, and `label` replaces the caller's
    number on the agent's ring.
 8. **The ring.** Each online agent already holds a quiet **presence socket**
-   (registered at login). To ring them the gateway running the call **publishes
-   an `incoming` message** for each agent on the events bus (Redis pub/sub), and
-   the gateway holding that agent's presence socket writes it down the socket.
+   on the api (registered at login). To ring them the gateway running the call
+   **publishes an `incoming` message** for each agent on the events bus (Redis
+   pub/sub), and the api writes it down that agent's socket.
    Their widget rings — no phone network, just a message on an open connection.
-   This is the same path when the socket is on the ringing gateway itself.
    Whether an agent can be rung is read from shared state in Redis; see [agent state in Redis](/tring/architecture/state-and-ha/#agent-state-in-redis). Rings up to 30s, else `no_answer`.
 9. **An agent accepts.** Their browser grabs its mic and opens its own `join` into
    the **same room** (same handshake as step 5); the api relays that socket to
@@ -355,7 +351,7 @@ own folder may keep playing its copy until that file is removed.
 | API (rest) | **private** (recommended) | `8085` (server→server mint; `/admin` over VPN): put only `/rtc` on the public proxy |
 | Postgres / Redis | **private** | `5432`/`5434`, `6379` |
 
-`/rtc` (WebSocket, on the api) is the only browser-facing signaling endpoint. The api reads the first message of each socket to find the gateway holding its room (through the gateways' heartbeats in Redis), replays it there, then copies bytes both ways. The gateway still does every check. The api dials only addresses inside `TRING_GATEWAY_CIDRS`, at the address each gateway announces (worked out by the gateway, or `TRING_GATEWAY_RTC_ADVERTISE`). If no gateway can take a socket, the api closes it with code 1013 and the SDK retries. The FS plug
+`/rtc` (WebSocket, on the api) is the only browser-facing signaling endpoint. The api reads the first message of each socket. An agent's `register` (the presence socket) is served by the api itself, after it checks the token and that the agent still exists. A `join` is relayed: the api finds the gateway holding its room (through the gateways' heartbeats in Redis), replays the message there, then copies bytes both ways, and the gateway does every check on it. A gateway answers a `register` that reaches it with an `error` message and closes the socket. The api dials only addresses inside `TRING_GATEWAY_CIDRS`, at the address each gateway announces (worked out by the gateway, or `TRING_GATEWAY_RTC_ADVERTISE`). If no gateway can take a socket, the api closes it with code 1013 and the SDK retries. The FS plug
 (§5b) uses a private gateway↔FS SIP/RTP leg (`:5090` + the `fsplug_rtp_*` range).
 
 The **rest of the API can stay private**: the browser needs the SDK JS (CDN), a
@@ -429,4 +425,6 @@ Scale by adding **gateway** instances (horizontal); FS scales vertically.
 | Browser SDK | `sdk/js/` → served at `/sdk/*` |
 | FS dialplan / plug | `freeswitch/conf/dialplan/{public,whatsapp,tring_pull,default}.xml`, `internal/fsplug` |
 | Inbound queue | `internal/inq` (Redis), `internal/freeswitch/inbound_queue.go` (api), `media/signaling/{inbound,missed}.go` (gateway), `internal/gwbeat` |
+| Agents' presence sockets (held by the api) | `internal/agentsock` (`holder.go`, `register.go`), `internal/rtcrelay` |
 | Rings to agents' sockets (events bus) | `media/signaling/agentbus.go`, `internal/events` (`agentbus.go`, `local.go`) |
+| Ending wrap-ups (save, deadline sweep) | `internal/wrapup` |

@@ -219,7 +219,7 @@ A gateway that restarts between sending it and recording that it did may send it
 
 ### `call.wrapped_up`
 
-`data.call` is the call object with the wrap-up filled in: `disposition` (`{id, name}` or `null`), `notes`, `tags` (`[{id, name}]`), `wrapped_up_at` and `wrap_up_end` (`done` or `timeout`). A timed-out wrap-up has `disposition: null`. It is sent once per wrap-up, by the agent's save (from the API) or the timeout (from the gateway); a timeout that loses to a save sends nothing. Each outcome edit through `PATCH /v1/calls/{id}/wrap-up` sends it again.
+`data.call` is the call object with the wrap-up filled in: `disposition` (`{id, name}` or `null`), `notes`, `tags` (`[{id, name}]`), `wrapped_up_at` and `wrap_up_end` (`done` or `timeout`). A timed-out wrap-up has `disposition: null`. It is sent once per wrap-up, by the agent's save (from the API) or the timeout (from the API once the deadline passes, or from the gateway when the agent places a new call during the wrap-up); a timeout that loses to a save sends nothing. Each outcome edit through `PATCH /v1/calls/{id}/wrap-up` sends it again.
 
 ```json
 {

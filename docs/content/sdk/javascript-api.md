@@ -441,7 +441,7 @@ A call has two connections: the signalling socket (`/rtc`) and the media connect
 1. The call emits `reconnecting`. Microphone, audio, video and screen sharing are left as they are. (The agent widget's badge follows the agent's presence connection, not the call: it shows **Reconnecting…** when that connection drops too, as it does when a proxy in front of `/rtc` restarts.)
 2. The SDK opens a new socket and rejoins the call with its session token, retrying after 0.5 s, 1 s, 2 s and then every 4 s, with a fresh token from `getToken` each time.
 3. The gateway, which holds the call for 30 s after a drop, hands the new socket the media connection it kept. Nothing is renegotiated and the call goes on. If either side's media connection is no longer up (the browser's or the gateway's), the media is not kept: the SDK builds a new media connection from the gateway's offer, as it does for a new call, and video and screen sharing stop.
-4. If it cannot rejoin within 28 s, or the gateway says the call is gone (for example after a gateway restart), the call ends with reason `"disconnected"` or the gateway's reason. An api restart is a socket drop too: it closes every `/rtc` socket, and the SDK rejoins through the restarted api. If the rejoin lands the SDK in a new, empty room instead (the call ended while the socket was down), it leaves that room and the call ends with reason `"call ended"`.
+4. If it cannot rejoin within 28 s, or the gateway says the call is gone (for example after a gateway restart), the call ends with reason `"disconnected"` or the gateway's reason. An api restart is a socket drop too: it closes every `/rtc` socket, the agent's presence socket included, and the SDK rejoins through the restarted api and reconnects the presence socket by itself. If the rejoin lands the SDK in a new, empty room instead (the call ended while the socket was down), it leaves that room and the call ends with reason `"call ended"`.
 
 `reconnectAttempts: 0` turns this off: the call ends as soon as its socket drops.
 
@@ -505,7 +505,7 @@ The SDK has no custom error classes. Every failure is a plain `Error`: it's pass
 | `No microphone found on this device.` / `Your microphone is in use by another app.` | The device is missing or busy (`RtcCall`) |
 | `credentials request failed (<status>)`, or your endpoint's `error` text | Your credentials endpoint failed (`TringGuest`) |
 | `TringGuest: gatewayUrl (or credentialsUrl/fetchCredentials) is required` | `call()` had nowhere to connect |
-| `signaling socket error` / `presence socket error` | The WebSocket to the gateway failed, for example a refused token (HTTP 401) or a network error |
+| `signaling socket error` / `presence socket error` | The WebSocket to `/rtc` failed, for example a refused token (HTTP 401) or a network error. An agent the api refuses after the socket opens (deleted, or the user lookup failed) gets an `error` message and a close instead, and the presence socket reconnects with backoff. |
 | `token rejected` | A visitor token was already used. An expired or invalid token is refused at the WebSocket upgrade instead, and shows up as `signaling socket error`. |
 | `call not active` / `not in a call` / `not connected` | Screen sharing was started outside a connected call |
 
@@ -515,13 +515,13 @@ The SDK has no custom error classes. Every failure is a plain `Error`: it's pass
 
 Both clients use one WebSocket to `{gatewayUrl}/rtc?token=<jwt>` (`ws://` or `wss://`, from the URL's scheme) for signaling; the api relays it to a gateway. Audio and video go over WebRTC (DTLS-SRTP, Opus) directly to the gateway. FreeSWITCH stays private.
 
-- **The first message sets the connection's role.** `register` makes it an agent's presence connection: the gateway replies `ready` and later sends `incoming` / `incoming-cancel`. `join` (with a `room`) makes it a call connection.
+- **The first message sets the connection's role.** `register` makes it an agent's presence connection, which the api holds itself: it replies `ready` and later sends `incoming` / `incoming-cancel`. A gateway answers `register` with `error` and closes the socket. `join` (with a `room`) makes it a call connection.
 - **The gateway makes the WebRTC offer.** The client answers with `answer` and exchanges `ice` candidates as they're found, in both directions.
 - **In-call messages** from the client: `dtmf`, `hold`, `resume`, `transfer`, `publish` / `unpublish` (screen sharing), and `bye`. From the server: `peer-joined`, `peer-left`, `peer-state`, `ended`, `supervisor`, `transfer-failed` and `error`.
 - **Agent-only messages.** `hold`, `resume`, `transfer` and `dial` are accepted only on an agent's call connection. Sent with a visitor token they're ignored and the gateway replies `error` ("only an agent can hold" / "only an agent can resume"), `transfer-failed` for `transfer`, or `error` for `dial`. A visitor may send `dtmf`, `publish` / `unpublish` (screen sharing its own screen) and `bye`.
 - **Who can join a call.** A `join` to a room that already has a call in it is only accepted from an agent that was rung for it (`incoming`), and only the first of them to answer; anyone else gets `error` "not invited to this call". Joining a new, empty room is always allowed. A `session_token` rejoin is unaffected, and so is an agent rejoining the call the gateway is holding for them after a page reload (`resume-call`).
 - **Limits.** The first message must arrive within 10 seconds of connecting. A single message over 64 KB closes the socket.
-- **Keepalive.** The gateway drops a socket that has been silent for about 90 seconds, so the SDK sends a `ping` (calls) or a repeated `register` (presence) every 25 seconds.
+- **Keepalive.** The server drops a socket that has been silent for about 90 seconds, so the SDK sends a `ping` (calls) or a repeated `register` (presence) every 25 seconds.
 - **Rejoining.** `joined` returns a `session_token`. After a drop, the client sends it in its next `join` to get its place in the call back within the gateway's grace period.
 
 All message types are exported as `ClientMsgType` and `ServerMsgType`, and the message shape as the `RtcMessage` type. The protocol's source of truth is `sdk/js/src/rtc-protocol.ts`, which mirrors `internal/media/signaling/protocol.go`. See the [architecture overview](/tring/architecture/overview/) for how the gateway fits in.

@@ -75,7 +75,7 @@ Avoid piping the installer straight into `sh` (`curl … | sh`). Download it and
 
 | Container | Port | What it does |
 |---|---|---|
-| `tring` | `8085`, `8087` | The api role on `8085`: REST API, admin console (`/admin/`), SDK bundles (`/sdk/`). The api also serves `/rtc` and relays it to the gateway. The gateway role on `8087` (private, only the api reaches it): media plane and brain (IVR, routing, recording, call records) |
+| `tring` | `8085`, `8087` | The api role on `8085`: REST API, admin console (`/admin/`), SDK bundles (`/sdk/`). The api also serves `/rtc`: it holds agents' presence sockets and relays each call socket to the gateway. The gateway role on `8087` (private, only the api reaches it): media plane and brain (IVR, routing, recording, call records) |
 | `tring-fs` | `5060` SIP, `8021` ESL | FreeSWITCH, the edge to phone trunks. **Keep it private.** |
 | `tring-db` | `5434` | Postgres |
 | `tring-redis` | `6379` | Agent presence and single-use call tokens |

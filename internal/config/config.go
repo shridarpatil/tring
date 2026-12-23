@@ -100,7 +100,8 @@ var defaults = map[string]any{
 	"gateway_udp_mux_port": "",
 
 	// gateway_control_addr is the gateway's loopback-only listener for the
-	// API's control calls (POST /control/connect, two-number connect), and
+	// API's control calls (click-to-call, two-number connect, campaign calls,
+	// live-call transfer: POST /control/{call,connect,campaign,transfer}), and
 	// gateway_control_url is where the API reaches it. Kept off gateway_addr,
 	// which serves /rtc to the api's relay.
 	"gateway_control_addr": "127.0.0.1:8089",

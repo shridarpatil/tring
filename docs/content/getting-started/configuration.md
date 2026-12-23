@@ -55,7 +55,7 @@ Store the key in a password manager or secret store, **separately from your data
 | Variable | Default | What it does |
 |---|---|---|
 | `TRING_DSN` | `postgres://tring:<password>@127.0.0.1:5434/tring` | Postgres connection string, used by the api and the gateway. The dev Compose stack publishes Postgres on port `5434`. The api applies schema migrations on startup. |
-| `TRING_REDIS_ADDR` | `127.0.0.1:6379` in `.env.example`; empty built-in | Redis `host:port`, shared by the api and the gateway: flow cache, agent presence, delivery of rings to agents' sockets (pub/sub), queue depth, reservations, single-use call tokens and the dashboard live stream. Both binaries **must** use the same Redis. Empty disables all of these, except that a process running the gateway role keeps agent state in memory and carries rings on an in-process bus (one gateway only); an api-only process without Redis cannot show who is online. |
+| `TRING_REDIS_ADDR` | `127.0.0.1:6379` in `.env.example`; empty built-in | Redis `host:port`, shared by the api and the gateway: flow cache, agent presence, delivery of rings to agents' sockets (pub/sub), queue depth, reservations, single-use call tokens and the dashboard live stream. Both binaries **must** use the same Redis. Empty disables all of these, except that one `tring` process running both roles keeps agent state in memory, carries rings on an in-process bus and holds agents' presence sockets itself; an api-only process without Redis refuses agents' presence sockets (`register`) and cannot show who is online. |
 | `TRING_REDIS_PASSWORD` | empty | Redis `AUTH` password, sent by every Redis client in the api and the gateway. The Compose `redis` service sets `requirepass` to the same value when it is non-empty. `make .env` / `install.sh` generate one; empty means no authentication. Use letters and digits only. |
 | `TRING_LOG_FORMAT` | `text` | `text` (logfmt, readable locally) or `json` (for log shippers). |
 | `TRING_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error`. |
@@ -63,7 +63,7 @@ Store the key in a password manager or secret store, **separately from your data
 :::note
 Redis is a **hard dependency** of the gateway when `TRING_GATEWAY_REQUIRE_AUTH=true` (the default): the gateway refuses to start without a reachable Redis, because it needs Redis to burn visitor call tokens single-use.
 
-The gateway also refuses to start when Redis is set but only partly reachable at boot: some of the agent presence cache, the event publisher and the event subscriber connected and some did not. Presence and rings must both use Redis or both run in-process. The startup error names the failed part and the process exits. (If the part that failed is the presence cache and gateway auth is on, the gateway exits earlier with the auth error described above, which does not name a part.) A Redis that is set but wholly unreachable at boot is not a partial connection: each part logs a warning and falls back as if `TRING_REDIS_ADDR` were empty. With `TRING_GATEWAY_REQUIRE_AUTH=true` (the default) the gateway then refuses to start, as above. With it `false`, the gateway starts with presence and rings in-process, as a single gateway that a separate api process and other gateways cannot see; it does not switch to Redis when Redis comes back, so restart it.
+The api and the gateway each refuse to start when Redis is set but only partly reachable at boot: some of the agent presence cache, the event publisher and the event subscriber connected and some did not. Presence and rings must both use Redis or both run in-process. The startup error names the role and the failed part, and the process exits. (If the part that failed is the presence cache and gateway auth is on, the gateway exits earlier with the auth error described above, which does not name a part.) A Redis that is set but wholly unreachable at boot is not a partial connection: each part logs a warning and falls back as if `TRING_REDIS_ADDR` were empty. With `TRING_GATEWAY_REQUIRE_AUTH=true` (the default) the gateway then refuses to start, as above. With it `false`, a `tring` process running both roles starts with presence and rings in-process, as one process that other processes cannot see. A gateway-only process starts too but rings no agent, since agents' presence sockets are on the api; an api-only process starts and refuses `register`. None of them switches to Redis when Redis comes back, so restart it.
 :::
 
 In production, use a strong Postgres password, enable TLS on the connection where the database is remote (`?sslmode=require` or stricter), and bind Postgres and Redis to private interfaces only. The Compose stack publishes Redis on `127.0.0.1` only, but any process on the host can still reach that port, so set `TRING_REDIS_PASSWORD`. The startup secret check does not require it, because you may run Redis elsewhere behind network isolation instead.
@@ -97,7 +97,7 @@ Never expose the ESL port to the internet. ESL gives full control of FreeSWITCH,
 
 ## 5. Call-plane gateway
 
-The gateway role runs browser WebRTC, the IVR, agent routing and call records. Browsers do not connect to it directly for signalling: they open the `/rtc` WebSocket on the api (`:8085`), and the api relays each socket to a gateway. Media still goes straight from the browser to the gateway's UDP ports.
+The gateway role runs browser WebRTC, the IVR, agent routing and call records. Browsers do not connect to it directly for signalling: they open the `/rtc` WebSocket on the api (`:8085`). The api holds agents' presence sockets itself (so a gateway restart leaves idle agents connected) and relays each call socket to a gateway. Media still goes straight from the browser to the gateway's UDP ports.
 
 ### Browser-facing
 
@@ -122,6 +122,15 @@ The gateway role runs browser WebRTC, the IVR, agent routing and call records. B
 - Set `TRING_TRUSTED_PROXIES` only to ranges you control (for example `127.0.0.1/32` for a proxy on the same host). A range that is too wide lets anyone in it forge client IPs in your logs.
 - An entry in `TRING_OUTBOUND_ALLOW_CIDRS` overrides every block, loopback and metadata included. Listing `127.0.0.0/8` or `169.254.0.0/16` lets any tenant reach ESL, Redis, Postgres or your cloud credentials from a webhook or IVR flow.
 :::
+
+### Gateway control port
+
+The api sends a gateway the calls it starts through the REST API on a separate control listener: click-to-call (`POST /v1/calls`), two-number connect, campaign calls, and transferring a live call. Agents' presence, kicks and wrap-ups do not use it.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `TRING_GATEWAY_CONTROL_ADDR` | `127.0.0.1:8089` | Read by the gateway: where it listens for the api's control requests. Keep it on loopback or a private address. |
+| `TRING_GATEWAY_CONTROL_URL` | `http://127.0.0.1:8089` | Read by the api: where it reaches that listener. It names one gateway, which is one reason more than one gateway is not yet a supported setup. |
 
 ### Trunk and WhatsApp interfaces (FreeSWITCH)
 
