@@ -150,11 +150,14 @@ func (s *Server) startWrapUp(pid room.ParticipantID, leg agentLeg, d time.Durati
 		// has freed the agent. Any other error may still have committed the
 		// begin (its reply lost), and the sweep would then time the row out
 		// and fire call.wrapped_up for a wrap-up the agent never saw: close
-		// it here, and free the agent if this closed it.
+		// it here.
 		s.log.Warn("wrap-up begin write failed; skipping wrap-up", "tenant", tenant, "sip", sip, "call", callID, "err", err)
-		won := false
-		if !errors.Is(err, wrapup.ErrRowClosed) {
-			won = s.timeoutWrapUpRow(tid, leg.callID)
+		// The timeout closes only a row whose wrap-up was begun, so a begin
+		// that never landed leaves the call alone; either way nobody else
+		// ends this wrap-up, so this is the End that frees the agent.
+		won := !errors.Is(err, wrapup.ErrRowClosed)
+		if won {
+			s.timeoutWrapUpRow(tid, leg.callID)
 		}
 		s.ender.End(context.Background(), tid, sip, callID, wrapup.Ending{Won: won, Deadline: endsAt})
 		return

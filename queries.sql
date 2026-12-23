@@ -1734,9 +1734,12 @@ WHERE id = $2 AND tenant_id = $1 AND wrapped_up_at IS NULL;
 -- name: timeout-call-wrap-up
 -- Closes an unsaved wrap-up early as timed out: the agent placed a new call.
 -- RETURNING lets the caller fire the wrap-up webhook only for the row it
--- actually closed.
+-- actually closed. Only a row whose wrap-up was begun counts: the gateway
+-- also calls this when it cannot tell whether its begin write landed, and a
+-- call that never began a wrap-up must not be stamped as one that timed out.
 UPDATE calls SET wrapped_up_at = now(), wrap_up_end = 'timeout'
 WHERE id = $2 AND tenant_id = $1 AND wrapped_up_at IS NULL
+  AND wrap_up_agent_id IS NOT NULL
 RETURNING wrap_up_webhook_id;
 
 -- name: timeout-due-wrap-ups
