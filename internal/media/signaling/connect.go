@@ -170,8 +170,9 @@ func closed(ch <-chan struct{}) bool {
 	}
 }
 
-// ControlHandler serves the API-only control endpoints. cmd/tring serves it
-// on its own loopback listener (gateway_control_addr), never on the public one.
+// ControlHandler serves the API-only control endpoints. It has no listener:
+// the control queues (internal/ctlq) run each job the api pushes through it,
+// so it is never reachable over the public /rtc port.
 func (s *Server) ControlHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /control/campaign", s.handleControlCampaign)
