@@ -94,16 +94,15 @@ func (s *Store) SetWrapUp(ctx context.Context, tenant, sip, callID string, endsA
 // ClearWrapUp ends the wrap-up only if it is still for callID, so a late clear
 // for an earlier call never cuts short a newer one. callID's form goes in the
 // same write either way: it is that call's alone, so it is stale once the call
-// is cleared, and another call's form is never touched. It returns an error
-// only when the store could not be asked: a wrap-up for another call, or
-// none, is not a failure, so a caller retrying until success never fights a
-// newer one.
-func (s *Store) ClearWrapUp(ctx context.Context, tenant, sip, callID string) error {
+// is cleared, and another call's form is never touched. cleared reports
+// whether this call removed the wrap-up (of two clears of the same wrap-up,
+// only one does). It returns an error only when the store could not be
+// asked: a wrap-up for another call, or none, is not a failure.
+func (s *Store) ClearWrapUp(ctx context.Context, tenant, sip, callID string) (cleared bool, err error) {
 	if !s.Enabled() {
-		return nil
+		return false, nil
 	}
-	_, err := s.b.compareDeleteWith(ctx, wrapUpKey(tenant, sip), callID, wrapUpFormKey(tenant, sip, callID))
-	return err
+	return s.b.compareDeleteWith(ctx, wrapUpKey(tenant, sip), callID, wrapUpFormKey(tenant, sip, callID))
 }
 
 // agentFacts is what the store knows about one agent.

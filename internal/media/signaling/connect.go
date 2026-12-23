@@ -178,7 +178,6 @@ func (s *Server) ControlHandler() http.Handler {
 	mux.HandleFunc("POST /control/connect", s.handleControlConnect)
 	mux.HandleFunc("POST /control/call", s.handleControlCall)
 	mux.HandleFunc("POST /control/transfer", s.handleControlTransfer)
-	mux.HandleFunc("POST /control/wrap-up-done", s.handleControlWrapUpDone)
 	return mux
 }
 

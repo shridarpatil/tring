@@ -67,12 +67,6 @@ func (r *factRecorder) SetWrapUp(ctx context.Context, tenant, sip, callID string
 	r.record(ctx, "SetWrapUp", tenant, sip)
 }
 
-func (r *factRecorder) ClearWrapUp(ctx context.Context, tenant, sip, callID string) error {
-	err := r.Store.ClearWrapUp(ctx, tenant, sip, callID)
-	r.record(ctx, "ClearWrapUp", tenant, sip)
-	return err
-}
-
 func (r *factRecorder) log() []factWrite {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -248,8 +242,9 @@ func TestTwoLegsOneAgentClearOnceBothEnd(t *testing.T) {
 }
 
 // The wrap-up fact must land before the on-call one is cleared: in between,
-// another gateway reading the facts would see a free agent.
-func TestWrapUpWrittenBeforeOnCallCleared(t *testing.T) {
+// another gateway reading the facts would see a free agent. From the call's
+// start until the api ends the wrap-up, no write leaves the agent ringable.
+func TestWrapUpWritesFactBeforeClearingOnCall(t *testing.T) {
 	t.Parallel()
 	e := newFactsEnv(t)
 	ps := e.register()
@@ -257,9 +252,6 @@ func TestWrapUpWrittenBeforeOnCallCleared(t *testing.T) {
 	p, id := e.answeredCall()
 	e.s.releaseAgentLeg(p.ID())
 	e.waitFor(ps, msgWrapUp)
-	if !e.s.endWrapUp(e.tenant, "alice", id, false) {
-		t.Fatal("endWrapUp found no wrap-up")
-	}
 
 	writes := e.rec.log()
 	idx := func(op string) int {
@@ -271,17 +263,18 @@ func TestWrapUpWrittenBeforeOnCallCleared(t *testing.T) {
 		t.Fatalf("no %s in %+v", op, writes)
 		return -1
 	}
-	setOnCall, setWrap, clearOnCall, clearWrap := idx("SetOnCall"), idx("SetWrapUp"), idx("ClearOnCall"), idx("ClearWrapUp")
+	setOnCall, setWrap, clearOnCall := idx("SetOnCall"), idx("SetWrapUp"), idx("ClearOnCall")
 	if setWrap > clearOnCall {
 		t.Fatalf("SetWrapUp (#%d) after ClearOnCall (#%d): %+v", setWrap, clearOnCall, writes)
 	}
-	for i := setOnCall; i < clearWrap; i++ {
+	for i := setOnCall; i < len(writes); i++ {
 		if writes[i].ringable {
-			t.Fatalf("agent ringable after write #%d %s, before the wrap-up finished: %+v", i, writes[i].op, writes)
+			t.Fatalf("agent ringable after write #%d %s, during the call or its wrap-up: %+v", i, writes[i].op, writes)
 		}
 	}
-	if !writes[clearWrap].ringable {
-		t.Fatalf("agent not ringable once the wrap-up finished: %+v", writes)
+	apiEnd(e.s, e.tenant, "alice", id)
+	if !e.ringable() {
+		t.Fatalf("agent not ringable once the wrap-up ended (status %q)", e.status())
 	}
 }
 
@@ -293,23 +286,44 @@ func TestWrapUpSavedClearsIt(t *testing.T) {
 	p, id := e.answeredCall()
 	e.s.releaseAgentLeg(p.ID())
 	e.waitFor(ps, msgWrapUp)
-	e.s.endWrapUp(e.tenant, "alice", id, false)
+	apiEnd(e.s, e.tenant, "alice", id)
 	if !e.store.Available(context.Background(), e.tenant, "alice") {
 		t.Fatalf("agent not ringable after saving the wrap-up (status %q)", e.status())
 	}
 }
 
-func TestWrapUpTimeoutClearsIt(t *testing.T) {
+// The gateway arms nothing: a wrap-up past its deadline stays open on its
+// side, the fact held until the api ends it (or its TTL, the deadline plus
+// wrapUpFactSlack, runs out). A 50 ms wrap-up stands in for a 1 s one.
+func TestNoTimerOnGateway(t *testing.T) {
 	t.Parallel()
 	e := newFactsEnv(t)
 	ps := e.register()
 	e.waitStatus(presence.StatusOnline)
-	p := e.join()
-	id := uuid.New()
-	e.s.startWrapUp(p.ID(), agentLeg{tenant: e.tenant, sip: "alice", callID: id}, 50*time.Millisecond, false)
-	e.waitFor(ps, msgWrapUpEnd)
-	if !e.store.Available(context.Background(), e.tenant, "alice") {
-		t.Fatalf("agent not ringable after the wrap-up timed out (status %q)", e.status())
+	p, id := e.answeredCall()
+	e.s.mu.Lock()
+	leg := e.s.agentLegs[p.ID()]
+	e.s.mu.Unlock()
+	e.s.startWrapUp(p.ID(), leg, 50*time.Millisecond, false)
+	e.waitFor(ps, msgWrapUp)
+
+	time.Sleep(150 * time.Millisecond)
+	if f, ok := e.store.WrapUpFor(context.Background(), e.tenant, "alice"); !ok || f.CallID != id.String() {
+		t.Fatalf("wrap-up fact past the deadline = %+v (ok=%v), want still open", f, ok)
+	}
+	if got := e.status(); got != presence.StatusWrapUp {
+		t.Fatalf("status past the deadline = %q, want wrap_up", got)
+	}
+	for {
+		select {
+		case m := <-ps.msgs:
+			if m.Type == msgWrapUpEnd {
+				t.Fatalf("the gateway ended the wrap-up itself: %+v", m)
+			}
+			continue
+		default:
+		}
+		break
 	}
 }
 
@@ -339,33 +353,6 @@ func TestOnCallRefreshedWhileOnCall(t *testing.T) {
 	}
 }
 
-// The refresh re-asserts a running wrap-up too: deleted behind the server's
-// back, it is back within one interval.
-func TestWrapUpReassertedByRefresh(t *testing.T) {
-	t.Parallel()
-	e := newFactsEnv(t)
-	e.s.presenceRefresh = 20 * time.Millisecond
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	go e.s.RunPresenceRefresh(ctx)
-	ps := e.register()
-	e.waitStatus(presence.StatusOnline)
-	p, id := e.answeredCall()
-	e.s.releaseAgentLeg(p.ID())
-	e.waitFor(ps, msgWrapUp)
-
-	e.store.ClearWrapUp(context.Background(), e.tenant, "alice", id.String()) // behind the server's back
-	e.waitStatus(presence.StatusWrapUp)
-
-	e.s.endWrapUp(e.tenant, "alice", id, false)
-	for range 5 {
-		time.Sleep(e.s.presenceRefresh)
-		if got := e.status(); got != presence.StatusOnline {
-			t.Fatalf("status after the wrap-up ended = %q, want online", got)
-		}
-	}
-}
-
 // The api reads one status per agent; it is derived from the facts and moves
 // through the same values as before.
 func TestStatusDerivedForTheAPI(t *testing.T) {
@@ -382,7 +369,7 @@ func TestStatusDerivedForTheAPI(t *testing.T) {
 	if got := e.status(); got != presence.StatusWrapUp {
 		t.Fatalf("in wrap-up: status %q, want wrap_up", got)
 	}
-	e.s.endWrapUp(e.tenant, "alice", id, false)
+	apiEnd(e.s, e.tenant, "alice", id)
 	if got := e.status(); got != presence.StatusOnline {
 		t.Fatalf("after wrap-up: status %q, want online", got)
 	}
@@ -478,13 +465,6 @@ func (f *stallingFacts) SetWrapUp(ctx context.Context, tenant, sip, callID strin
 	}
 }
 
-func (f *stallingFacts) ClearWrapUp(ctx context.Context, tenant, sip, callID string) error {
-	if f.stall(ctx, sip) {
-		return ctx.Err()
-	}
-	return f.Store.ClearWrapUp(ctx, tenant, sip, callID)
-}
-
 // otherStripe returns a sip whose fact lock differs from sip's.
 func otherStripe(s *Server, tenant, sip string) string {
 	for i := 0; ; i++ {
@@ -551,14 +531,14 @@ func TestRefreshStopsOnStalledStore(t *testing.T) {
 	}
 }
 
-// failingClears is a store whose next onCall ClearOnCall and wrapUp
-// ClearWrapUp calls fail without touching the store, as a Redis error does;
-// later ones go through. It counts every clear it is asked for.
+// failingClears is a store whose next onCall ClearOnCall calls fail without
+// touching the store, as a Redis error does; later ones go through. It counts
+// every clear it is asked for.
 type failingClears struct {
 	*presence.Store
-	mu             sync.Mutex
-	onCall, wrapUp int // clears still to fail
-	calls          int
+	mu     sync.Mutex
+	onCall int // clears still to fail
+	calls  int
 }
 
 func (f *failingClears) fail(n *int) bool {
@@ -579,13 +559,6 @@ func (f *failingClears) ClearOnCall(ctx context.Context, tenant, sip, holder str
 	return f.Store.ClearOnCall(ctx, tenant, sip, holder)
 }
 
-func (f *failingClears) ClearWrapUp(ctx context.Context, tenant, sip, callID string) error {
-	if f.fail(&f.wrapUp) {
-		return errors.New("redis: connection refused")
-	}
-	return f.Store.ClearWrapUp(ctx, tenant, sip, callID)
-}
-
 func (f *failingClears) clearCalls() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -603,35 +576,8 @@ func (e *factsEnv) ringable() bool {
 	return e.store.Available(context.Background(), e.tenant, "alice")
 }
 
-// A wrap-up saved early whose clear fails would leave the agent unringable,
-// with no form to end it, until the fact expires. The refresh retries it.
-func TestFailedWrapUpClearRetried(t *testing.T) {
-	t.Parallel()
-	e := newFactsEnv(t)
-	fc := &failingClears{Store: e.store, wrapUp: 1}
-	e.s.facts = fc
-	ps := e.register()
-	e.waitStatus(presence.StatusOnline)
-	p, id := e.answeredCall()
-	e.s.releaseAgentLeg(p.ID())
-	e.waitFor(ps, msgWrapUp)
-	if !e.s.endWrapUp(e.tenant, "alice", id, false) {
-		t.Fatal("endWrapUp found no wrap-up")
-	}
-	if got := e.status(); got != presence.StatusWrapUp || e.pendingClears() != 1 {
-		t.Fatalf("after the failed clear: status %q, %d pending clears; want wrap_up and 1", got, e.pendingClears())
-	}
-	e.s.refreshFacts()
-	if !e.ringable() {
-		t.Fatalf("agent not ringable after one refresh (status %q)", e.status())
-	}
-	if n := e.pendingClears(); n != 0 {
-		t.Fatalf("%d pending clears after the retry landed, want 0", n)
-	}
-}
-
-// The same for the on-call entry, whether the leg's end frees the agent
-// (endAgentLeg) or starts a wrap-up (startWrapUp).
+// A failed on-call clear is retried by the refresh, whether the leg's end
+// frees the agent (endAgentLeg) or starts a wrap-up (startWrapUp).
 func TestFailedOnCallClearRetried(t *testing.T) {
 	t.Parallel()
 	t.Run("free", func(t *testing.T) {
@@ -677,8 +623,8 @@ func TestFailedOnCallClearRetried(t *testing.T) {
 	})
 }
 
-// A pending clear never removes a fact this gateway has set again since: not
-// the on-call entry of a new leg, not the wrap-up of a new call.
+// A pending clear never removes a fact this gateway has set again since: the
+// on-call entry of a new leg.
 func TestPendingClearSkipsAFactSetAgain(t *testing.T) {
 	t.Parallel()
 	t.Run("on-call", func(t *testing.T) {
@@ -702,37 +648,6 @@ func TestPendingClearSkipsAFactSetAgain(t *testing.T) {
 			t.Fatalf("agent not ringable after the new leg ended (status %q)", e.status())
 		}
 	})
-	t.Run("wrap-up", func(t *testing.T) {
-		t.Parallel()
-		e := newFactsEnv(t)
-		fc := &failingClears{Store: e.store, wrapUp: 1}
-		e.s.facts = fc
-		ps := e.register()
-		e.waitStatus(presence.StatusOnline)
-		p, id := e.answeredCall()
-		e.s.releaseAgentLeg(p.ID())
-		e.waitFor(ps, msgWrapUp)
-		e.s.endWrapUp(e.tenant, "alice", id, false) // its clear fails
-		e.waitFor(ps, msgWrapUpEnd)
-		p2, id2 := e.answeredCall()
-		e.s.releaseAgentLeg(p2.ID())
-		e.waitFor(ps, msgWrapUp)
-		before := fc.clearCalls()
-		e.s.refreshFacts()
-		if got := e.status(); got != presence.StatusWrapUp {
-			t.Fatalf("with a new wrap-up running after a refresh: status %q, want wrap_up", got)
-		}
-		if n := fc.clearCalls() - before; n != 0 {
-			t.Fatalf("refresh issued %d clears with a new wrap-up running, want 0", n)
-		}
-		if n := e.pendingClears(); n != 0 {
-			t.Fatalf("%d pending clears with a wrap-up running, want 0 (dropped)", n)
-		}
-		e.s.endWrapUp(e.tenant, "alice", id2, false)
-		if !e.ringable() {
-			t.Fatalf("agent not ringable after the new wrap-up ended (status %q)", e.status())
-		}
-	})
 }
 
 // A pending clear whose fact has lapsed by itself is dropped without a write,
@@ -744,7 +659,6 @@ func TestPendingClearDroppedOnceItsFactLapsed(t *testing.T) {
 	e.s.facts = fc
 	k := e.tenant + "|alice"
 	e.s.noteClear(pendingClear{agent: k}, false, time.Now().Add(-time.Second))
-	e.s.noteClear(pendingClear{agent: k, callID: uuid.New()}, false, time.Now().Add(-time.Second))
 	e.s.refreshFacts()
 	if n := fc.clearCalls(); n != 0 {
 		t.Fatalf("refresh issued %d clears for lapsed facts, want 0", n)

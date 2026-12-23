@@ -161,7 +161,8 @@ func (s *Server) handleAgentDial(roomID room.RoomID, tenant uuid.UUID, sip strin
 		return
 	}
 	defer release()
-	// An agent placing a call is done wrapping up the last one.
+	// An agent placing a call is done wrapping up the last one, whichever
+	// gateway started it: the shared fact names it.
 	s.endWrapUpForCall(tenant.String(), sip)
 
 	leg, callerID, to, err := s.originateOut(context.Background(), roomID, tenant, to, "", func(room.Progress) {

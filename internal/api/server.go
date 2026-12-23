@@ -32,6 +32,7 @@ import (
 	"github.com/shridarpatil/tring/internal/tts"
 	"github.com/shridarpatil/tring/internal/webui"
 	"github.com/shridarpatil/tring/internal/widget"
+	"github.com/shridarpatil/tring/internal/wrapup"
 )
 
 // Config bundles the dependencies an api.Server needs at construction time.
@@ -106,8 +107,14 @@ type Config struct {
 	Events events.Sink
 
 	// Webhooks delivers the call.wrapped_up webhook when an agent saves or a CRM
-	// patches a wrap-up (nil = off). *webhook.Notifier implements it.
+	// patches a wrap-up, or the sweep times one out (nil = off).
+	// *webhook.Notifier implements it.
 	Webhooks Webhooks
+
+	// WrapUps ends an agent's wrap-up once the api closed its row, on a save
+	// and in the sweep (StartWrapUpSweeper). nil: the row is closed and
+	// nothing else is done (the wrap-up fact lapses by its TTL).
+	WrapUps *wrapup.Ender
 
 	// Logger is the structured logger; nil falls back to slog.Default().
 	Logger *slog.Logger
@@ -224,6 +231,7 @@ type Server struct {
 
 	secrets *secretbox.Box // nil = plaintext mode (no TRING_SECRETS_KEY)
 	hooks   Webhooks       // nil = webhooks off
+	wrapUps *wrapup.Ender  // nil = wrap-ups end with their rows only
 
 	version string
 
@@ -295,6 +303,7 @@ func NewServer(cfg Config) *Server {
 		dial:              cfg.Dial,
 		secrets:           cfg.Secrets,
 		hooks:             cfg.Webhooks,
+		wrapUps:           cfg.WrapUps,
 		version:           cfg.Version,
 		log:               logger,
 	}

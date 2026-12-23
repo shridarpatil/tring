@@ -106,12 +106,13 @@ func (s *Server) agentOnline(ctx context.Context, tenant, sip string) bool {
 	return s.presenceReads().IsOnline(ctx, tenant, sip)
 }
 
-// busyHereLocked reports whether this gateway itself has the agent busy: a
-// call leg or a wrap-up it runs. Rings check it on top of the shared facts, so
-// a fact write that failed (heals within a refresh) can't let a ring reach an
-// agent this gateway knows is busy. The caller holds s.mu.
+// busyHereLocked reports whether this gateway itself holds a call leg for the
+// agent. Rings check it on top of the shared facts, so an on-call write that
+// failed (heals within a refresh) can't let a ring reach an agent this
+// gateway knows is on a call. A wrap-up is only in the shared facts (every
+// caller's ringable / factsFree read covers it). The caller holds s.mu.
 func (s *Server) busyHereLocked(tenant, sip string) bool {
-	return s.legCountLocked(tenant, sip) > 0 || s.wrapUps[tenant+"|"+sip] != nil
+	return s.legCountLocked(tenant, sip) > 0
 }
 
 // factsFree reports whether the facts alone (online, not on a call, not in

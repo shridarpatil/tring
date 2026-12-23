@@ -79,12 +79,14 @@ func (s *Server) Call(ctx context.Context, tenant uuid.UUID, req CallRequest) (u
 		return uuid.Nil, errAgentBusy
 	}
 	// The agent placing a call from their CRM is done wrapping up the last
-	// one: end it (as a timeout) before the busy check reads it.
+	// one: end it (as a timeout) before the busy check reads it. The wrap-up
+	// is read from the shared fact, whichever gateway started it.
 	s.endWrapUpForCall(tenant.String(), req.AgentSIP)
-	// Busy is a leg or wrap-up here (a failed fact write can't hide those)
-	// or the shared facts, read once the reservation is held so a ring can't
-	// answer them in between: on a call or wrapping up on any gateway. Not the
-	// Away flag: an Away agent may still place their own call.
+	// Busy is a leg here (a failed fact write can't hide it) or the shared
+	// facts, read once the reservation is held so a ring can't answer them in
+	// between: on a call on any gateway, or still in a wrap-up (one whose end
+	// did not land). Not the Away flag: an Away agent may still place their
+	// own call.
 	s.mu.Lock()
 	busyHere := s.busyHereLocked(tenant.String(), req.AgentSIP)
 	s.mu.Unlock()

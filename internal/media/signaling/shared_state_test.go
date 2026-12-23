@@ -472,22 +472,16 @@ func TestPendingWrapUpKeepsAgentOnCall(t *testing.T) {
 	}
 }
 
-// droppingFacts is a store that loses one kind of write, as a timed-out
+// droppingFacts is a store that loses the on-call write, as a timed-out
 // Redis write does: the fact is missing until the next refresh.
 type droppingFacts struct {
 	*presence.Store
-	dropOnCall, dropWrapUp bool
+	dropOnCall bool
 }
 
 func (d *droppingFacts) SetOnCall(ctx context.Context, tenant, sip, holder string) {
 	if !d.dropOnCall {
 		d.Store.SetOnCall(ctx, tenant, sip, holder)
-	}
-}
-
-func (d *droppingFacts) SetWrapUp(ctx context.Context, tenant, sip, callID string, endsAt time.Time, require bool, ttl time.Duration) {
-	if !d.dropWrapUp {
-		d.Store.SetWrapUp(ctx, tenant, sip, callID, endsAt, require, ttl)
 	}
 }
 
@@ -515,32 +509,6 @@ func TestLostOnCallWriteStillNotRungHere(t *testing.T) {
 		t.Fatalf("join: %v", err)
 	}
 	e.a.holdAgentLeg(p, e.tenant, "alice", nil, "")
-	e.notRungHere("alice", alice)
-}
-
-func TestLostWrapUpWriteStillNotRungHere(t *testing.T) {
-	t.Parallel()
-	e := twoServers(t)
-	alice := e.agentOnA("alice")
-	e.a.facts = &droppingFacts{Store: e.store, dropWrapUp: true}
-	wl := newWrapCallLog(map[string]int{"": 60}, false)
-	e.a.cfg.Calls = wl
-	rid := room.RoomID(e.tenant + "/call-" + uuid.NewString())
-	p, err := e.a.rooms.Join(rid, "alice")
-	if err != nil {
-		t.Fatalf("join: %v", err)
-	}
-	e.a.holdAgentLeg(p, e.tenant, "alice", nil, "")
-	wl.open(string(rid))
-	e.a.markLegsConnected(rid)
-	e.a.releaseAgentLeg(p.ID())
-	deadline := time.Now().Add(2 * time.Second)
-	for !alice.saw(msgWrapUp) {
-		if time.Now().After(deadline) {
-			t.Fatal("no wrap-up started")
-		}
-		time.Sleep(time.Millisecond)
-	}
 	e.notRungHere("alice", alice)
 }
 

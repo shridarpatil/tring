@@ -203,15 +203,17 @@ func TestWrapUpClearedOnlyForItsCall(t *testing.T) {
 		t.Cleanup(func() { forgetAll(e, []string{"1001"}) })
 		e.s.SetOnline(ctx, e.tenant, "1001", "gw-a")
 		e.s.SetWrapUp(ctx, e.tenant, "1001", "call-1", time.Time{}, false, time.Minute)
-		if err := e.s.ClearWrapUp(ctx, e.tenant, "1001", "call-2"); err != nil {
-			t.Fatalf("ClearWrapUp of another call's wrap-up = %v, want nil", err)
+		if cleared, err := e.s.ClearWrapUp(ctx, e.tenant, "1001", "call-2"); err != nil || cleared {
+			t.Fatalf("ClearWrapUp of another call's wrap-up = %v, %v; want not cleared, nil", cleared, err)
 		}
 		wantFacts(t, e, "1001", StatusWrapUp)
 
 		// A newer call's wrap-up replaces the first; the first's clear is stale.
 		wrapTTL := 400 * time.Millisecond
 		e.s.SetWrapUp(ctx, e.tenant, "1001", "call-2", time.Time{}, false, wrapTTL)
-		e.s.ClearWrapUp(ctx, e.tenant, "1001", "call-1")
+		if cleared, _ := e.s.ClearWrapUp(ctx, e.tenant, "1001", "call-1"); cleared {
+			t.Fatal("a stale clear reported clearing the newer wrap-up")
+		}
 		wantFacts(t, e, "1001", StatusWrapUp)
 
 		e.advance(wrapTTL * 12 / 10)
@@ -309,10 +311,11 @@ func TestDisabledStore(t *testing.T) {
 			s.SetWrapUp(ctx, "t1", "1001", "call-1", time.Time{}, false, time.Minute)
 			// Nothing to clear is not a failure: no retry for a store that
 			// is off.
+			_, clearWrapErr := s.ClearWrapUp(ctx, "t1", "1001", "call-1")
 			for name, err := range map[string]error{
 				"ClearOnline": s.ClearOnline(ctx, "t1", "1001", "gw-a"),
 				"ClearOnCall": s.ClearOnCall(ctx, "t1", "1001", "gw-a"),
-				"ClearWrapUp": s.ClearWrapUp(ctx, "t1", "1001", "call-1"),
+				"ClearWrapUp": clearWrapErr,
 			} {
 				if err != nil {
 					t.Errorf("%s on a disabled store = %v, want nil", name, err)
@@ -499,7 +502,7 @@ func TestClearsReportAStoreFailure(t *testing.T) {
 	if err := s.ClearOnCall(ctx, "t1", "1001", "gw-a"); !errors.Is(err, errDown) {
 		t.Errorf("ClearOnCall = %v, want the store's error", err)
 	}
-	if err := s.ClearWrapUp(ctx, "t1", "1001", "call-1"); !errors.Is(err, errDown) {
+	if _, err := s.ClearWrapUp(ctx, "t1", "1001", "call-1"); !errors.Is(err, errDown) {
 		t.Errorf("ClearWrapUp = %v, want the store's error", err)
 	}
 	if err := s.ClearResume(ctx, "t1", "1001", "gw-a", "room-1"); !errors.Is(err, errDown) {

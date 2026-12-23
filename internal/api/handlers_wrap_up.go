@@ -14,6 +14,7 @@ import (
 
 	"github.com/shridarpatil/tring/internal/callrow"
 	"github.com/shridarpatil/tring/internal/webhook"
+	"github.com/shridarpatil/tring/internal/wrapup"
 )
 
 // Webhooks delivers registered webhooks; *webhook.Notifier implements it.
@@ -185,7 +186,8 @@ func afterCommit(r *http.Request) (context.Context, context.CancelFunc) {
 }
 
 // emitWrapUp sends call.wrapped_up to the webhook the flow picked, when there
-// is one. Called only after the wrap-up transaction has committed.
+// is one. Called only after the wrap-up was committed: a save, a patch, or the
+// sweep's timeout (StartWrapUpSweeper).
 func (s *Server) emitWrapUp(ctx context.Context, tenantID, callID uuid.UUID, hookID *uuid.UUID) {
 	if s.hooks == nil || hookID == nil || *hookID == uuid.Nil {
 		return
@@ -206,9 +208,10 @@ type saveWrapUpRequest struct {
 }
 
 // handleSaveWrapUp is POST /v1/sdk/calls/wrap-up: the wrapping agent's one-shot
-// save. The outcome is committed first; ending the agent's wrap-up on the
-// gateway is best-effort (the timer ends it anyway), so a gateway failure never
-// fails the save.
+// save. The outcome is committed first; the save closed the row, so this api
+// then ends the agent's wrap-up itself (wrapup.Ender: their fact, the
+// dashboard, their form), best-effort: a failure there never fails the save,
+// and the fact lapses by its TTL.
 func (s *Server) handleSaveWrapUp(w http.ResponseWriter, r *http.Request) {
 	claims := agentFromCtx(r.Context())
 	if claims == nil {
@@ -284,18 +287,12 @@ func (s *Server) handleSaveWrapUp(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Committed: the side effects must run even if the client goes away now
-	// (an agent page navigating after Done cancels the request) — a lost
-	// wrap-up-done keeps the agent unringable until the timer.
+	// (an agent page navigating after Done cancels the request) — a lost end
+	// keeps the agent unringable until the wrap-up fact lapses.
 	ctx, cancel := afterCommit(r)
 	defer cancel()
 	s.emitWrapUp(ctx, tenantID, req.CallID, hookID)
-	if err := s.gatewayControl(ctx, tenantID, "/control/wrap-up-done", map[string]string{
-		"sip": claims.SipUsername, "call_id": req.CallID.String(),
-	}); err != nil {
-		// 404 = the timer or another path already ended it; anything else is a
-		// gateway problem. The outcome is saved either way.
-		s.log.Warn("wrap-up-done not delivered", "call", req.CallID, "err", err)
-	}
+	s.wrapUps.End(ctx, tenantID, claims.SipUsername, req.CallID.String())
 	c, err := callrow.Get(ctx, s.db, s.q, tenantID, req.CallID)
 	if err != nil {
 		s.log.Warn("wrap-up saved; call row read for the response failed", "call", req.CallID, "err", err)
@@ -408,4 +405,16 @@ func (s *Server) handlePatchWrapUp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, c)
+}
+
+// StartWrapUpSweeper is called once by the api role and returns when ctx
+// ends: it closes wrap-ups whose deadline passed, as timed out, sending each
+// one's call.wrapped_up and ending it for the agent (internal/wrapup). Every
+// api instance may run it: each row is closed by one of them.
+func (s *Server) StartWrapUpSweeper(ctx context.Context) {
+	sw := &wrapup.Sweeper{
+		Ender: s.wrapUps, DB: s.db.Pool, Query: s.q.TimeoutDueWrapUps,
+		Emit: s.emitWrapUp, Logger: s.log,
+	}
+	sw.Run(ctx)
 }

@@ -35,6 +35,7 @@ import (
 	"github.com/shridarpatil/tring/internal/safehttp"
 	"github.com/shridarpatil/tring/internal/tts"
 	"github.com/shridarpatil/tring/internal/webhook"
+	"github.com/shridarpatil/tring/internal/wrapup"
 )
 
 type apiRole struct {
@@ -45,6 +46,7 @@ type apiRole struct {
 	db           *db.DB
 	campaignDone chan struct{}
 	gwSyncDone   chan struct{}
+	sweepDone    chan struct{}     // the wrap-up sweeper
 	relay        *rtcrelay.Relay   // /rtc: call sockets relayed to the gateways
 	agents       *agentsock.Holder // agents' presence sockets; nil when this api serves none
 	queueDone    chan struct{}     // inbound queue work; nil without Redis
@@ -157,8 +159,10 @@ func startAPI(d *deps, o options) (*apiRole, error) {
 		Allow:     gatewayAllow,
 		Logger:    logger,
 	}
+	// The agents' Away flags, read on connect and when a wrap-up ends.
+	availability := flowstore.New(database).WithCache(d.cache)
 	if apiHoldsPresence(d.cache != nil, !o.apiOnly) {
-		a.agents, err = newAPIAgents(d, flowstore.New(database).WithCache(d.cache), callcdr.NewAgents(database, d.cache))
+		a.agents, err = newAPIAgents(d, availability, callcdr.NewAgents(database, d.cache))
 		if err != nil {
 			a.close()
 			return nil, err
@@ -185,6 +189,12 @@ func startAPI(d *deps, o options) (*apiRole, error) {
 	}
 	a.relay = rtcrelay.New(relayCfg)
 
+	// Ends the wrap-ups this api closes (a save, the sweep) the way the
+	// holder publishes presence: agent.presence on the publisher, the form's
+	// wrap-up-end on the agent bus.
+	wrapUps := &wrapup.Ender{
+		Presence: d.presence, Events: d.pub, Bus: d.agentBus(), Availability: availability, Logger: logger,
+	}
 	apiSrv := api.NewServer(api.Config{
 		DB:                database,
 		CampaignLimits:    campaign.Limits{Concurrent: k.Int("campaign_max_concurrent"), PerTenant: k.Int("campaign_tenant_concurrent"), StartsPerSecond: k.Int("campaign_starts_per_second"), TotalCalls: k.Int("campaign_total_call_capacity"), ReservedCalls: k.Int("campaign_reserved_calls")},
@@ -209,6 +219,7 @@ func startAPI(d *deps, o options) (*apiRole, error) {
 		Hub:               a.hub,
 		Events:            d.agentBus(), // agent.kick and agent.status reach this api's own holder without Redis too
 		Webhooks:          notifier,
+		WrapUps:           wrapUps,
 		TrustedProxies:    csv(k.String("trusted_proxies")),
 		OutboundAllow:     d.outboundAllow,
 		Dial:              d.dial,
@@ -221,6 +232,10 @@ func startAPI(d *deps, o options) (*apiRole, error) {
 	go func() { defer close(a.campaignDone); apiSrv.StartCampaignWorker(ctx) }()
 	a.gwSyncDone = make(chan struct{})
 	go func() { defer close(a.gwSyncDone); apiSrv.StartGatewaySync(ctx) }()
+	// Wrap-ups end at the deadline on their call rows: closed here, by
+	// whichever api instance gets to each first.
+	a.sweepDone = make(chan struct{})
+	go func() { defer close(a.sweepDone); apiSrv.StartWrapUpSweeper(ctx) }()
 	// Gateways play sounds from the database, not from audio_dir. Sounds from
 	// before that are copied over once; in the background, so a large library
 	// doesn't hold up the listener.
@@ -323,6 +338,9 @@ func (a *apiRole) close() {
 	}
 	if a.gwSyncDone != nil {
 		<-a.gwSyncDone
+	}
+	if a.sweepDone != nil {
+		<-a.sweepDone
 	}
 	if a.queueDone != nil {
 		<-a.queueDone

@@ -3,8 +3,6 @@ package signaling
 import (
 	"context"
 	"net"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -12,7 +10,6 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/shridarpatil/tring/internal/authtoken"
 	"github.com/shridarpatil/tring/internal/brain"
 	"github.com/shridarpatil/tring/internal/events"
 	"github.com/shridarpatil/tring/internal/media/ivrdrive"
@@ -332,15 +329,9 @@ func TestWrapUpFormAcrossGateways(t *testing.T) {
 		t.Fatalf("alice %q, want wrap_up", got)
 	}
 
-	// The save reaches the gateway that holds the wrap-up (B).
-	req := httptest.NewRequest(http.MethodPost, "/control/wrap-up-done",
-		strings.NewReader(`{"sip":"alice","call_id":"`+callID.String()+`"}`))
-	req.Header.Set("Authorization", "Bearer "+controlToken(t, authtoken.AudControl, g.a.tenant, time.Minute))
-	rec := httptest.NewRecorder()
-	g.b.srv.ControlHandler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusNoContent {
-		t.Fatalf("wrap-up-done on B: %d, want 204", rec.Code)
-	}
+	// The save ends it from the api, over the shared store and bus: neither
+	// gateway is asked.
+	apiEnd(g.a.srv, g.tenant(), "alice", callID)
 	if end := g.a.readUntil(pres, msgWrapUpEnd); end.CallID != callID.String() {
 		t.Fatalf("wrap-up-end on A %+v", end)
 	}

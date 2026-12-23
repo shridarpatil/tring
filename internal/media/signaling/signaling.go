@@ -236,11 +236,13 @@ type CallLog interface {
 	// WrapUpSettings is the wrap-up timer and mandatory-disposition flag for a
 	// team (the tenant's when team is empty or unknown).
 	WrapUpSettings(ctx context.Context, tenant uuid.UUID, team string) (seconds int, requireDisposition bool, err error)
-	// BeginWrapUp marks agentSIP as the agent wrapping up callID; team is the
-	// team whose ring reached the agent ("" = none), which picks the labels the
-	// wrap-up may use.
-	BeginWrapUp(ctx context.Context, tenant, callID uuid.UUID, agentSIP string, requireDisposition bool, team string) error
-	// TimeoutWrapUp closes an unsaved wrap-up; won is false if the agent saved first.
+	// BeginWrapUp marks agentSIP as the agent wrapping up callID until endsAt,
+	// when the api's sweep closes it; an error when the row is already
+	// closed. team is the team whose ring reached the agent ("" = none), which
+	// picks the labels the wrap-up may use.
+	BeginWrapUp(ctx context.Context, tenant, callID uuid.UUID, agentSIP string, requireDisposition bool, team string, endsAt time.Time) error
+	// TimeoutWrapUp closes an unsaved wrap-up early (the agent placed a new
+	// call); won is false if a save or the sweep closed it first.
 	TimeoutWrapUp(ctx context.Context, tenant, callID uuid.UUID) (won bool, err error)
 }
 
@@ -296,7 +298,6 @@ type Server struct {
 	agentLegs    map[room.ParticipantID]agentLeg                      // agent call legs (the on-call fact follows their count), released when the participant leaves
 	dialing      map[room.RoomID]bool                                 // rooms with an agent-initiated outbound call in progress (outbound.go)
 	agentDials   map[string]int                                       // "tenant|sip" → that agent's outbound calls in progress
-	wrapUps      map[string]*wrapUp                                   // "tenant|sip" → agent in after-call wrap-up run by this gateway: its timer and form (wrapup.go); rings read the shared fact
 	clears       map[pendingClear]time.Time                           // fact clears that failed → when the fact lapses by itself; refreshFacts retries them (agents.go)
 	pulled       pulls                                                // queued calls pulled, awaiting their INVITE (inbound.go)
 
@@ -321,8 +322,8 @@ type Server struct {
 	// presenceRefresh is how often RunPresenceRefresh re-asserts the facts
 	// this gateway owns (presence.RefreshInterval; shortened by tests).
 	presenceRefresh time.Duration
-	// factLocks serialise, per agent, reading the local on-call count or
-	// wrap-up and writing the fact it decides (agents.go factLock).
+	// factLocks serialise, per agent, reading the local on-call count and
+	// writing the on-call or wrap-up fact it decides (agents.go factLock).
 	factLocks [factLockStripes]sync.Mutex
 	// factTimeout bounds each fact write (factWriteTimeout; shortened by
 	// tests).
@@ -378,7 +379,6 @@ func New(cfg Config) *Server {
 		agentLegs:    make(map[room.ParticipantID]agentLeg),
 		dialing:      make(map[room.RoomID]bool),
 		agentDials:   make(map[string]int),
-		wrapUps:      make(map[string]*wrapUp),
 	}
 	// Rings, cancels and wrap-up forms reach an agent's socket only through
 	// the bus: the sockets are the api's. A server given none (tests) gets an
