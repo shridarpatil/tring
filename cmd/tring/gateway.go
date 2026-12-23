@@ -1,9 +1,11 @@
 package main
 
 // gateway.go — the gateway role: the call plane. Browsers join rooms on /rtc
-// (WebSocket signaling) and the pion SFU fans media between participants, with
-// the brain (IVR + team routing + CDR) embedded in-process. Phone legs arrive
-// through the FreeSWITCH plug (internal/fsplug) when fsplug_enabled is set.
+// (WebSocket signaling, relayed by the api) and the pion SFU fans media between
+// participants, with the brain (IVR + team routing + CDR) embedded in-process.
+// Phone legs arrive through the FreeSWITCH plug (internal/fsplug) when
+// fsplug_enabled is set. Agents' presence sockets are the api's, not the
+// gateway's: a gateway can restart or be added without dropping idle agents.
 //
 // Env: TRING_GATEWAY_ADDR, TRING_STUN_URL, TRING_TURN_URL, and either
 //
@@ -223,24 +225,20 @@ func startGateway(d *deps) (*gatewayRole, error) {
 		Campaigns:        campaignStore, // CDRs + recordings (one path for web + phone)
 		Cache:            redisCache,    // publish web team-queue depth for the dashboard
 		Events:           d.pub,
-		Bus:              d.agentBus(),   // rings, cancels and wrap-up forms for agents' presence sockets
+		Bus:              d.agentBus(),   // rings, cancels and wrap-up forms for agents' presence sockets (the api's)
 		Supervisors:      supervisors,    // supervisor session audit (nil DB → nil, no audit)
 		HTTP:             ivrHTTP,        // SSRF-guarded client for IVR http_callback nodes
 		Webhooks:         webhooks,       // IVR node webhooks (nil without a DB)
-		Availability:     availability,   // agent's Away flag sent on connect (nil without a DB)
+		Availability:     availability,   // agent's Away flag, read by rings when uncached (nil without a DB)
 		NumberMask:       numberMask,     // masks the caller number on masked agents' rings (nil without a DB)
 		AgentDirectory:   agentDirectory, // refuses a deleted or renamed agent's token (nil without a DB)
 		Logger:           logger,
 	})
 	g.sig = sig
 
-	// Backend Away/Break toggles (the api's agent.status event) reach the SDK
-	// live: forward each to the agent's presence socket if they're connected
-	// here. Best-effort: without Redis the agent only learns it on reconnect.
-	// Its own Hub, not the api role's: this one only uses On, and each Hub's
-	// registrations must finish before its Run. Every On handler runs on the
-	// Hub's one read loop, shared with rings, so none may block: the push is
-	// queued on the agent's socket, and a team change only bumps a counter.
+	// The gateway's own Hub, not the api role's: this one only uses On, and
+	// each Hub's registrations must finish before its Run. Every On handler
+	// runs on the Hub's one read loop, so none may block.
 	g.hub, err = events.NewHub(k.String("redis_addr"), k.String("redis_password"), logger)
 	if err != nil {
 		logger.Warn("redis unavailable for the gateway's event subscriber", "err", err)
@@ -248,34 +246,26 @@ func startGateway(d *deps) (*gatewayRole, error) {
 	// Rings travel the bus and are decided from the presence store: both must
 	// be Redis, or both in-process. A half-connected Redis would let this
 	// gateway pick agents it can never ring.
-	if err := checkGatewayBus(d.cache != nil, d.pub != nil, g.hub != nil); err != nil {
+	if err := checkRedisBus("gateway", d.cache != nil, d.pub != nil, g.hub != nil); err != nil {
 		g.hub.Close()
 		return nil, err
 	}
-	g.hub.On(events.TypeAgentStatus, func(tenant string, data json.RawMessage) {
-		var e struct {
-			Sip       string `json:"sip_username"`
-			Available bool   `json:"available_for_calls"`
-		}
-		if json.Unmarshal(data, &e) == nil {
-			sig.PushAvailability(tenant, e.Sip, e.Available)
-		}
-		// Team member lookups filter on available_for_calls (and a SIP rename
-		// publishes this too), so queued callers must re-read their team.
-		sig.TeamMembersChanged(tenant)
-	})
-	// A member added to (or removed from) a team reaches callers already
-	// queued for it. Without Redis, queued callers keep the membership they
-	// read on entering the queue.
-	g.hub.On(events.TypeTeamMembers, func(tenant string, _ json.RawMessage) {
-		sig.TeamMembersChanged(tenant)
-	})
-	// Messages for agents' presence sockets, from whichever gateway runs the
-	// call (this one included), and their declines back. On the Hub with
-	// Redis, on the in-process bus without (a nil one ignores the call).
-	g.hub.On(events.TypeAgentDeliver, sig.DeliverAgent)
+	// Team member lookups filter on available_for_calls (and a SIP rename
+	// publishes agent.status too), and a member added to or removed from a
+	// team changes it: queued callers must re-read their team. It only bumps
+	// a counter under a short lock, so it cannot hold up the bus's one
+	// handler goroutine. The agents' sockets are the api's: it pushes the
+	// Away toggle to them, and handles agent.deliver and agent.kick.
+	membersChanged := func(tenant string, _ json.RawMessage) { sig.TeamMembersChanged(tenant) }
+	// On the Hub with Redis; without it the api in this process publishes on
+	// the in-process bus (agentBus), a nil one ignoring the call.
+	g.hub.On(events.TypeAgentStatus, membersChanged)
+	g.hub.On(events.TypeTeamMembers, membersChanged)
+	d.local.On(events.TypeAgentStatus, membersChanged)
+	d.local.On(events.TypeTeamMembers, membersChanged)
+	// Declines read on the api's presence sockets, back to the gateway
+	// ringing the agent.
 	g.hub.On(events.TypeAgentDecline, sig.DeclineFromBus)
-	d.local.On(events.TypeAgentDeliver, sig.DeliverAgent)
 	d.local.On(events.TypeAgentDecline, sig.DeclineFromBus)
 	go g.hub.Run(context.Background())
 

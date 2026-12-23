@@ -13,7 +13,10 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/shridarpatil/tring/internal/dbtest"
+	"github.com/shridarpatil/tring/internal/events"
+	"github.com/shridarpatil/tring/internal/presence"
 	"github.com/shridarpatil/tring/internal/webhook"
+	"github.com/shridarpatil/tring/internal/wrapup"
 )
 
 type sentHook struct {
@@ -152,12 +155,6 @@ func TestSaveWrapUp(t *testing.T) {
 	if tags := c["tags"].([]any); len(tags) != 2 {
 		t.Fatalf("tags = %v", tags)
 	}
-	w.gw.mu.Lock()
-	if len(w.gw.paths) != 1 || w.gw.paths[0] != "POST /control/wrap-up-done" ||
-		w.gw.bodies[0]["sip"] != "wrap@example.com" || w.gw.bodies[0]["call_id"] != call.String() {
-		t.Fatalf("gateway saw %v %v", w.gw.paths, w.gw.bodies)
-	}
-	w.gw.mu.Unlock()
 	if w.hooks.count() != 1 || w.hooks.sent[0].event != webhook.EventCallWrappedUp || w.hooks.sent[0].id != w.hook {
 		t.Fatalf("webhooks = %+v", w.hooks.sent)
 	}
@@ -245,20 +242,6 @@ func TestSaveTooOld409(t *testing.T) {
 	call := w.call(t, w.agent, false, 2*time.Hour, "")
 	if code, _ := w.post(t, saveBody(call, uuid.Nil, "x")); code != http.StatusConflict {
 		t.Fatalf("too old = %d, want 409", code)
-	}
-}
-
-func TestSaveGatewayDown(t *testing.T) {
-	w := newWrapFix(t)
-	w.gw.mu.Lock()
-	w.gw.status, w.gw.errMsg = http.StatusBadGateway, "down"
-	w.gw.mu.Unlock()
-	call := w.call(t, w.agent, false, time.Minute, "")
-	if code, body := w.post(t, saveBody(call, uuid.Nil, "kept")); code != http.StatusOK {
-		t.Fatalf("gateway down = %d %s, want 200", code, body)
-	}
-	if c := w.getCall(t, call); c["notes"] != "kept" || c["wrap_up_end"] != "done" {
-		t.Fatalf("row not saved: %v", c)
 	}
 }
 
@@ -402,7 +385,7 @@ func TestPatchDoesNotClobberConcurrentSave(t *testing.T) {
 // effect — so everything after it runs on a cancelled request context.
 func TestWrapUpSideEffectsSurviveCancelledRequest(t *testing.T) {
 	t.Run("save", func(t *testing.T) {
-		w := newWrapFix(t)
+		w, _, bus, _ := newEndingWrapFix(t)
 		call := w.call(t, w.agent, false, time.Minute, "")
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -415,11 +398,8 @@ func TestWrapUpSideEffectsSurviveCancelledRequest(t *testing.T) {
 		if w.hooks.count() != 1 {
 			t.Fatalf("webhooks = %d, want 1", w.hooks.count())
 		}
-		w.gw.mu.Lock()
-		paths := append([]string(nil), w.gw.paths...)
-		w.gw.mu.Unlock()
-		if len(paths) != 1 || paths[0] != "POST /control/wrap-up-done" {
-			t.Fatalf("gateway saw %v, want wrap-up-done despite the cancelled request", paths)
+		if ends := bus.wrapUpEnds("wrap@example.com"); len(ends) != 1 || ends[0] != call.String() {
+			t.Fatalf("wrap-up-ends %v, want the wrap-up ended despite the cancelled request", ends)
 		}
 		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), call.String()) {
 			t.Fatalf("save = %d %s, want 200 with the call row", rec.Code, rec.Body)
@@ -554,5 +534,159 @@ func TestWrapUpTeamRuleOnSaveAndPatch(t *testing.T) {
 	}
 	if c := patch(teamless, `{"tag_ids":["`+shared.String()+`"]}`); c != 200 {
 		t.Fatalf("patch shared tag on teamless call = %d, want 200", c)
+	}
+}
+
+// busSink records the agent.deliver and agent.presence messages published.
+type busSink struct {
+	mu  sync.Mutex
+	got []events.Event
+}
+
+func (b *busSink) Publish(_ context.Context, tenant, typ string, data any) {
+	raw, _ := json.Marshal(data)
+	b.mu.Lock()
+	b.got = append(b.got, events.Event{TenantID: tenant, Type: typ, Data: raw})
+	b.mu.Unlock()
+}
+
+// wrapUpEnds returns the call ids of the wrap-up-ends published for sip.
+func (b *busSink) wrapUpEnds(sip string) []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []string
+	for _, e := range b.got {
+		if e.Type != events.TypeAgentDeliver {
+			continue
+		}
+		d, err := events.DecodeAgentDeliver(e.Data)
+		if err != nil || d.Kind != events.KindWrapUpEnd || d.SIP != sip {
+			continue
+		}
+		var m struct {
+			CallID string `json:"call_id"`
+		}
+		_ = json.Unmarshal(d.Msg, &m)
+		out = append(out, m.CallID)
+	}
+	return out
+}
+
+// statuses returns the agent.presence statuses published for sip.
+func (b *busSink) statuses(sip string) []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []string
+	for _, e := range b.got {
+		var d struct {
+			SIP    string `json:"sip_username"`
+			Status string `json:"status"`
+		}
+		if e.Type == events.TypeAgentPresence && json.Unmarshal(e.Data, &d) == nil && d.SIP == sip {
+			out = append(out, d.Status)
+		}
+	}
+	return out
+}
+
+// newEndingWrapFix is newWrapFix with the api ending wrap-ups itself: an
+// in-process presence store with the agent online and wrapping up, and the
+// bus and dashboard feed recorded.
+func newEndingWrapFix(t *testing.T) (*wrapFix, *presence.Store, *busSink, *busSink) {
+	t.Helper()
+	f := dbtest.Setup(t)
+	gw := &fakeGatewayControl{status: http.StatusNoContent}
+	hooks := &fakeHooks{}
+	store := presence.NewMem()
+	bus, dash := &busSink{}, &busSink{}
+	s := NewServer(Config{
+		DB: f.DB, JWTSecret: "test-secret", GatewayControlURL: gw.start(t), Webhooks: hooks, Presence: store,
+		WrapUps: &wrapup.Ender{Presence: store, Events: dash, Bus: bus},
+	})
+	agent := f.AddUser(t, "agent", "wrap@example.com")
+	tok, _, err := s.IssueAgentToken(agent, f.TenantID, "wrap@example.com", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &wrapFix{f: f, s: s, gw: gw, hooks: hooks, agent: agent, tok: tok, hook: uuid.New()}, store, bus, dash
+}
+
+// A save ends the wrap-up in the api itself: the agent's fact goes, they are
+// published online, their form is told to close, and no gateway is asked.
+func TestSaveEndsWrapUpWithoutGateway(t *testing.T) {
+	w, store, bus, dash := newEndingWrapFix(t)
+	ctx := context.Background()
+	tenant := w.f.TenantID.String()
+	call := w.call(t, w.agent, false, time.Minute, "")
+	store.SetOnline(ctx, tenant, "wrap@example.com", "api-1")
+	store.SetWrapUp(ctx, tenant, "wrap@example.com", call.String(), time.Now().Add(time.Minute), false, time.Minute)
+
+	if code, body := w.post(t, saveBody(call, uuid.Nil, "done")); code != http.StatusOK {
+		t.Fatalf("save: %d %s", code, body)
+	}
+	w.gw.mu.Lock()
+	paths := append([]string(nil), w.gw.paths...)
+	w.gw.mu.Unlock()
+	if len(paths) != 0 {
+		t.Fatalf("gateway saw %v, want no control request", paths)
+	}
+	if ends := bus.wrapUpEnds("wrap@example.com"); len(ends) != 1 || ends[0] != call.String() {
+		t.Fatalf("wrap-up-ends %v, want [%s]", ends, call)
+	}
+	if st := dash.statuses("wrap@example.com"); len(st) != 1 || st[0] != presence.StatusOnline {
+		t.Fatalf("presence events %v, want [online]", st)
+	}
+	if got := store.Status(ctx, tenant, "wrap@example.com"); got != presence.StatusOnline {
+		t.Fatalf("status %q, want online", got)
+	}
+	if w.hooks.count() != 1 {
+		t.Fatalf("webhooks = %d, want 1", w.hooks.count())
+	}
+}
+
+// A wrap-up that fell due while no api ran (a restart) is ended as soon as
+// the sweeper starts: the row closed as timed out, its webhook sent once, the
+// agent freed. Its deadline passed 30 s ago, so its fact (written with the
+// gateway's TTL, the deadline plus wrapup.FactSlack) has already expired:
+// the sweep, having won the row, frees the agent all the same.
+func TestSweeperEndsOverdueOnStart(t *testing.T) {
+	w, store, bus, dash := newEndingWrapFix(t)
+	ctx := context.Background()
+	tenant := w.f.TenantID.String()
+	call := w.call(t, w.agent, false, time.Minute, "")
+	w.exec(t, `UPDATE calls SET wrap_up_ends_at = now() - interval '30 seconds' WHERE id = $1`, call)
+	store.SetOnline(ctx, tenant, "wrap@example.com", "api-1") // no wrap-up fact: expired
+
+	sctx, cancel := context.WithCancel(ctx)
+	stopped := make(chan struct{})
+	go func() { w.s.StartWrapUpSweeper(sctx); close(stopped) }()
+	t.Cleanup(func() {
+		cancel()
+		<-stopped
+	})
+	deadline := time.Now().Add(5 * time.Second)
+	for len(bus.wrapUpEnds("wrap@example.com")) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the sweeper never ended the overdue wrap-up")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if c := w.getCall(t, call); c["wrap_up_end"] != "timeout" {
+		t.Fatalf("call = %v, want wrap_up_end timeout", c)
+	}
+	if w.hooks.count() != 1 || w.hooks.sent[0].event != webhook.EventCallWrappedUp || w.hooks.sent[0].id != w.hook {
+		t.Fatalf("webhooks = %+v, want one call.wrapped_up", w.hooks.sent)
+	}
+	if st := dash.statuses("wrap@example.com"); len(st) != 1 || st[0] != presence.StatusOnline {
+		t.Fatalf("presence events %v, want [online]", st)
+	}
+	if r, ok := store.Ringable(ctx, tenant, []string{"wrap@example.com"}); !ok || !r["wrap@example.com"] {
+		t.Fatalf("ringable %v (ok=%v), want the agent ringable", r, ok)
+	}
+	cancel()
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the sweeper did not stop with its context")
 	}
 }

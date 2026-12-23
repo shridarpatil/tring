@@ -48,3 +48,10 @@ func TestAgentOnCallFollowsParticipantNotSocket(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// agentOnCall reports whether s holds a call leg for the agent.
+func (s *Server) agentOnCall(tenant, sip string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.legCountLocked(tenant, sip) > 0
+}

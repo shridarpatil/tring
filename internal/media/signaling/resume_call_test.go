@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -152,8 +151,7 @@ func TestResumeRefusedWhileCallSocketLive(t *testing.T) {
 func TestNoResumeAfterGrace(t *testing.T) {
 	h := newCallHarness(t)
 	h.srv = newGraceServer(t, 100*time.Millisecond)
-	ts := httptest.NewServer(h.srv.Handler())
-	t.Cleanup(ts.Close)
+	ts := apiFront(t, h.srv)
 	h.url = strings.Replace(ts.URL, "http://", "ws://", 1)
 
 	dropCall(h)
@@ -259,10 +257,9 @@ func waitNoOwner(h *callHarness) {
 	h.t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		h.srv.mu.Lock()
-		owner := h.srv.agents[h.tenant.String()]["alice"]
-		h.srv.mu.Unlock()
-		if owner == nil {
+		// The holder clears the online fact once the socket has left its
+		// registry.
+		if !h.srv.cfg.Presence.IsOnline(context.Background(), h.tenant.String(), "alice") {
 			return
 		}
 		if time.Now().After(deadline) {

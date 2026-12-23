@@ -152,7 +152,7 @@ func TestWrapUpFormRoundTrip(t *testing.T) {
 			t.Errorf("WrapUpFor = %+v; want call-1, ends %v, require", got, endsAt.Truncate(time.Millisecond))
 		}
 
-		if err := e.s.ClearWrapUp(ctx, e.tenant, "1001", "call-2"); err != nil {
+		if _, err := e.s.ClearWrapUp(ctx, e.tenant, "1001", "call-2"); err != nil {
 			t.Fatalf("ClearWrapUp for another call = %v, want nil", err)
 		}
 		if wrap, form := formKeys(t, e, "1001", "call-1"); !wrap || !form {
@@ -162,8 +162,8 @@ func TestWrapUpFormRoundTrip(t *testing.T) {
 			t.Error("WrapUpFor after another call's clear ok=false")
 		}
 
-		if err := e.s.ClearWrapUp(ctx, e.tenant, "1001", "call-1"); err != nil {
-			t.Fatalf("ClearWrapUp = %v", err)
+		if cleared, err := e.s.ClearWrapUp(ctx, e.tenant, "1001", "call-1"); err != nil || !cleared {
+			t.Fatalf("ClearWrapUp = %v, %v; want cleared", cleared, err)
 		}
 		if wrap, form := formKeys(t, e, "1001", "call-1"); wrap || form {
 			t.Errorf("after ClearWrapUp: wrap-up key %v, form key %v; want both gone", wrap, form)

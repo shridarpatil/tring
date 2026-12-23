@@ -25,7 +25,7 @@ How the trusted flows reach Tring (the API key stays server-side):
 Run:
     pip install -r requirements.txt
     export TRING_API_BASE=http://localhost:8085     # Tring REST API
-    export TRING_GATEWAY_URL=http://localhost:8087  # media gateway (browser-reachable)
+    export TRING_GATEWAY_URL=http://localhost:8085  # /rtc base: the api (browser-reachable)
     export TRING_API_KEY=tk_live_...                # your tenant's API key
     export TRING_FLOW_ID=<flow-uuid>                # the IVR flow visitors land in
     export TRING_AGENT_ID=<agent-uuid>              # optional; else the first agent
@@ -44,7 +44,7 @@ from flask import Flask, abort, jsonify, redirect, render_template_string, reque
 
 # ── Tring connection (server-side only — the API key never reaches the browser)
 API_BASE = os.environ.get("TRING_API_BASE", "http://localhost:8085").rstrip("/")
-GATEWAY_URL = os.environ.get("TRING_GATEWAY_URL", "http://localhost:8087").rstrip("/")
+GATEWAY_URL = os.environ.get("TRING_GATEWAY_URL", "http://localhost:8085").rstrip("/")  # the api serves /rtc
 API_KEY = os.environ.get("TRING_API_KEY", "")
 FLOW_ID = os.environ.get("TRING_FLOW_ID", "")    # IVR flow visitors land in
 AGENT_ID = os.environ.get("TRING_AGENT_ID", "")  # optional; else the first agent

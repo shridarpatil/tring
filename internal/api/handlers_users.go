@@ -390,25 +390,41 @@ func (s *Server) afterSipRename(ctx context.Context, tenantID uuid.UUID, u userR
 }
 
 // retireSip clears a SIP username that no longer names a user (renamed or
-// deleted) out of the gateway: its cached lookup and presence keys, and the
-// live presence socket, kicked so a renamed agent's SDK reconnects under the
-// new name. Dashboards see the name go offline. Best-effort.
+// deleted): its cached lookup and presence keys, and its live presence
+// sockets, kicked over the bus (agent.kick) so a renamed agent's SDK
+// reconnects under the new name, whichever process holds them. Dashboards see
+// the name go offline. Best-effort.
 func (s *Server) retireSip(ctx context.Context, tenantID uuid.UUID, sip string) {
 	tenant := tenantID.String()
-	s.invalidateAgentCache(ctx, tenantID, sip)
-	if s.gatewayControlURL != "" {
-		if err := s.gatewayControl(ctx, tenantID, "/control/agent-kick", map[string]string{"sip": sip}); err != nil {
-			// The socket stays up under the old name until it next drops.
-			s.log.Warn("agent kick failed", "sip", sip, "err", err)
-		}
+	// The user row is already committed: what follows must happen even when
+	// the admin's client has gone, so it does not end with the request. Each
+	// step has its own bound instead, so a stalled Redis cannot hold up the
+	// response.
+	base := context.WithoutCancel(ctx)
+	step := func(do func(ctx context.Context)) {
+		sctx, cancel := context.WithTimeout(base, retireStepTimeout)
+		defer cancel()
+		do(sctx)
 	}
+	step(func(ctx context.Context) { s.invalidateAgentCache(ctx, tenantID, sip) })
+	// Not retried when it is lost: the socket stays up under the old name
+	// until it next drops, and the token check refuses its reconnect.
+	step(func(ctx context.Context) {
+		s.events.Publish(ctx, tenant, events.TypeAgentKick, events.AgentKick{SIP: sip})
+	})
 	// After the kick, so a presence refresh racing it can't leave a marker.
-	s.presence.Forget(ctx, tenant, sip)
-	s.events.Publish(ctx, tenant, events.TypeAgentPresence, map[string]any{
-		"sip_username": sip,
-		"status":       presence.StatusOffline,
+	step(func(ctx context.Context) { s.presence.Forget(ctx, tenant, sip) })
+	step(func(ctx context.Context) {
+		s.events.Publish(ctx, tenant, events.TypeAgentPresence, map[string]any{
+			"sip_username": sip,
+			"status":       presence.StatusOffline,
+		})
 	})
 }
+
+// retireStepTimeout bounds each step of retireSip (a cache delete, the
+// agent.kick publish, the presence clear, the offline publish).
+const retireStepTimeout = 500 * time.Millisecond
 
 // invalidateAgentCache drops the gateway's cached reads of an agent by SIP
 // username — id + label (callcdr) and role + manager flag (flowstore, for

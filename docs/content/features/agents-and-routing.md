@@ -59,7 +59,7 @@ Two separate things decide whether an agent can be rung:
 
 | | Controlled by | Meaning |
 |---|---|---|
-| **Presence** | The agent's browser | The widget holds a presence socket to the gateway. Connected and idle is `online`; filling in the [wrap-up](#call-wrap-up) after a call is `wrap_up`; disconnected is `offline`. `on_call` follows the call itself: an agent with a live call leg is `on_call` even if their socket has dropped. The online fact is stored in Redis with a 30-second TTL, refreshed every 10 seconds, so a crashed browser drops out within 30 seconds. The on-call and wrap-up facts are separate keys; see [agent state in Redis](/tring/architecture/state-and-ha/#agent-state-in-redis). |
+| **Presence** | The agent's browser | The widget holds a presence socket to the api. Connected and idle is `online`; filling in the [wrap-up](#call-wrap-up) after a call is `wrap_up`; disconnected is `offline`. `on_call` follows the call itself: an agent with a live call leg is `on_call` even if their socket has dropped. The online fact is stored in Redis with a 30-second TTL, refreshed every 10 seconds, so a crashed browser drops out within 30 seconds. The on-call and wrap-up facts are separate keys; see [agent state in Redis](/tring/architecture/state-and-ha/#agent-state-in-redis). |
 | **Availability** | Your backend | `available_for_calls`. Set it with `POST /v1/agents/{id}/availability` and `{"available": false}` when the agent goes on break. |
 
 ```bash
@@ -77,7 +77,7 @@ Unavailable agents are never rung, whatever the target: a team, "all available a
 
 An agent's idle time restarts when their call ends (or their wrap-up ends, if they have one) and when they come back from Away.
 
-Presence is kept in Redis (`TRING_REDIS_ADDR`). A process that runs the gateway role keeps it in memory when there is no Redis, so the console still shows who is online. An api-only process without Redis cannot show who is online.
+Presence is kept in Redis (`TRING_REDIS_ADDR`). One `tring` process running both roles keeps it in memory when there is no Redis, so the console still shows who is online. An api-only process without Redis refuses agents' presence sockets and cannot show who is online.
 
 ## Call wrap-up
 
@@ -97,7 +97,7 @@ How it behaves:
 - Only calls that were answered get a wrap-up. An agent who blind-transfers the call away gets none; if the transfer fails and the call comes back to them, they wrap up when it ends.
 - While wrapping up the agent's status is `wrap_up`: connected but not rung. On the team board they count as live but not available.
 - The agent saves in the [agent widget](/tring/sdk/agent-widget/#wrap-up) (or your own UI) before the timer runs out. The agent is available again as soon as they save.
-- If the timer runs out first, the call's `wrap_up_end` is `timeout`, its disposition stays empty, and the agent becomes available.
+- If the window ends first, the call's `wrap_up_end` is `timeout`, its disposition stays empty, and the agent becomes available. The api ends timed-out wrap-ups about once a second, so one can end up to a second after its countdown. A wrap-up keeps its deadline across a restart of the api or the gateway.
 - An agent who places a call (the dial pad or a CRM click-to-call) ends their wrap-up first.
 - Your backend can set or change the outcome at any time with [`PATCH /v1/calls/{id}/wrap-up`](/tring/api-reference/dispositions-and-tags/#patch-v1callsidwrap-up). The console call log shows the outcome read-only.
 

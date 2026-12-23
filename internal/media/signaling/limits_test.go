@@ -1,7 +1,6 @@
 package signaling
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"net"
@@ -15,6 +14,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 
+	"github.com/shridarpatil/tring/internal/agentsock"
 	"github.com/shridarpatil/tring/internal/media/sfu"
 )
 
@@ -28,47 +28,6 @@ func TestValidDTMF(t *testing.T) {
 		if validDTMF(d) {
 			t.Errorf("validDTMF(%q) = true, want false", d)
 		}
-	}
-}
-
-// clientFrame encodes one masked client→server frame.
-func clientFrame(t *testing.T, op ws.OpCode, fin bool, payload []byte) []byte {
-	t.Helper()
-	f := ws.NewFrame(op, fin, payload)
-	f = ws.MaskFrameInPlace(f)
-	var buf bytes.Buffer
-	if err := ws.WriteFrame(&buf, f); err != nil {
-		t.Fatalf("write frame: %v", err)
-	}
-	return buf.Bytes()
-}
-
-// rw adapts a byte stream into the io.ReadWriter readClientText expects.
-type rw struct {
-	*bytes.Reader
-	out bytes.Buffer
-}
-
-func (r *rw) Write(p []byte) (int, error) { return r.out.Write(p) }
-
-func TestReadClientTextCapsSize(t *testing.T) {
-	ok := clientFrame(t, ws.OpText, true, []byte(`{"type":"ping"}`))
-	got, err := readClientText(&rw{Reader: bytes.NewReader(ok)}, 64)
-	if err != nil || string(got) != `{"type":"ping"}` {
-		t.Fatalf("small frame: %q, %v", got, err)
-	}
-
-	big := clientFrame(t, ws.OpText, true, bytes.Repeat([]byte("a"), 65))
-	if _, err := readClientText(&rw{Reader: bytes.NewReader(big)}, 64); err == nil {
-		t.Fatal("oversize single frame accepted")
-	}
-
-	// Fragments each under the frame cap must not add up past the message cap.
-	var frag []byte
-	frag = append(frag, clientFrame(t, ws.OpText, false, bytes.Repeat([]byte("a"), 40))...)
-	frag = append(frag, clientFrame(t, ws.OpContinuation, true, bytes.Repeat([]byte("a"), 40))...)
-	if _, err := readClientText(&rw{Reader: bytes.NewReader(frag)}, 64); !errors.Is(err, errMessageTooLarge) {
-		t.Fatalf("oversize fragmented message: err = %v, want errMessageTooLarge", err)
 	}
 }
 
@@ -128,7 +87,7 @@ func TestOversizeMessageClosesConn(t *testing.T) {
 		t.Fatalf("dial: %v", err)
 	}
 	defer c.Close()
-	big := `{"type":"join","room":"` + strings.Repeat("r", maxWSMessageBytes) + `"}`
+	big := `{"type":"join","room":"` + strings.Repeat("r", agentsock.MaxMessageBytes) + `"}`
 	_ = wsutil.WriteClientMessage(c, ws.OpText, []byte(big))
 	if !waitClosed(c, 3*time.Second) {
 		t.Fatal("socket still open after an oversize message")

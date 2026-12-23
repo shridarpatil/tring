@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/pion/rtp"
 
+	"github.com/shridarpatil/tring/internal/agentsock"
 	"github.com/shridarpatil/tring/internal/media/room"
 )
 
@@ -55,7 +56,7 @@ func TestEndPstnRoomClosesSupervisors(t *testing.T) {
 
 	serverConn, clientConn := net.Pipe()
 	t.Cleanup(func() { _ = clientConn.Close() })
-	s.registerSupervisor(rid, "sup-1", &conn{Conn: serverConn, pid: "sup-1"}, "Supervisor A")
+	s.registerSupervisor(rid, "sup-1", &conn{Conn: agentsock.NewConn(serverConn), pid: "sup-1"}, "Supervisor A")
 
 	go s.endPstnRoom(rid)
 	if m := readMsg(t, clientConn); m.Type != msgEnded {
@@ -79,7 +80,7 @@ func TestLateAgentJoinsWhisper(t *testing.T) {
 	serverConn, clientConn := net.Pipe()
 	t.Cleanup(func() { _ = clientConn.Close() })
 	s.mu.Lock()
-	s.conns[agent.ID()] = &conn{Conn: serverConn, pid: agent.ID()}
+	s.conns[agent.ID()] = &conn{Conn: agentsock.NewConn(serverConn), pid: agent.ID()}
 	s.mu.Unlock()
 
 	go s.syncSupervisors(rid)

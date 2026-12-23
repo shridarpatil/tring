@@ -385,16 +385,21 @@ return 0`, []string{key, zset}, owner, member, pruneMax).Int()
 }
 
 // SetAll stores every value in vals with the same ttl in one transaction, so
-// keys that belong together appear and expire together. Best-effort like Set.
-func (c *Cache) SetAll(ctx context.Context, vals map[string][]byte, ttl time.Duration) {
-	if c == nil || len(vals) == 0 {
-		return
+// keys that belong together appear and expire together. Best-effort like Set:
+// the error is for a caller that logs it.
+func (c *Cache) SetAll(ctx context.Context, vals map[string][]byte, ttl time.Duration) error {
+	if c == nil {
+		return errors.New("cache: redis not configured")
+	}
+	if len(vals) == 0 {
+		return nil
 	}
 	pipe := c.rdb.TxPipeline()
 	for k, v := range vals {
 		pipe.Set(ctx, k, v, ttl)
 	}
-	_, _ = pipe.Exec(ctx)
+	_, err := pipe.Exec(ctx)
+	return err
 }
 
 // CompareDeleteWith deletes key only while it holds owner and, in the same
@@ -435,6 +440,34 @@ for i = 1, #ARGV, 2 do
 end
 return redis.call('DEL', KEYS[1])`, []string{key}, args...).Int()
 	return n == 1, err
+}
+
+// CompareJSONFlag sets the boolean field flag to true in each of keys whose
+// value is a JSON object with the string field match equal to want, keeping
+// the key's expiry, in one script. A missing key, one that does not match and
+// one without an expiry are left alone.
+func (c *Cache) CompareJSONFlag(ctx context.Context, keys []string, match, want, flag string) error {
+	if c == nil {
+		return errors.New("cache: redis not configured")
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	return c.rdb.Eval(ctx, `
+for i = 1, #KEYS do
+  local raw = redis.call('GET', KEYS[i])
+  if raw then
+    local ok, v = pcall(cjson.decode, raw)
+    if ok and type(v) == 'table' and v[ARGV[1]] == ARGV[2] then
+      v[ARGV[3]] = true
+      local ttl = redis.call('PTTL', KEYS[i])
+      if ttl > 0 then
+        redis.call('SET', KEYS[i], cjson.encode(v), 'PX', ttl)
+      end
+    end
+  end
+end
+return 0`, keys, match, want, flag).Err()
 }
 
 // Close releases the Redis connection pool. Safe on a nil cache.

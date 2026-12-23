@@ -687,6 +687,68 @@ func TestAgentLookupThroughCache(t *testing.T) {
 	}
 }
 
+// RecheckAgentID reads the database past a stale cache entry and corrects
+// it: refilled for a renamed user's SIP username now naming someone else,
+// dropped once the user is gone, so the cached AgentID agrees from then on.
+func TestRecheckAgentIDCorrectsCache(t *testing.T) {
+	fx := dbtest.Setup(t)
+	addr := os.Getenv("TRING_TEST_REDIS")
+	if addr == "" {
+		addr = "127.0.0.1:6379"
+	}
+	c, err := cache.New(addr, os.Getenv("TRING_TEST_REDIS_PASSWORD"))
+	if err != nil || c == nil {
+		t.Skipf("redis not reachable at %s: %v", addr, err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	ctx := context.Background()
+	key := callcdr.AgentCacheKey(fx.TenantID, "dave")
+	_ = c.Delete(ctx, key)
+	var first uuid.UUID
+	if err := fx.DB.Pool.QueryRow(ctx,
+		`INSERT INTO users (tenant_id, sip_username, display_name) VALUES ($1,'dave','Dave') RETURNING id`,
+		fx.TenantID).Scan(&first); err != nil {
+		t.Fatalf("seed agent: %v", err)
+	}
+	a := callcdr.NewAgents(fx.DB, c)
+	if id, err := a.AgentID(ctx, fx.TenantID, "dave"); err != nil || id != first {
+		t.Fatalf("warm lookup = %v, %v; want %v", id, err, first)
+	}
+
+	// The SIP username moves to another user behind the cache's back.
+	if _, err := fx.DB.Pool.Exec(ctx, `UPDATE users SET sip_username = 'dave-old' WHERE id = $1`, first); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	var second uuid.UUID
+	if err := fx.DB.Pool.QueryRow(ctx,
+		`INSERT INTO users (tenant_id, sip_username) VALUES ($1,'dave') RETURNING id`, fx.TenantID).Scan(&second); err != nil {
+		t.Fatalf("seed second agent: %v", err)
+	}
+	if id, _ := a.AgentID(ctx, fx.TenantID, "dave"); id != first {
+		t.Fatalf("cached lookup = %v, want the stale %v", id, first)
+	}
+	if id, err := a.RecheckAgentID(ctx, fx.TenantID, "dave"); err != nil || id != second {
+		t.Fatalf("recheck = %v, %v; want %v", id, err, second)
+	}
+	if id, _ := a.AgentID(ctx, fx.TenantID, "dave"); id != second {
+		t.Fatalf("cached lookup after the recheck = %v, want %v", id, second)
+	}
+
+	// The user is deleted behind the cache's back.
+	if _, err := fx.DB.Pool.Exec(ctx, `DELETE FROM users WHERE id = $1`, second); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if id, err := a.RecheckAgentID(ctx, fx.TenantID, "dave"); err != nil || id != uuid.Nil {
+		t.Fatalf("recheck = %v, %v; want no user", id, err)
+	}
+	if _, ok := c.Get(ctx, key); ok {
+		t.Fatal("cache entry left after the recheck found no user")
+	}
+	if id, err := a.AgentID(ctx, fx.TenantID, "dave"); err != nil || id != uuid.Nil {
+		t.Fatalf("lookup after the recheck = %v, %v; want no user", id, err)
+	}
+}
+
 // TestRingStartStampsCallTeam: a team ring window attributes the call to that
 // team (calls.team), even with the events sink off, and the last team wins.
 // The write is asynchronous, so the test polls for it.

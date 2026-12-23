@@ -34,7 +34,10 @@ type deps struct {
 	rdb           *redis.Client     // the inbound queue and gateway heartbeat; nil when cache is
 	pub           *events.Publisher // nil when Redis is unreachable
 	// local is the in-process bus a process running the gateway uses for
-	// agent messages when it has no Redis publisher (agentBus); nil otherwise.
+	// agent messages when it has no Redis publisher (agentBus): the gateway
+	// role rings on it and the api role beside it, which holds the agents'
+	// presence sockets, delivers from it. nil otherwise (an api alone without
+	// Redis holds no presence sockets).
 	local *events.Local
 	// presence is the process's one agent presence store: the gateway role
 	// writes the facts, the api role reads them.
@@ -106,8 +109,9 @@ func newDeps(k *koanf.Koanf, o options) (*deps, error) {
 		logger.Warn("redis unavailable, event publishing disabled", "err", err)
 	}
 	// Without Redis, rings and their cancels still travel the same path: an
-	// in-process bus the gateway both publishes on and subscribes to. Only
-	// the gateway role uses it; the api needs no agent messages yet.
+	// in-process bus between the gateway role and the api role holding the
+	// agents' presence sockets in the same process. The api publishes on it
+	// too (agent.kick, agent.status).
 	if d.pub == nil && !o.apiOnly {
 		d.local = events.NewLocal()
 	}
@@ -116,8 +120,8 @@ func newDeps(k *koanf.Koanf, o options) (*deps, error) {
 }
 
 // agentBus is where the gateway publishes messages for agents' presence
-// sockets: the Redis publisher (the gateway's Hub subscribes), or, without
-// one, the in-process bus.
+// sockets, and the api its events: the Redis publisher (the gateway's Hub
+// subscribes), or, without one, the in-process bus.
 func (d *deps) agentBus() events.Sink {
 	if d.local != nil {
 		return d.local

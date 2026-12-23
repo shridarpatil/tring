@@ -45,13 +45,17 @@ type backend interface {
 	// write can land in the middle of. It prunes zset at or below pruneMax.
 	compareDeleteAndZRem(ctx context.Context, key, owner, zset, member string, pruneMax int64) (bool, error)
 	// setAll sets every key in vals with ttl as one write.
-	setAll(ctx context.Context, vals map[string][]byte, ttl time.Duration)
+	setAll(ctx context.Context, vals map[string][]byte, ttl time.Duration) error
 	// compareDeleteWith is compareDelete of key plus, as one write, the
 	// unconditional delete of every key in also.
 	compareDeleteWith(ctx context.Context, key, owner string, also ...string) (bool, error)
 	// compareJSONDelete deletes key only while it holds a JSON object whose
 	// string fields named in want equal those values.
 	compareJSONDelete(ctx context.Context, key string, want map[string]string) (bool, error)
+	// compareJSONFlag sets the boolean field flag in each of keys that holds
+	// a JSON object whose string field match equals want, keeping its
+	// expiry, as one write.
+	compareJSONFlag(ctx context.Context, keys []string, match, want, flag string) error
 }
 
 // cacheBackend is the Redis backend, over internal/cache.
@@ -110,8 +114,8 @@ func (b cacheBackend) compareDeleteAndZRem(ctx context.Context, key, owner, zset
 	return b.c.CompareDeleteAndZRem(ctx, key, owner, zset, member, pruneMax)
 }
 
-func (b cacheBackend) setAll(ctx context.Context, vals map[string][]byte, ttl time.Duration) {
-	b.c.SetAll(ctx, vals, ttl)
+func (b cacheBackend) setAll(ctx context.Context, vals map[string][]byte, ttl time.Duration) error {
+	return b.c.SetAll(ctx, vals, ttl)
 }
 
 func (b cacheBackend) compareDeleteWith(ctx context.Context, key, owner string, also ...string) (bool, error) {
@@ -120,6 +124,10 @@ func (b cacheBackend) compareDeleteWith(ctx context.Context, key, owner string, 
 
 func (b cacheBackend) compareJSONDelete(ctx context.Context, key string, want map[string]string) (bool, error) {
 	return b.c.CompareJSONDelete(ctx, key, want)
+}
+
+func (b cacheBackend) compareJSONFlag(ctx context.Context, keys []string, match, want, flag string) error {
+	return b.c.CompareJSONFlag(ctx, keys, match, want, flag)
 }
 
 // memSweepEvery bounds how often a write scans the whole in-process store for
@@ -369,7 +377,7 @@ func (m *memBackend) compareDeleteAndZRem(_ context.Context, key, owner, zset, m
 	return true, nil
 }
 
-func (m *memBackend) setAll(_ context.Context, vals map[string][]byte, ttl time.Duration) {
+func (m *memBackend) setAll(_ context.Context, vals map[string][]byte, ttl time.Duration) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := m.now()
@@ -377,6 +385,7 @@ func (m *memBackend) setAll(_ context.Context, vals map[string][]byte, ttl time.
 		m.kv[k] = memVal{val: bytes.Clone(v), exp: expiry(now, ttl)}
 	}
 	m.wrote(now)
+	return nil
 }
 
 func (m *memBackend) compareDeleteWith(_ context.Context, key, owner string, also ...string) (bool, error) {
@@ -411,6 +420,34 @@ func (m *memBackend) compareJSONDelete(_ context.Context, key string, want map[s
 	}
 	delete(m.kv, key)
 	return true, nil
+}
+
+func (m *memBackend) compareJSONFlag(_ context.Context, keys []string, match, want, flag string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.now()
+	for _, k := range keys {
+		v, ok := m.liveVal(k, now)
+		if !ok || v.exp.IsZero() {
+			continue
+		}
+		var obj map[string]json.RawMessage
+		if json.Unmarshal(v.val, &obj) != nil {
+			continue
+		}
+		var got string
+		if json.Unmarshal(obj[match], &got) != nil || got != want {
+			continue
+		}
+		obj[flag] = json.RawMessage("true")
+		raw, err := json.Marshal(obj)
+		if err != nil {
+			continue
+		}
+		v.val = raw
+		m.kv[k] = v
+	}
+	return nil
 }
 
 func (z *memZSet) prune(max int64) {

@@ -2,7 +2,9 @@ package callcdr_test
 
 import (
 	"context"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -62,7 +64,7 @@ func TestTimeoutWrapUpOnce(t *testing.T) {
 	seedAgent(t, fx, "alice")
 	l := callcdr.New(fx.DB, nil, t.TempDir(), nil, nil)
 	id := endedCall(t, fx, l, "once")
-	if err := l.BeginWrapUp(ctx, fx.TenantID, id, "alice", true, "sales"); err != nil {
+	if err := l.BeginWrapUp(ctx, fx.TenantID, id, "alice", true, "sales", time.Now().Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	var team *string
@@ -87,7 +89,7 @@ func TestWrapUpTimeoutLosesToSave(t *testing.T) {
 	spy := &hookSpy{}
 	l := callcdr.New(fx.DB, nil, t.TempDir(), nil, nil).WithWebhooks(spy)
 	id := endedCall(t, fx, l, "loses")
-	if err := l.BeginWrapUp(ctx, fx.TenantID, id, "alice", false, ""); err != nil {
+	if err := l.BeginWrapUp(ctx, fx.TenantID, id, "alice", false, "", time.Now().Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := fx.DB.Pool.Exec(ctx, `UPDATE calls SET wrap_up_webhook_id = $2 WHERE id = $1`, id, uuid.New()); err != nil {
@@ -122,7 +124,7 @@ func TestTimeoutWrapUpSendsWebhook(t *testing.T) {
 	l.WrapUpWebhook(roomID, hookID) // live call: stored on the row
 	l.Ended(roomID, "caller_hangup")
 	spy.got, spy.ids, spy.call = nil, nil, nil // drop any call.ended
-	if err := l.BeginWrapUp(ctx, fx.TenantID, id, "alice", false, ""); err != nil {
+	if err := l.BeginWrapUp(ctx, fx.TenantID, id, "alice", false, "", time.Now().Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	if won, err := l.TimeoutWrapUp(ctx, fx.TenantID, id); err != nil || !won {
@@ -134,5 +136,29 @@ func TestTimeoutWrapUpSendsWebhook(t *testing.T) {
 	c := spy.call[0]
 	if c.WrapUpEnd == nil || *c.WrapUpEnd != "timeout" || c.ID != id {
 		t.Fatalf("payload call = %+v, want wrap_up_end timeout", c)
+	}
+}
+
+// BeginWrapUp stores the deadline the api's sweep closes the row at, and
+// begins nothing on a row already wrapped up: no sweep would ever end it.
+func TestBeginWrapUpStoresDeadlineAndSkipsClosedRow(t *testing.T) {
+	fx := dbtest.Setup(t)
+	ctx := context.Background()
+	seedAgent(t, fx, "alice")
+	l := callcdr.New(fx.DB, nil, t.TempDir(), nil, nil)
+	id := endedCall(t, fx, l, "deadline")
+	endsAt := time.Now().Add(42 * time.Second).Truncate(time.Microsecond)
+	if err := l.BeginWrapUp(ctx, fx.TenantID, id, "alice", false, "", endsAt); err != nil {
+		t.Fatal(err)
+	}
+	var got time.Time
+	if err := fx.DB.Pool.QueryRow(ctx, `SELECT wrap_up_ends_at FROM calls WHERE id = $1`, id).Scan(&got); err != nil || !got.Equal(endsAt) {
+		t.Fatalf("wrap_up_ends_at = %v (%v), want %v", got, err, endsAt)
+	}
+	if won, err := l.TimeoutWrapUp(ctx, fx.TenantID, id); err != nil || !won {
+		t.Fatalf("timeout = %v, %v", won, err)
+	}
+	if err := l.BeginWrapUp(ctx, fx.TenantID, id, "alice", false, "", endsAt); !errors.Is(err, callcdr.ErrWrapUpClosed) {
+		t.Fatalf("begin on a closed row = %v, want ErrWrapUpClosed", err)
 	}
 }

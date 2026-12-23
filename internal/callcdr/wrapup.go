@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/shridarpatil/tring/internal/webhook"
+	"github.com/shridarpatil/tring/internal/wrapup"
 )
 
 // WrapUpWebhook sets the webhook sent call.wrapped_up once roomID's call wraps
@@ -43,21 +44,35 @@ func (l *Log) WrapUpSettings(ctx context.Context, tenant uuid.UUID, team string)
 	return seconds, requireDisposition, err
 }
 
+// ErrWrapUpClosed is BeginWrapUp's answer for a call row that is already
+// wrapped up (or gone): no wrap-up was begun. It is wrapup.ErrRowClosed, so a
+// gateway can tell it from a failed write without importing this package.
+var ErrWrapUpClosed = wrapup.ErrRowClosed
+
 // BeginWrapUp records which agent is wrapping up callID, whether a
-// disposition is mandatory (as the settings stood when wrap-up began), and the
-// team whose ring reached the agent ("" = none).
-func (l *Log) BeginWrapUp(ctx context.Context, tenant, callID uuid.UUID, agentSIP string, requireDisposition bool, team string) error {
+// disposition is mandatory (as the settings stood when wrap-up began), the
+// team whose ring reached the agent ("" = none), and the deadline the api's
+// sweep closes it at if nothing ends it first. ErrWrapUpClosed when the row
+// is already wrapped up.
+func (l *Log) BeginWrapUp(ctx context.Context, tenant, callID uuid.UUID, agentSIP string, requireDisposition bool, team string, endsAt time.Time) error {
 	agentID, _, err := l.agentBySIP(ctx, tenant, agentSIP)
 	if err != nil {
 		return err
 	}
-	_, err = l.db.Pool.Exec(ctx, l.q.BeginCallWrapUp, tenant, callID, agentID, requireDisposition, team)
-	return err
+	tag, err := l.db.Pool.Exec(ctx, l.q.BeginCallWrapUp, tenant, callID, agentID, requireDisposition, team, endsAt)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrWrapUpClosed
+	}
+	return nil
 }
 
-// TimeoutWrapUp closes callID's wrap-up as timed out. won is false when the
-// agent's save got there first (the row was already closed); only the winner
-// sends call.wrapped_up, so the event fires once.
+// TimeoutWrapUp closes callID's wrap-up as timed out ahead of its deadline
+// (the agent placed a new call). won is false when the row was already
+// closed (a save or the sweep got there first); only the winner sends
+// call.wrapped_up, so the event fires once.
 func (l *Log) TimeoutWrapUp(ctx context.Context, tenant, callID uuid.UUID) (won bool, err error) {
 	var hook *uuid.UUID
 	if err := l.db.Pool.QueryRow(ctx, l.q.TimeoutCallWrapUp, tenant, callID).Scan(&hook); err != nil {

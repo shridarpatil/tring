@@ -32,6 +32,7 @@ import (
 	"github.com/shridarpatil/tring/internal/tts"
 	"github.com/shridarpatil/tring/internal/webui"
 	"github.com/shridarpatil/tring/internal/widget"
+	"github.com/shridarpatil/tring/internal/wrapup"
 )
 
 // Config bundles the dependencies an api.Server needs at construction time.
@@ -61,10 +62,12 @@ type Config struct {
 
 	// GatewayPublicURL is the browser-reachable base URL of /rtc, returned to
 	// visitors in a guest mint response (ADR-001 M5). The api serves /rtc
-	// itself (RTC) and relays it to the gateways.
+	// itself (RTC): agents' presence sockets stay here, call sockets are
+	// relayed to the gateways.
 	GatewayPublicURL string
-	// RTC serves /rtc: the relay to the gateway holding the socket's room
-	// (internal/rtcrelay). nil = /rtc is not served here (404).
+	// RTC serves /rtc (internal/rtcrelay): a register to this process's
+	// agent presence-socket holder, anything else to the gateway holding the
+	// socket's room. nil = /rtc is not served here (404).
 	RTC http.Handler
 	// GatewayControlURL is where the API reaches the gateway's loopback control
 	// listener (two-number connect, POST /v1/calls/connect).
@@ -97,13 +100,21 @@ type Config struct {
 
 	// Hub fans gateway events to connected SSE dashboards (nil = live streaming
 	// off; the snapshot still serves). Events publishes api-originated events
-	// (agent.status) onto the same bus.
+	// (agent.status, agent.kick) onto the same bus: the Redis publisher, or,
+	// in one process without Redis, the gateway's in-process bus. nil → not
+	// published.
 	Hub    *events.Hub
-	Events *events.Publisher
+	Events events.Sink
 
 	// Webhooks delivers the call.wrapped_up webhook when an agent saves or a CRM
-	// patches a wrap-up (nil = off). *webhook.Notifier implements it.
+	// patches a wrap-up, or the sweep times one out (nil = off).
+	// *webhook.Notifier implements it.
 	Webhooks Webhooks
+
+	// WrapUps ends an agent's wrap-up once the api closed its row, on a save
+	// and in the sweep (StartWrapUpSweeper). nil: the row is closed and
+	// nothing else is done (the wrap-up fact lapses by its TTL).
+	WrapUps *wrapup.Ender
 
 	// Logger is the structured logger; nil falls back to slog.Default().
 	Logger *slog.Logger
@@ -195,7 +206,7 @@ type Server struct {
 	belowMin belowMinTracker
 
 	hub    *events.Hub
-	events *events.Publisher
+	events events.Sink
 
 	// trustedProxies are the CIDRs whose X-Forwarded-For entries we believe.
 	// Empty = trust none. See realIP.
@@ -220,6 +231,7 @@ type Server struct {
 
 	secrets *secretbox.Box // nil = plaintext mode (no TRING_SECRETS_KEY)
 	hooks   Webhooks       // nil = webhooks off
+	wrapUps *wrapup.Ender  // nil = wrap-ups end with their rows only
 
 	version string
 
@@ -238,6 +250,9 @@ type iceServer struct {
 func NewServer(cfg Config) *Server {
 	if cfg.CampaignLimits.Concurrent == 0 {
 		cfg.CampaignLimits = campaign.DefaultLimits()
+	}
+	if cfg.Events == nil {
+		cfg.Events = (*events.Publisher)(nil) // publishes nothing
 	}
 	logger := cfg.Logger
 	if logger == nil {
@@ -288,6 +303,7 @@ func NewServer(cfg Config) *Server {
 		dial:              cfg.Dial,
 		secrets:           cfg.Secrets,
 		hooks:             cfg.Webhooks,
+		wrapUps:           cfg.WrapUps,
 		version:           cfg.Version,
 		log:               logger,
 	}

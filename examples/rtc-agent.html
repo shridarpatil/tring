@@ -24,10 +24,13 @@ flow whose Transfer node targets this agent (by <b>agent_sip</b> = your name, or
 team you're in). You'll be rung; Accept to join the caller. Requires the gateway
 with <code>TRING_RTC_DEV_TOKENS=true</code>. The page fetches
 <code>/rtc/dev-token</code> from the gateway port (8087); it is not served on the
-api's port.</small></p>
+api's port. The presence socket (<code>register</code>) goes to the api's
+<code>/rtc</code> (8085): a gateway refuses it.</small></p>
 
-<label>Gateway base URL</label>
+<label>Gateway base URL (dev token, call socket)</label>
 <input id="base" value="http://localhost:8087" />
+<label>API base URL (presence socket)</label>
+<input id="apiBase" value="http://localhost:8085" />
 <label>Your agent name (sip)</label>
 <input id="name" value="agent" />
 
@@ -63,13 +66,14 @@ async function devToken(base, name) {
   return (await r.json()).token;
 }
 const wsBase = () => $("base").value.replace(/\/$/, "").replace(/^http/, "ws");
+const apiWsBase = () => $("apiBase").value.replace(/\/$/, "").replace(/^http/, "ws");
 
 async function goOnline() {
   $("online").disabled = true;
   try { token = await devToken($("base").value, $("name").value); }
   catch (e) { setStatus(e.message); $("online").disabled = false; return; }
 
-  presenceWS = new WebSocket(`${wsBase()}/rtc?token=${encodeURIComponent(token)}`);
+  presenceWS = new WebSocket(`${apiWsBase()}/rtc?token=${encodeURIComponent(token)}`);
   presenceWS.onopen = () => presenceWS.send(JSON.stringify({ type: "register" }));
   presenceWS.onmessage = (ev) => {
     const m = JSON.parse(ev.data);

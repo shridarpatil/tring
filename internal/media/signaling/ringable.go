@@ -3,8 +3,6 @@ package signaling
 import (
 	"context"
 	"time"
-
-	"github.com/google/uuid"
 )
 
 // factReader is the presence reads a ring decision makes (*presence.Store).
@@ -13,6 +11,7 @@ type factReader interface {
 	CachedAvailabilityMany(ctx context.Context, tenant string, sips []string) (available, known map[string]bool, ok bool)
 	OnlineAgents(ctx context.Context, tenant string) ([]string, bool)
 	IsOnline(ctx context.Context, tenant, sip string) bool
+	WrapUpCall(ctx context.Context, tenant, sip string) (callID string, known bool)
 }
 
 // presenceReads returns where ring decisions read the presence facts.
@@ -108,12 +107,13 @@ func (s *Server) agentOnline(ctx context.Context, tenant, sip string) bool {
 	return s.presenceReads().IsOnline(ctx, tenant, sip)
 }
 
-// busyHereLocked reports whether this gateway itself has the agent busy: a
-// call leg or a wrap-up it runs. Rings check it on top of the shared facts, so
-// a fact write that failed (heals within a refresh) can't let a ring reach an
-// agent this gateway knows is busy. The caller holds s.mu.
+// busyHereLocked reports whether this gateway itself holds a call leg for the
+// agent. Rings check it on top of the shared facts, so an on-call write that
+// failed (heals within a refresh) can't let a ring reach an agent this
+// gateway knows is on a call. A wrap-up is only in the shared facts (every
+// caller's ringable / factsFree read covers it). The caller holds s.mu.
 func (s *Server) busyHereLocked(tenant, sip string) bool {
-	return s.legCountLocked(tenant, sip) > 0 || s.wrapUps[tenant+"|"+sip] != nil
+	return s.legCountLocked(tenant, sip) > 0
 }
 
 // factsFree reports whether the facts alone (online, not on a call, not in
@@ -128,38 +128,26 @@ func (s *Server) factsFree(ctx context.Context, tenant, sip string) bool {
 
 // lookupAvailability reads an agent's available_for_calls through the Redis
 // cache (the API rewrites it on update), falling back to the database and
-// filling the cache. ok=false when it can't be known in ctx's time.
+// filling the cache (presence.LookupAvailability). ok=false when it can't be
+// known in ctx's time.
 func (s *Server) lookupAvailability(ctx context.Context, tenant, sip string) (available, ok bool) {
-	if available, ok := s.cfg.Presence.CachedAvailability(ctx, tenant, sip); ok {
-		return available, true
+	available, ok, err := s.cfg.Presence.LookupAvailability(ctx, s.cfg.Availability, tenant, sip)
+	if err != nil {
+		s.log.Warn("agent availability lookup failed", "tenant", tenant, "sip", sip, "err", err)
 	}
-	return s.dbAvailability(ctx, tenant, sip)
+	return available, ok
 }
 
 // dbAvailability reads available_for_calls from the database, for an agent
-// whose flag is known not to be cached, and fills the cache. ok=false when it
-// can't be known in ctx's time — including on a gateway with no database (no
-// Availability resolver): a missing flag is never taken as available, or an
-// Away agent would be rung once their cached flag expired.
+// whose flag is known not to be cached, and fills the cache
+// (presence.DBAvailability). ok=false when it can't be known in ctx's time,
+// including on a gateway with no database to look in.
 func (s *Server) dbAvailability(ctx context.Context, tenant, sip string) (available, ok bool) {
-	if s.cfg.Availability == nil {
-		return false, false
-	}
-	tid, err := uuid.Parse(tenant)
-	if err != nil {
-		return false, false
-	}
-	available, err = s.cfg.Availability.AgentAvailable(ctx, tid, sip)
+	available, ok, err := s.cfg.Presence.DBAvailability(ctx, s.cfg.Availability, tenant, sip)
 	if err != nil {
 		s.log.Warn("agent availability lookup failed", "tenant", tenant, "sip", sip, "err", err)
-		return false, false
 	}
-	// A fresh deadline: an answer that came late in ctx's budget must still be
-	// cached, or the next ring queries the database again.
-	fctx, cancel := context.WithTimeout(context.Background(), ringReadTimeout)
-	defer cancel()
-	s.cfg.Presence.FillAvailability(fctx, tenant, sip, available)
-	return available, true
+	return available, ok
 }
 
 // awayFlag reports whether the backend has the agent Away, read like a ring

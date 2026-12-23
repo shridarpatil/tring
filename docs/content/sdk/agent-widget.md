@@ -64,7 +64,7 @@ The widget fetches with `credentials: "same-origin"`, so it sends cookies only i
 
 ## Taking calls
 
-1. When the agent's page loads, the widget fetches a token, connects to the gateway, and shows **Online**. It also checks microphone permission, then immediately stops that temporary stream. The microphone stays off while idle or ringing and is captured when the agent accepts a call (including auto-answer). It is released on hangup or failed call setup. If the agent denies permission or it is no longer granted, the browser may prompt again when they accept.
+1. When the agent's page loads, the widget fetches a token, connects to your Tring api, and shows **Online**. It also checks microphone permission, then immediately stops that temporary stream. The microphone stays off while idle or ringing and is captured when the agent accepts a call (including auto-answer). It is released on hangup or failed call setup. If the agent denies permission or it is no longer granted, the browser may prompt again when they accept.
 2. When a call rings this agent, the panel slides in with the caller's label and **Accept** / **Decline**, and plays a ring tone.
    - **Accept** joins the call. The panel shows "Connecting…", then a timer once audio is flowing.
    - **Decline** rejects the call. Tring moves on to the next agent straight away instead of waiting for the ring timeout.
@@ -136,7 +136,7 @@ The panel's lists come from the agent's tenant: the shared dispositions and tags
 | `GET` | `/v1/sdk/wrap-up-options?call_id=…` | none | `200 {"dispositions": [{"id","name"}], "tags": [{"id","name"}]}`, the live labels allowed for that call's wrap-up team | `400` `call_id required`; `401`; `404` `call not found` (not this agent's wrap-up) |
 | `POST` | `/v1/sdk/calls/wrap-up` | `{"call_id": "…", "disposition_id": "…", "notes": "…", "tag_ids": ["…"]}` (`call_id` required) | `200` with the call object | `400` `call_id required`, `notes too long (max 2000 characters)`, `too many tags (max 10)`, `disposition required` (when the team requires it), `unknown or archived disposition or tag` (also for one not allowed for the call's wrap-up team); `401`; `404` `call not found` (not this agent's call); `409` `wrap-up already closed` |
 
-The save is accepted while the call's `wrapped_up_at` is still empty and the call ended less than an hour ago (or is still open). It is one-shot: once it succeeds or the timer closes the wrap-up, later saves get `409`. After a gateway restart the panel is gone, but the API save still works within that hour. Edit later with [`PATCH /v1/calls/{id}/wrap-up`](/tring/api-reference/dispositions-and-tags/#patch-v1callsidwrap-up) from your backend.
+The save is accepted while the call's `wrapped_up_at` is still empty and the call ended less than an hour ago (or is still open). It is one-shot: once it succeeds or the timer closes the wrap-up, later saves get `409`. The wrap-up keeps its deadline across a restart of the api or the gateway: after a gateway restart the panel stays up, and after an api restart it comes back when the widget reconnects. Edit later with [`PATCH /v1/calls/{id}/wrap-up`](/tring/api-reference/dispositions-and-tags/#patch-v1callsidwrap-up) from your backend.
 
 ## Placing outbound calls
 

@@ -24,11 +24,22 @@
 #
 # Ports default to the stock ones. On a box where they're taken:
 #   TRING_E2E_API_PORT (8085), TRING_E2E_REDIS_PORT (6379).
+# Without TRING_E2E_DSN the stack uses .env's TRING_DSN: it applies the
+# migrations to that database and creates the tests' tenants, calls and trunks
+# in it. On a developer machine that is their own dev database (the compose
+# Postgres, tring-db, that a local `make run` also uses). Set TRING_E2E_DSN to
+# point the api and the gateway at another database instead, so the tests'
+# data and migrations stay out of the developer's own.
 set -eu
 cd "$(dirname "$0")/.."
 
 API_PORT=${TRING_E2E_API_PORT:-8085}
 REDIS_PORT=${TRING_E2E_REDIS_PORT:-6379}
+# An environment line for the tring services' overrides (blank when unset).
+dsn_env=
+if [ -n "${TRING_E2E_DSN:-}" ]; then
+	dsn_env="      TRING_DSN: \"$TRING_E2E_DSN\""
+fi
 export TRING_TAG=${TRING_TAG:-e2e} # never clobber locally pulled :develop images
 
 if [ ! -f .env ]; then
@@ -81,11 +92,13 @@ if [ -n "${E2E_SPLIT:-}" ]; then
     environment:
       TRING_OUTBOUND_ALLOW_CIDRS: 127.0.0.0/8
       TRING_GATEWAY_PUBLIC_URL: http://127.0.0.1:$API_PORT
+$dsn_env
   tring-gateway:
     stop_grace_period: 40s
     environment:
       TRING_OUTBOUND_ALLOW_CIDRS: 127.0.0.0/8
       TRING_GATEWAY_DRAIN_SECONDS: "5"
+$dsn_env
     # No sounds folder shared with the api, as on a gateway box of its own:
     # an empty one, which the gateway fills from the database as it plays.
     volumes: !override
@@ -104,6 +117,7 @@ else
     stop_grace_period: 345s
     environment:
       TRING_GATEWAY_PUBLIC_URL: http://127.0.0.1:$API_PORT
+$dsn_env
 EOF
 fi
 compose="docker compose -f docker-compose.yml -f .e2e.compose.yml"

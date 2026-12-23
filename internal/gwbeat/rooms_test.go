@@ -190,40 +190,6 @@ func TestLocateSkipsGatewayWithoutAddress(t *testing.T) {
 	}
 }
 
-func TestPresenceLowestIDNotDraining(t *testing.T) {
-	rdb := testRedis(t)
-	a, b, c := gw(t, rdb, 0, false), gw(t, rdb, 0, false), gw(t, rdb, 0, true)
-	ids := []string{a.ID, b.ID, c.ID}
-	// The lowest ID overall is draining: it must lose to the lowest of the rest.
-	sort.Strings(ids)
-	byID := map[string]Info{a.ID: a, b.ID: b, c.ID: c}
-	want := ""
-	for _, id := range ids {
-		if !byID[id].Draining {
-			want = id
-			break
-		}
-	}
-	got, err := Presence(context.Background(), rdb)
-	if err != nil || got.ID != want {
-		t.Fatalf("Presence = %+v, %v; want %s", got, err, want)
-	}
-}
-
-func TestPresenceAllDraining(t *testing.T) {
-	rdb := testRedis(t)
-	a, b := gw(t, rdb, 0, true), gw(t, rdb, 0, true)
-	want := min(a.ID, b.ID)
-	got, err := Presence(context.Background(), rdb)
-	if err != nil || got.ID != want {
-		t.Fatalf("Presence = %+v, %v; want %s", got, err, want)
-	}
-	rdb.FlushDB(context.Background())
-	if _, err := Presence(context.Background(), rdb); !errors.Is(err, ErrNoGateway) {
-		t.Fatalf("empty: err = %v, want ErrNoGateway", err)
-	}
-}
-
 // A gateway older than this field announces no address: it decodes with an
 // empty RTC, and so is never relayed to.
 func TestInfoRoundTripsWithoutRTC(t *testing.T) {

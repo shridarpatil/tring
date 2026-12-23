@@ -93,8 +93,8 @@ Accept/Decline. See `examples/demo-portal/` for a runnable backend (`/agent/orig
 
 ### Connection lifecycle & page navigation ⚠️
 
-The agent's gateway connection (presence WebSocket + any active call's
-`RTCPeerConnection`) lives in the **page's JavaScript context**. That has a hard
+The agent's connection (the presence WebSocket, held by the Tring api, plus any
+active call's `RTCPeerConnection`) lives in the **page's JavaScript context**. That has a hard
 consequence integrators must design around:
 
 | Navigation | Connection | Active call |
@@ -109,7 +109,7 @@ automatically** (a brief offline blip; presence TTL is 30s), but **any call in
 progress drops**. A page *refresh* mid-call drops the call for the same reason.
 
 > The SDK auto-reconnects the presence socket across *transient* network drops
-> (Wi-Fi blips, gateway redeploys, token expiry) **within a live page** — keepalive
+> (Wi-Fi blips, api redeploys, token expiry) **within a live page** — keepalive
 > + backoff, re-minting the token each attempt. That does **not** cover page
 > navigation, which is a different JS context entirely.
 
@@ -232,7 +232,7 @@ and follow its README.
 
 ## Note: no browser WSS / cert dance
 
-Since the ADR-001 cutover the browser peers with the **media gateway** over raw WebRTC (HTTP signaling on `:8087`) — there's no SIP-over-WSS to FreeSWITCH and no self-signed `:7443` cert to pre-accept. For local dev on one machine, point everything at loopback (`TRING_INTERNAL_IP=127.0.0.1`); for production, put TLS in front of the gateway (`https://` + WSS on `:8087`) and set `TRING_GATEWAY_PUBLIC_URL`. See `docs/content/architecture/overview.md`.
+Since the ADR-001 cutover the browser peers with the **media gateway** over raw WebRTC — there's no SIP-over-WSS to FreeSWITCH and no self-signed `:7443` cert to pre-accept. Signaling is the `/rtc` WebSocket on the **api** (`:8085`): the api holds an agent's presence socket itself and relays each call socket to the gateway, whose own port (`:8087`) stays private. For local dev on one machine, point everything at loopback (`TRING_INTERNAL_IP=127.0.0.1`); for production, put TLS in front of the api (`https://` + WSS on `/rtc`) and set `TRING_GATEWAY_PUBLIC_URL` to the api's URL. See `docs/content/architecture/overview.md`.
 
 ## How it works — protocol reference (port the SDK to any platform)
 

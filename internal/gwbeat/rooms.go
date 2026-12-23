@@ -114,24 +114,3 @@ func Locate(ctx context.Context, rdb *redis.Client, room string) (Info, error) {
 	}
 	return *pick, nil
 }
-
-// Presence returns the gateway agent presence sockets are relayed to: the
-// lowest ID that is not draining, or the lowest ID if all are. Every tab of an
-// agent must land on one gateway, and the lowest ID is stable while the set of
-// gateways is.
-func Presence(ctx context.Context, rdb *redis.Client) (Info, error) {
-	live, err := Live(ctx, rdb)
-	if err != nil {
-		return Info{}, err
-	}
-	gws := addressed(live)
-	if len(gws) == 0 {
-		return Info{}, ErrNoGateway
-	}
-	for _, g := range gws {
-		if !g.Draining {
-			return g, nil
-		}
-	}
-	return gws[0], nil
-}

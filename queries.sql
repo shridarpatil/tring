@@ -1722,17 +1722,48 @@ ORDER BY n.name LIMIT 1;
 
 -- name: begin-call-wrap-up
 -- The gateway marks which agent is wrapping up, whether a disposition is
--- mandatory (as the settings stood when wrap-up began), and the team whose
--- ring reached the agent ($5, '' = none), which picks the allowed labels.
-UPDATE calls SET wrap_up_agent_id = $3, wrap_up_require = $4, wrap_up_team = NULLIF($5, '')
-WHERE id = $2 AND tenant_id = $1;
+-- mandatory (as the settings stood when wrap-up began), the team whose ring
+-- reached the agent ($5, '' = none), which picks the allowed labels, and the
+-- deadline ($6) the api's sweep closes it at (timeout-due-wrap-ups). A row
+-- already wrapped up is left alone (no row affected): nothing would end a
+-- wrap-up begun on it.
+UPDATE calls SET wrap_up_agent_id = $3, wrap_up_require = $4, wrap_up_team = NULLIF($5, ''),
+    wrap_up_ends_at = $6
+WHERE id = $2 AND tenant_id = $1 AND wrapped_up_at IS NULL;
 
 -- name: timeout-call-wrap-up
--- Closes an unsaved wrap-up when its timer runs out. RETURNING lets the caller
--- fire the wrap-up webhook only for the row it actually closed.
+-- Closes an unsaved wrap-up early as timed out: the agent placed a new call.
+-- RETURNING lets the caller fire the wrap-up webhook only for the row it
+-- actually closed. Only a row whose wrap-up was begun counts: the gateway
+-- also calls this when it cannot tell whether its begin write landed, and a
+-- call that never began a wrap-up must not be stamped as one that timed out.
 UPDATE calls SET wrapped_up_at = now(), wrap_up_end = 'timeout'
 WHERE id = $2 AND tenant_id = $1 AND wrapped_up_at IS NULL
+  AND wrap_up_agent_id IS NOT NULL
 RETURNING wrap_up_webhook_id;
+
+-- name: timeout-due-wrap-ups
+-- Cross-tenant on purpose (the api's wrap-up sweeper serves every tenant, like
+-- campaign-has-work): closes as timed out up to $2 open wrap-ups whose
+-- deadline is at or before $1, oldest first, and returns each with its
+-- tenant, so everything done for it afterwards is tenant-scoped. SKIP LOCKED
+-- lets api instances sweep at once without waiting on each other, and the
+-- UPDATE's own wrapped_up_at check keeps a row a save closed meanwhile: each
+-- row is closed, and returned, once. The agent's sip is '' when the agent was
+-- deleted since (wrap_up_agent_id SET NULL); the row closes all the same.
+WITH due AS (
+    SELECT tenant_id, id FROM calls
+    WHERE wrapped_up_at IS NULL AND wrap_up_ends_at IS NOT NULL AND wrap_up_ends_at <= $1
+    ORDER BY wrap_up_ends_at
+    LIMIT $2
+    FOR UPDATE SKIP LOCKED
+)
+UPDATE calls c SET wrapped_up_at = now(), wrap_up_end = 'timeout'
+FROM due
+WHERE c.tenant_id = due.tenant_id AND c.id = due.id AND c.wrapped_up_at IS NULL
+RETURNING c.tenant_id, c.id,
+    COALESCE((SELECT u.sip_username FROM users u WHERE u.tenant_id = c.tenant_id AND u.id = c.wrap_up_agent_id), ''),
+    c.wrap_up_webhook_id;
 
 -- name: save-call-wrap-up
 -- The wrapping agent's one-shot save. The window also admits a call with no

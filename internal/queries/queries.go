@@ -284,6 +284,7 @@ type Queries struct {
 	FirstUnknownTeam            string `query:"first-unknown-team"`
 	BeginCallWrapUp             string `query:"begin-call-wrap-up"`
 	TimeoutCallWrapUp           string `query:"timeout-call-wrap-up"`
+	TimeoutDueWrapUps           string `query:"timeout-due-wrap-ups"`
 	GetCallWrapUpState          string `query:"get-call-wrap-up-state"`
 	SaveCallWrapUp              string `query:"save-call-wrap-up"`
 	PatchCallWrapUp             string `query:"patch-call-wrap-up"`

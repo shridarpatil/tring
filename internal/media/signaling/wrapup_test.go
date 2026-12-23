@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/shridarpatil/tring/internal/media/sfu"
 	"github.com/shridarpatil/tring/internal/presence"
 	"github.com/shridarpatil/tring/internal/trunkselect"
+	"github.com/shridarpatil/tring/internal/wrapup"
 )
 
 // wrapCallLog is connectCallLog with a call row per room (CallID is Nil for a
@@ -29,19 +31,29 @@ type wrapCallLog struct {
 	secs       map[string]int // team → wrap-up seconds; "" is the tenant default
 	require    bool
 	rooms      map[string]uuid.UUID
-	teams      []string      // WrapUpSettings lookups, in order
-	begins     []uuid.UUID   // BeginWrapUp call ids
-	beginTeams []string      // BeginWrapUp teams, in order
-	timeouts   []uuid.UUID   // TimeoutWrapUp call ids
+	teams      []string    // WrapUpSettings lookups, in order
+	begins     []uuid.UUID // BeginWrapUp call ids
+	beginTeams []string    // BeginWrapUp teams, in order
+	beginEnds  []time.Time // BeginWrapUp deadlines, in order
+	timeouts   []uuid.UUID // TimeoutWrapUp call ids
+	closed     map[uuid.UUID]bool
 	gate       chan struct{} // when set, WrapUpSettings blocks until it is closed
 	// beginGate, when set, holds BeginWrapUp until it is closed; beginErr
-	// makes it fail.
+	// makes it fail. onBegin, when set, runs as BeginWrapUp is entered.
 	beginGate chan struct{}
 	beginErr  error
+	onBegin   func()
+	// afterBegin, when set, runs once BeginWrapUp has answered: what the
+	// api does right after the row was begun.
+	afterBegin func(callID uuid.UUID)
 }
 
+// errRowClosed is the fake's BeginWrapUp answer for a closed row, as
+// callcdr.ErrWrapUpClosed is the real one's.
+var errRowClosed = errors.New("call already wrapped up")
+
 func newWrapCallLog(secs map[string]int, require bool) *wrapCallLog {
-	return &wrapCallLog{connectCallLog: newConnectCallLog(), secs: secs, require: require, rooms: map[string]uuid.UUID{}}
+	return &wrapCallLog{connectCallLog: newConnectCallLog(), secs: secs, require: require, rooms: map[string]uuid.UUID{}, closed: map[uuid.UUID]bool{}}
 }
 
 // open gives roomID a call row, as Started does for a real call.
@@ -81,25 +93,40 @@ func (w *wrapCallLog) WrapUpSettings(_ context.Context, _ uuid.UUID, team string
 	return secs, w.require, nil
 }
 
-func (w *wrapCallLog) BeginWrapUp(_ context.Context, _, callID uuid.UUID, _ string, _ bool, team string) error {
+func (w *wrapCallLog) BeginWrapUp(_ context.Context, _, callID uuid.UUID, _ string, _ bool, team string, endsAt time.Time) error {
 	w.wmu.Lock()
-	gate := w.beginGate
+	gate, onBegin := w.beginGate, w.onBegin
 	w.wmu.Unlock()
+	if onBegin != nil {
+		onBegin()
+	}
 	if gate != nil {
 		<-gate
 	}
 	w.wmu.Lock()
-	defer w.wmu.Unlock()
 	w.begins = append(w.begins, callID)
 	w.beginTeams = append(w.beginTeams, team)
-	return w.beginErr
+	w.beginEnds = append(w.beginEnds, endsAt)
+	err := w.beginErr
+	if w.closed[callID] {
+		err = errRowClosed
+	}
+	after := w.afterBegin
+	w.wmu.Unlock()
+	if after != nil && err == nil {
+		after(callID)
+	}
+	return err
 }
 
+// TimeoutWrapUp closes the row, winning only if it was open.
 func (w *wrapCallLog) TimeoutWrapUp(_ context.Context, _, callID uuid.UUID) (bool, error) {
 	w.wmu.Lock()
 	defer w.wmu.Unlock()
 	w.timeouts = append(w.timeouts, callID)
-	return true, nil
+	won := !w.closed[callID]
+	w.closed[callID] = true
+	return won, nil
 }
 
 func (w *wrapCallLog) calls() (teams []string, begins, timeouts []uuid.UUID) {
@@ -131,8 +158,7 @@ func newWrapHarness(t *testing.T, wl *wrapCallLog, members map[string][]string, 
 		SFU: sf, Originator: h.o, Trunks: trunks, Calls: wl, JWTSecret: []byte(testControlSecret),
 		Presence: pstr, Events: sink, Teams: queueTeams{members: members}, Availability: fakeAvailability{true},
 	})
-	ts := httptest.NewServer(h.srv.Handler())
-	t.Cleanup(ts.Close)
+	ts := apiFront(t, h.srv)
 	h.url = strings.Replace(ts.URL, "http://", "ws://", 1)
 	wh := &wrapHarness{callHarness: h, wl: wl, pstr: pstr, sink: sink}
 	h.pres = wh.online("alice")
@@ -215,10 +241,19 @@ func noWrapUp(t *testing.T, c net.Conn, d time.Duration) {
 	}
 }
 
+// inWrapUp reports whether the shared facts have sip in a wrap-up: the only
+// place a wrap-up is kept.
 func inWrapUp(s *Server, tenant, sip string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.wrapUps[tenant+"|"+sip] != nil
+	_, ok := s.cfg.Presence.WrapUpFor(context.Background(), tenant, sip)
+	return ok
+}
+
+// apiEnd ends sip's wrap-up of callID the way the api does once it closed the
+// row (a save, or its sweep at the deadline): wrapup.Ender over the shared
+// store and bus. The gateway takes no part.
+func apiEnd(s *Server, tenant, sip string, callID uuid.UUID) {
+	e := &wrapup.Ender{Presence: s.cfg.Presence, Events: s.cfg.Events, Bus: s.cfg.Bus, Availability: s.cfg.Availability}
+	e.End(context.Background(), uuid.MustParse(tenant), sip, callID.String(), wrapup.Ending{Won: true})
 }
 
 func TestWrapUpStartsAfterAnsweredCall(t *testing.T) {
@@ -251,6 +286,14 @@ func TestWrapUpStartsAfterAnsweredCall(t *testing.T) {
 	}
 	if len(begins) != 1 || begins[0] != callID {
 		t.Fatalf("BeginWrapUp calls %v, want [%s]", begins, callID)
+	}
+	// The row carries the deadline the form shows (to the second), for the
+	// api's sweep.
+	wl.wmu.Lock()
+	rowEnds := wl.beginEnds[0]
+	wl.wmu.Unlock()
+	if rowEnds.UTC().Format(time.RFC3339) != m.EndsAt {
+		t.Fatalf("row deadline %v, form ends_at %s: want the same", rowEnds, m.EndsAt)
 	}
 }
 
@@ -358,32 +401,10 @@ func TestWrapUpWaitsForLastLeg(t *testing.T) {
 	h.waitStatus("alice", presence.StatusWrapUp)
 }
 
-func TestWrapUpTimerEnds(t *testing.T) {
-	wl := newWrapCallLog(map[string]int{"": 1}, false)
-	h := newWrapHarness(t, wl, map[string][]string{"sales": {"alice"}})
-	_, caller, callID := h.teamCall("sales")
-	h.answerAs("alice", h.pres)
-	caller.Leave()
-	m := h.readUntil(h.pres, msgWrapUp)
-	ends, _ := time.Parse(time.RFC3339, m.EndsAt)
-
-	if end := h.readUntil(h.pres, msgWrapUpEnd); end.CallID != callID.String() {
-		t.Fatalf("wrap-up-end %+v, want call_id %s", end, callID)
-	}
-	h.waitStatus("alice", presence.StatusOnline)
-	// ends_at is truncated to whole seconds, so the exact expiry is at or after it.
-	if freed, ok := h.pstr.FreedAt(context.Background(), h.tenant.String(), "alice"); !ok || freed.Before(ends) {
-		t.Fatalf("freed-at %v (ok=%v), want at wrap-up expiry %v", freed, ok, ends)
-	}
-	if _, _, timeouts := wl.calls(); len(timeouts) != 1 || timeouts[0] != callID {
-		t.Fatalf("TimeoutWrapUp calls %v, want [%s]", timeouts, callID)
-	}
-	if got := ringAllCandidates(t, h.srv, h.tenant.String()); len(got) != 1 {
-		t.Fatalf("ring candidates = %v, want alice back", got)
-	}
-}
-
-func TestWrapUpDoneControl(t *testing.T) {
+// The api ends a wrap-up the gateway started: its form closes, the agent is
+// online and ringable again, and the gateway closes no row of its own.
+func TestApiEndClosesFormAndFreesAgent(t *testing.T) {
+	t.Parallel()
 	wl := newWrapCallLog(map[string]int{"": 30}, false)
 	h := newWrapHarness(t, wl, map[string][]string{"sales": {"alice"}})
 	_, caller, callID := h.teamCall("sales")
@@ -391,35 +412,50 @@ func TestWrapUpDoneControl(t *testing.T) {
 	caller.Leave()
 	h.readUntil(h.pres, msgWrapUp)
 
-	ctl := h.srv.ControlHandler()
-	post := func(tn uuid.UUID, body string) int {
-		req := httptest.NewRequest(http.MethodPost, "/control/wrap-up-done", strings.NewReader(body))
-		req.Header.Set("Authorization", "Bearer "+controlToken(t, authtoken.AudControl, tn, time.Minute))
-		rec := httptest.NewRecorder()
-		ctl.ServeHTTP(rec, req)
-		return rec.Code
-	}
-	if code := post(h.tenant, `{"sip":"alice","call_id":"`+uuid.NewString()+`"}`); code != http.StatusNotFound {
-		t.Fatalf("wrong call: %d, want 404", code)
-	}
-	if code := post(uuid.New(), `{"sip":"alice","call_id":"`+callID.String()+`"}`); code != http.StatusNotFound {
-		t.Fatalf("other tenant: %d, want 404", code)
-	}
+	apiEnd(h.srv, h.tenant.String(), "alice", uuid.New()) // another call's: no effect
 	if got := h.status("alice"); got != presence.StatusWrapUp {
-		t.Fatalf("presence after a refused done = %q, want wrap_up", got)
+		t.Fatalf("presence after another call's end = %q, want wrap_up", got)
 	}
-	if code := post(h.tenant, `{"sip":"alice","call_id":"`+callID.String()+`"}`); code != http.StatusNoContent {
-		t.Fatalf("done: %d, want 204", code)
+	apiEnd(h.srv, h.tenant.String(), "alice", callID)
+	for {
+		if end := h.readUntil(h.pres, msgWrapUpEnd); end.CallID == callID.String() {
+			break
+		}
 	}
-	h.readUntil(h.pres, msgWrapUpEnd)
 	if got := h.status("alice"); got != presence.StatusOnline {
-		t.Fatalf("presence after done = %q, want online", got)
+		t.Fatalf("presence after the end = %q, want online", got)
+	}
+	if got := ringAllCandidates(t, h.srv, h.tenant.String()); len(got) != 1 {
+		t.Fatalf("ring candidates = %v, want alice back", got)
 	}
 	if _, _, timeouts := wl.calls(); len(timeouts) != 0 {
-		t.Fatalf("TimeoutWrapUp called %v for a saved wrap-up", timeouts)
+		t.Fatalf("the gateway closed rows %v, want none", timeouts)
 	}
-	if code := post(h.tenant, `{"sip":"alice","call_id":"`+callID.String()+`"}`); code != http.StatusNotFound {
-		t.Fatalf("second done: %d, want 404", code)
+}
+
+// A ring, and a transfer to the agent by name, skip an agent in wrap-up: the
+// shared fact says so, with nothing about it in the gateway's memory.
+func TestRingSkipsAgentInWrapUp(t *testing.T) {
+	t.Parallel()
+	wl := newWrapCallLog(map[string]int{"": 30}, false)
+	h := newWrapHarness(t, wl, map[string][]string{"sales": {"alice"}})
+	_, caller, _ := h.teamCall("sales")
+	h.answerAs("alice", h.pres)
+	caller.Leave()
+	h.readUntil(h.pres, msgWrapUp)
+
+	tenant := h.tenant.String()
+	if got := ringAllCandidates(t, h.srv, tenant); len(got) != 0 {
+		t.Fatalf("ring-all candidates = %v, want none during wrap-up", got)
+	}
+	cands, _, cleanup := h.srv.Prepare(context.Background(), tenant+"/probe", ivrdrive.Target{Team: "sales"}, false,
+		func(context.Context) []string { return []string{"alice"} }, "", "")
+	defer cleanup()
+	if got := cands(context.Background()); len(got) != 0 {
+		t.Fatalf("team ring candidates = %v, want none during wrap-up", got)
+	}
+	if h.srv.targetReachable(context.Background(), tenant, "alice", "") {
+		t.Fatal("transfer target alice reachable during wrap-up")
 	}
 }
 
@@ -446,9 +482,9 @@ func TestWrapUpResentOnReconnect(t *testing.T) {
 	}
 }
 
-// Placing a call ends the agent's wrap-up first (as a timeout), so they are
-// never in both states.
-func TestDialEndsWrapUp(t *testing.T) {
+// Placing a call ends the agent's wrap-up first (as a timeout, closing its
+// row), so they are never in both states.
+func TestDialDuringWrapUpEndsIt(t *testing.T) {
 	wl := newWrapCallLog(map[string]int{"": 30}, false)
 	h := newWrapHarness(t, wl, map[string][]string{"sales": {"alice"}}, connectLeg{err: errors.New("486 Busy")})
 	_, caller, callID := h.teamCall("sales")
@@ -520,12 +556,10 @@ func TestWrapUpEndWhileAwayPublishesOnline(t *testing.T) {
 	h.readUntil(h.pres, msgWrapUp)
 	// The api writes the cached flag (which rings and this read) before it pushes.
 	h.pstr.SetAvailability(context.Background(), h.tenant.String(), "alice", false)
-	go h.srv.PushAvailability(h.tenant.String(), "alice", false)
+	go agentsOf(h.srv).PushAvailability(h.tenant.String(), "alice", false)
 	h.readUntil(h.pres, msgAvailability)
 
-	if !h.srv.endWrapUp(h.tenant.String(), "alice", callID, false) {
-		t.Fatal("wrap-up did not end")
-	}
+	apiEnd(h.srv, h.tenant.String(), "alice", callID)
 	h.readUntil(h.pres, msgWrapUpEnd)
 	h.sink.mu.Lock()
 	n := len(h.sink.statuses)
@@ -543,8 +577,9 @@ func TestWrapUpEndWhileAwayPublishesOnline(t *testing.T) {
 }
 
 // A CRM click-to-call from an agent in wrap-up ends the wrap-up (as a
-// timeout) and places the call, instead of refusing them as busy.
-func TestClickToCallEndsWrapUp(t *testing.T) {
+// timeout, closing its row) and places the call, instead of refusing them as
+// busy.
+func TestClickToCallDuringWrapUpEndsIt(t *testing.T) {
 	wl := newWrapCallLog(map[string]int{"": 30}, false)
 	h := newWrapHarness(t, wl, map[string][]string{"sales": {"alice"}}, newConnectLeg("out-client"))
 	_, caller, callID := h.teamCall("sales")
@@ -705,5 +740,322 @@ func TestWrapUpBeginFailureSkipsWrapUp(t *testing.T) {
 	}
 	if got := ringAllCandidates(t, h.srv, h.tenant.String()); len(got) != 1 {
 		t.Fatalf("ring candidates = %v, want alice back", got)
+	}
+}
+
+// The dashboard hears wrap_up before the row is begun: until then nothing but
+// this gateway can end the wrap-up, so the online an api publishes when it
+// ends it (save or sweep) can never arrive first.
+func TestWrapUpShownOnDashboardBeforeRowBegun(t *testing.T) {
+	t.Parallel()
+	wl := newWrapCallLog(map[string]int{"": 30}, false)
+	h := newWrapHarness(t, wl, map[string][]string{"sales": {"alice"}})
+	var atBegin []string
+	wl.onBegin = func() {
+		h.sink.mu.Lock()
+		atBegin = append([]string(nil), h.sink.statuses...)
+		h.sink.mu.Unlock()
+	}
+	_, caller, _ := h.teamCall("sales")
+	h.answerAs("alice", h.pres)
+	caller.Leave()
+	h.readUntil(h.pres, msgWrapUp)
+	if n := len(atBegin); n == 0 || atBegin[n-1] != presence.StatusWrapUp {
+		t.Fatalf("dashboard statuses when the row was begun: %v, want wrap_up last", atBegin)
+	}
+}
+
+// An api ending the wrap-up right after its row is written (the sweep, its
+// deadline already past) wins over the form still to go out: the gateway
+// sends no form for a wrap-up whose fact is gone, and the agent is not put
+// back in wrap-up.
+func TestNoFormAfterApiEndedWrapUp(t *testing.T) {
+	t.Parallel()
+	wl := newWrapCallLog(map[string]int{"": 30}, false)
+	h := newWrapHarness(t, wl, nil)
+	gate := make(chan struct{})
+	wl.beginGate = gate
+	t.Cleanup(func() {
+		select {
+		case <-gate:
+		default:
+			close(gate)
+		}
+	})
+	tenant := h.tenant.String()
+	rid := room.RoomID(tenant + "/prev")
+	if _, err := h.srv.rooms.Join(rid, "caller"); err != nil {
+		t.Fatal(err)
+	}
+	p, err := h.srv.rooms.Join(rid, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	callID := wl.open(string(rid))
+	h.srv.holdAgentLeg(p, tenant, "alice", nil, "")
+	h.srv.markLegsConnected(rid)
+	p.Leave()
+	for deadline := time.Now().Add(2 * time.Second); !inWrapUp(h.srv, tenant, "alice"); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("wrap-up never started")
+		}
+	}
+
+	// The row is begun; at once the api closes it (its deadline passed) and
+	// ends the wrap-up, before the gateway checks the fact.
+	ended := make(chan struct{})
+	wl.wmu.Lock()
+	wl.afterBegin = func(id uuid.UUID) {
+		wl.wmu.Lock()
+		wl.closed[id] = true
+		wl.wmu.Unlock()
+		apiEnd(h.srv, tenant, "alice", id)
+		close(ended)
+	}
+	wl.wmu.Unlock()
+	close(gate)
+	<-ended
+	if end := h.readUntil(h.pres, msgWrapUpEnd); end.CallID != callID.String() {
+		t.Fatalf("wrap-up-end %+v, want call_id %s", end, callID)
+	}
+	// Finding the fact gone, the gateway tries the row (lost: the api closed
+	// it) and ends the wrap-up itself, sending a second wrap-up-end: no form
+	// may come before it.
+	for {
+		m := h.read(h.pres)
+		if m.Type == msgWrapUp {
+			t.Fatalf("got %+v, want no wrap-up", m)
+		}
+		if m.Type == msgWrapUpEnd {
+			break
+		}
+	}
+	if got := h.status("alice"); got != presence.StatusOnline {
+		t.Fatalf("presence = %q, want online", got)
+	}
+	if _, _, timeouts := wl.calls(); len(timeouts) != 1 || timeouts[0] != callID {
+		t.Fatalf("timeouts %v, want the row tried once", timeouts)
+	}
+	if st := lastStatus(h.sink); st != presence.StatusOnline {
+		t.Fatalf("last dashboard status %q, want online", st)
+	}
+}
+
+// wrapUpFactFault is a fact writer whose wrap-up write fails (err) or is
+// lost on the way (lost: it answers success and writes nothing).
+type wrapUpFactFault struct {
+	*presence.Store
+	err  error
+	lost bool
+}
+
+func (f *wrapUpFactFault) SetWrapUp(ctx context.Context, tenant, sip, callID string, endsAt time.Time, require bool, ttl time.Duration) error {
+	if f.err != nil || f.lost {
+		return f.err
+	}
+	return f.Store.SetWrapUp(ctx, tenant, sip, callID, endsAt, require, ttl)
+}
+
+// endedCall answers a team call as alice and ends it, returning its call id.
+func (h *wrapHarness) endedCall() uuid.UUID {
+	h.t.Helper()
+	_, caller, callID := h.teamCall("sales")
+	h.answerAs("alice", h.pres)
+	caller.Leave()
+	return callID
+}
+
+// A wrap-up fact write that fails means no wrap-up: no row is begun, no form
+// goes out, and the agent is back online and ringable.
+func TestFailedWrapUpFactBeginsNoRow(t *testing.T) {
+	t.Parallel()
+	wl := newWrapCallLog(map[string]int{"": 30}, false)
+	h := newWrapHarness(t, wl, map[string][]string{"sales": {"alice"}})
+	h.srv.facts = &wrapUpFactFault{Store: h.pstr, err: errors.New("redis: down")}
+	callID := h.endedCall()
+	if end := h.readUntil(h.pres, msgWrapUpEnd); end.CallID != callID.String() {
+		t.Fatalf("wrap-up-end %+v, want call_id %s", end, callID)
+	}
+	h.waitStatus("alice", presence.StatusOnline)
+	if _, begins, _ := wl.calls(); len(begins) != 0 {
+		t.Fatalf("rows begun %v, want none", begins)
+	}
+	if got := ringAllCandidates(t, h.srv, h.tenant.String()); len(got) != 1 {
+		t.Fatalf("ring candidates = %v, want alice", got)
+	}
+	if st := lastStatus(h.sink); st != presence.StatusOnline {
+		t.Fatalf("last dashboard status %q, want online", st)
+	}
+}
+
+// Path (c): the wrap-up fact write is lost (answered, not stored). The
+// gateway finds no fact once the row is begun, closes the row as timeout and
+// ends the wrap-up, so the dashboard's wrap_up does not stand with no form,
+// no fact and nobody to end it.
+func TestLostWrapUpFactEndsWrapUp(t *testing.T) {
+	t.Parallel()
+	wl := newWrapCallLog(map[string]int{"": 30}, false)
+	h := newWrapHarness(t, wl, map[string][]string{"sales": {"alice"}})
+	h.srv.facts = &wrapUpFactFault{Store: h.pstr, lost: true}
+	callID := h.endedCall()
+	for {
+		m := h.read(h.pres)
+		if m.Type == msgWrapUp {
+			t.Fatalf("got %+v, want no form", m)
+		}
+		if m.Type == msgWrapUpEnd {
+			break
+		}
+	}
+	if _, begins, timeouts := wl.calls(); len(begins) != 1 || len(timeouts) != 1 || timeouts[0] != callID {
+		t.Fatalf("begins %v timeouts %v, want the row begun and closed", begins, timeouts)
+	}
+	if st := lastStatus(h.sink); st != presence.StatusOnline {
+		t.Fatalf("last dashboard status %q, want online", st)
+	}
+	if got := ringAllCandidates(t, h.srv, h.tenant.String()); len(got) != 1 {
+		t.Fatalf("ring candidates = %v, want alice", got)
+	}
+}
+
+func lastStatus(c *captureSink) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.statuses) == 0 {
+		return ""
+	}
+	return c.statuses[len(c.statuses)-1]
+}
+
+// stalledWrapUpFacts is a fact writer whose wrap-up writes stall while down
+// is set: SetWrapUp lands but answers a timeout (its reply was lost), and
+// every ClearWrapUp fails, as a stalled Redis's do.
+type stalledWrapUpFacts struct {
+	*presence.Store
+	down atomic.Bool
+}
+
+func (f *stalledWrapUpFacts) SetWrapUp(ctx context.Context, tenant, sip, callID string, endsAt time.Time, require bool, ttl time.Duration) error {
+	err := f.Store.SetWrapUp(ctx, tenant, sip, callID, endsAt, require, ttl)
+	if f.down.Load() {
+		return context.DeadlineExceeded
+	}
+	return err
+}
+
+func (f *stalledWrapUpFacts) ClearWrapUp(ctx context.Context, tenant, sip, callID string) (bool, error) {
+	if f.down.Load() {
+		return false, context.DeadlineExceeded
+	}
+	return f.Store.ClearWrapUp(ctx, tenant, sip, callID)
+}
+
+func countStatus(c *captureSink, status string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := 0
+	for _, s := range c.statuses {
+		if s == status {
+			n++
+		}
+	}
+	return n
+}
+
+// wantFreedByRefresh checks that alice's wrap-up fact outlived the failed
+// clears with no online published, and that one presence refresh, the store
+// back, clears it and publishes her online exactly once.
+func (h *wrapHarness) wantFreedByRefresh(f *stalledWrapUpFacts) {
+	h.t.Helper()
+	tenant := h.tenant.String()
+	if !inWrapUp(h.srv, tenant, "alice") {
+		h.t.Fatal("wrap-up fact gone, want it left by the failed clears")
+	}
+	onlines := countStatus(h.sink, presence.StatusOnline)
+	if got := ringAllCandidates(h.t, h.srv, tenant); len(got) != 0 {
+		h.t.Fatalf("ring candidates = %v, want none while the fact stands", got)
+	}
+	f.down.Store(false)
+	h.srv.refreshFacts()
+	if inWrapUp(h.srv, tenant, "alice") {
+		h.t.Fatal("wrap-up fact still there after a refresh with the store back")
+	}
+	if got := countStatus(h.sink, presence.StatusOnline) - onlines; got != 1 {
+		h.t.Fatalf("%d online published by the refresh, want 1", got)
+	}
+	if st := lastStatus(h.sink); st != presence.StatusOnline {
+		h.t.Fatalf("last dashboard status %q, want online", st)
+	}
+	if got := ringAllCandidates(h.t, h.srv, tenant); len(got) != 1 {
+		h.t.Fatalf("ring candidates = %v, want alice", got)
+	}
+	h.srv.refreshFacts()
+	if got := countStatus(h.sink, presence.StatusOnline) - onlines; got != 1 {
+		h.t.Fatalf("%d online published after two refreshes, want 1", got)
+	}
+}
+
+// A Redis stall when a call ends: the wrap-up fact write lands but times out,
+// so the gateway skips the wrap-up and ends it, and the clears fail too. The
+// clear is kept and retried by the gateway's presence refresh, which then
+// frees the agent: they are not left unringable, and on_call on the
+// dashboard, until the fact expires.
+func TestStalledWrapUpClearRetriedByRefresh(t *testing.T) {
+	t.Parallel()
+	wl := newWrapCallLog(map[string]int{"": 30}, false)
+	h := newWrapHarness(t, wl, map[string][]string{"sales": {"alice"}})
+	f := &stalledWrapUpFacts{Store: h.pstr}
+	f.down.Store(true)
+	h.srv.facts = f
+	callID := h.endedCall()
+	if end := h.readUntil(h.pres, msgWrapUpEnd); end.CallID != callID.String() {
+		t.Fatalf("wrap-up-end %+v, want call_id %s", end, callID)
+	}
+	if _, begins, _ := wl.calls(); len(begins) != 0 {
+		t.Fatalf("rows begun %v, want none", begins)
+	}
+	h.wantFreedByRefresh(f)
+}
+
+// The same on the new-call path: the agent places a call during wrap-up, the
+// row is closed here and the fact clear fails; the refresh retries it.
+func TestNewCallFailedWrapUpClearRetriedByRefresh(t *testing.T) {
+	t.Parallel()
+	wl := newWrapCallLog(map[string]int{"": 30}, false)
+	h := newWrapHarness(t, wl, map[string][]string{"sales": {"alice"}})
+	f := &stalledWrapUpFacts{Store: h.pstr}
+	h.srv.facts = f
+	callID := h.endedCall()
+	h.readUntil(h.pres, msgWrapUp)
+	f.down.Store(true)
+	h.srv.endWrapUpForCall(h.tenant.String(), "alice")
+	if end := h.readUntil(h.pres, msgWrapUpEnd); end.CallID != callID.String() {
+		t.Fatalf("wrap-up-end %+v, want call_id %s", end, callID)
+	}
+	if _, _, timeouts := wl.calls(); len(timeouts) != 1 || timeouts[0] != callID {
+		t.Fatalf("timeouts %v, want the row closed here", timeouts)
+	}
+	h.wantFreedByRefresh(f)
+}
+
+// A begin that fails with anything but a closed row may still have
+// committed (its reply lost): the gateway closes the row itself as timed out,
+// so the sweep does not end it a second time at its deadline, and frees the
+// agent as the row's winner.
+func TestWrapUpBeginErrorClosesRow(t *testing.T) {
+	t.Parallel()
+	wl := newWrapCallLog(map[string]int{"": 30}, false)
+	wl.beginErr = errors.New("conn reset after commit")
+	h := newWrapHarness(t, wl, map[string][]string{"sales": {"alice"}})
+	callID := h.endedCall()
+	if end := h.readUntil(h.pres, msgWrapUpEnd); end.CallID != callID.String() {
+		t.Fatalf("wrap-up-end %+v, want call_id %s", end, callID)
+	}
+	if _, begins, timeouts := wl.calls(); len(begins) != 1 || len(timeouts) != 1 || timeouts[0] != callID {
+		t.Fatalf("begins %v timeouts %v, want the row begun, then closed here", begins, timeouts)
+	}
+	h.waitStatus("alice", presence.StatusOnline)
+	if st := lastStatus(h.sink); st != presence.StatusOnline {
+		t.Fatalf("last dashboard status %q, want online", st)
 	}
 }

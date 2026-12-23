@@ -171,6 +171,24 @@ func newServerCfg(t *testing.T, cfg signaling.Config) *httptest.Server {
 	if cfg.Availability == nil {
 		cfg.Availability = availableAgents{}
 	}
+	// /rtc as the api serves it: registers to an agent holder beside the
+	// gateway, joins relayed to it.
+	return signaling.APIFront(t, signaling.New(cfg))
+}
+
+// newGatewayCfg is newServerCfg reached directly, as the api reaches a
+// gateway: for tests of the gateway's own /rtc handshake.
+func newGatewayCfg(t *testing.T, cfg signaling.Config) *httptest.Server {
+	t.Helper()
+	s, err := sfu.New(sfu.Config{})
+	if err != nil {
+		t.Fatalf("new sfu: %v", err)
+	}
+	cfg.SFU = s
+	cfg.JWTSecret = testSecret
+	if cfg.Tokens == nil {
+		cfg.Tokens = newMemTokens()
+	}
 	ts := httptest.NewServer(signaling.New(cfg).Handler())
 	t.Cleanup(ts.Close)
 	return ts
@@ -656,8 +674,7 @@ func TestInboundPhoneCallRingsAgentAndEndsOnHangup(t *testing.T) {
 	}
 	// NumberMask says "not masked": with none the gateway fails closed and masks.
 	sig := signaling.New(signaling.Config{SFU: s, Availability: availableAgents{}, JWTSecret: testSecret, Flows: transferFlows{}, NumberMask: noMask{}})
-	ts := httptest.NewServer(sig.Handler())
-	t.Cleanup(ts.Close)
+	ts := signaling.APIFront(t, sig)
 	fp := newFakePstn()
 	sig.AttachPstn(fp, fakeDIDs{tenant: tenant, flow: "f1"})
 
@@ -703,8 +720,7 @@ func TestInboundPhoneRoomCarriesCarrierCodec(t *testing.T) {
 		t.Fatalf("sfu: %v", err)
 	}
 	sig := signaling.New(signaling.Config{SFU: s, Availability: availableAgents{}, JWTSecret: testSecret, Flows: transferFlows{}, NumberMask: noMask{}})
-	ts := httptest.NewServer(sig.Handler())
-	t.Cleanup(ts.Close)
+	ts := signaling.APIFront(t, sig)
 	fp := newFakePstn()
 	fp.codec = room.PCMA
 	sig.AttachPstn(fp, fakeDIDs{tenant: tenant, flow: "f1"})
@@ -855,8 +871,7 @@ func TestPstnCallWritesCDRHooks(t *testing.T) {
 	}
 	cl := &fakeCallLog{}
 	sig := signaling.New(signaling.Config{SFU: s, Availability: availableAgents{}, JWTSecret: testSecret, Flows: transferFlows{}, Calls: cl, Tokens: newMemTokens()})
-	ts := httptest.NewServer(sig.Handler())
-	t.Cleanup(ts.Close)
+	ts := signaling.APIFront(t, sig)
 	fp := newFakePstn()
 	sig.AttachPstn(fp, fakeDIDs{tenant: tenant, flow: "f1"})
 
@@ -993,8 +1008,7 @@ func TestAbandonedCallStampsJourneyBeforeEnded(t *testing.T) {
 		Calls:     cl,
 		Tokens:    newMemTokens(),
 	})
-	ts := httptest.NewServer(sig.Handler())
-	t.Cleanup(ts.Close)
+	ts := signaling.APIFront(t, sig)
 
 	// alice is online but already on another call → the transfer can't connect, so
 	// the visitor is held in the queue and the IVR walk stays IN PROGRESS.
@@ -1187,8 +1201,7 @@ func TestInboundPhoneCallMasksCallerForAgent(t *testing.T) {
 	}
 	// backend is on 127.0.0.1 (refused by the default SSRF guard) — use its client.
 	sig := signaling.New(signaling.Config{SFU: s, Availability: availableAgents{}, JWTSecret: testSecret, Flows: maskFlows{url: backend.URL}, HTTP: backend.Client()})
-	ts := httptest.NewServer(sig.Handler())
-	t.Cleanup(ts.Close)
+	ts := signaling.APIFront(t, sig)
 	fp := newFakePstn()
 	sig.AttachPstn(fp, fakeDIDs{tenant: tenant, flow: "f1"})
 
@@ -1604,7 +1617,7 @@ func (f *fakeCallLog) WrapUpWebhook(string, uuid.UUID) {}
 func (f *fakeCallLog) WrapUpSettings(context.Context, uuid.UUID, string) (int, bool, error) {
 	return 0, false, nil
 }
-func (f *fakeCallLog) BeginWrapUp(context.Context, uuid.UUID, uuid.UUID, string, bool, string) error {
+func (f *fakeCallLog) BeginWrapUp(context.Context, uuid.UUID, uuid.UUID, string, bool, string, time.Time) error {
 	return nil
 }
 func (f *fakeCallLog) TimeoutWrapUp(context.Context, uuid.UUID, uuid.UUID) (bool, error) {
@@ -1615,111 +1628,9 @@ func (o *orderedCallLog) WrapUpWebhook(string, uuid.UUID) {}
 func (o *orderedCallLog) WrapUpSettings(context.Context, uuid.UUID, string) (int, bool, error) {
 	return 0, false, nil
 }
-func (o *orderedCallLog) BeginWrapUp(context.Context, uuid.UUID, uuid.UUID, string, bool, string) error {
+func (o *orderedCallLog) BeginWrapUp(context.Context, uuid.UUID, uuid.UUID, string, bool, string, time.Time) error {
 	return nil
 }
 func (o *orderedCallLog) TimeoutWrapUp(context.Context, uuid.UUID, uuid.UUID) (bool, error) {
 	return false, nil
-}
-
-// expectSilent fails if the client receives any message within d.
-func (c *wsClient) expectSilent(d time.Duration) {
-	c.t.Helper()
-	_ = c.conn.SetReadDeadline(time.Now().Add(d))
-	data, err := wsutil.ReadServerText(c.conn)
-	if err == nil {
-		c.t.Fatalf("unexpected message: %s", data)
-	}
-	var ne net.Error
-	if !errors.As(err, &ne) || !ne.Timeout() {
-		c.t.Fatalf("socket closed: %v", err)
-	}
-}
-
-// registerAlice opens a presence socket for alice (no wait for the greeting);
-// standby sets the optional wire flag.
-func registerAlice(t *testing.T, url string, tenant uuid.UUID, standby bool) *wsClient {
-	t.Helper()
-	c := dial(t, url, mintToken(t, tenant, "alice"))
-	m := map[string]any{"type": "register"}
-	if standby {
-		m["standby"] = true
-	}
-	c.send(m)
-	return c
-}
-
-func ringVisitor(t *testing.T, url string, tenant uuid.UUID) {
-	t.Helper()
-	v := dial(t, url, mintVisitorToken(t, tenant, "f1"))
-	v.send(map[string]any{"type": "join", "room": "call", "flow_id": "f1", "name": "Caller"})
-	v.readUntil("joined")
-}
-
-// A reconnecting tab registers with standby:true: it is told superseded, the
-// owner is left alone and the rings still go to the owner.
-func TestStandbyRegisterDoesNotTakeRings(t *testing.T) {
-	t.Parallel()
-	ts := newServerCfg(t, signaling.Config{Flows: transferFlows{}})
-	tenant := uuid.New()
-
-	a := registerAlice(t, ts.URL, tenant, false)
-	a.readUntil("ready")
-	b := registerAlice(t, ts.URL, tenant, true)
-	b.readUntil("superseded")
-	a.expectSilent(200 * time.Millisecond)
-
-	ringVisitor(t, ts.URL, tenant)
-	if inc := a.readUntil("incoming"); inc["room"] != "call" {
-		t.Fatalf("incoming room = %v, want call", inc["room"])
-	}
-	b.expectSilent(200 * time.Millisecond)
-}
-
-// The standby becomes the owner when the owner closes, and gets the next ring.
-func TestStandbyRegisterTakesOverWhenOwnerCloses(t *testing.T) {
-	t.Parallel()
-	ts := newServerCfg(t, signaling.Config{Flows: transferFlows{}})
-	tenant := uuid.New()
-
-	a := registerAlice(t, ts.URL, tenant, false)
-	a.readUntil("ready")
-	b := registerAlice(t, ts.URL, tenant, true)
-	b.readUntil("superseded")
-
-	_ = a.conn.Close()
-	b.readUntil("ready")
-
-	ringVisitor(t, ts.URL, tenant)
-	if inc := b.readUntil("incoming"); inc["room"] != "call" {
-		t.Fatalf("incoming room = %v, want call", inc["room"])
-	}
-}
-
-// With nobody registered, standby:true registers as the owner.
-func TestStandbyRegisterWithNoOwnerBecomesOwner(t *testing.T) {
-	t.Parallel()
-	ts := newServerCfg(t, signaling.Config{Flows: transferFlows{}})
-	tenant := uuid.New()
-
-	b := registerAlice(t, ts.URL, tenant, true)
-	b.readUntil("ready")
-
-	ringVisitor(t, ts.URL, tenant)
-	if inc := b.readUntil("incoming"); inc["room"] != "call" {
-		t.Fatalf("incoming room = %v, want call", inc["room"])
-	}
-}
-
-// Without the flag a second register still takes the rings, as before.
-func TestPlainRegisterStillSupersedes(t *testing.T) {
-	t.Parallel()
-	ts := newServerCfg(t, signaling.Config{Flows: transferFlows{}})
-	tenant := uuid.New()
-
-	a := registerAlice(t, ts.URL, tenant, false)
-	a.readUntil("ready")
-	b := registerAlice(t, ts.URL, tenant, false)
-	b.readUntil("ready")
-	a.readUntil("superseded")
 }

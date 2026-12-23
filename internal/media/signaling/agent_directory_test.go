@@ -26,6 +26,10 @@ func (d fakeDirectory) AgentID(_ context.Context, _ uuid.UUID, sip string) (uuid
 	return d.users[sip], d.err
 }
 
+func (d fakeDirectory) RecheckAgentID(ctx context.Context, tenant uuid.UUID, sip string) (uuid.UUID, error) {
+	return d.AgentID(ctx, tenant, sip)
+}
+
 func mintAgent(t *testing.T, tenant, user uuid.UUID, sip string) string {
 	t.Helper()
 	raw, err := authtoken.Sign(testSecret, authtoken.Agent{TenantID: tenant, SipUsername: sip,
@@ -60,7 +64,7 @@ func dialStatus(t *testing.T, serverURL, token string) int {
 func TestRTCRefusesAgentWithNoCurrentUser(t *testing.T) {
 	tenant, alice, newcomer := uuid.New(), uuid.New(), uuid.New()
 	dir := fakeDirectory{users: map[string]uuid.UUID{"alice": alice, "reused": newcomer}}
-	ts := newServerCfg(t, signaling.Config{AgentDirectory: dir})
+	ts := newGatewayCfg(t, signaling.Config{AgentDirectory: dir})
 
 	cases := []struct {
 		name  string
@@ -83,7 +87,7 @@ func TestRTCRefusesAgentWithNoCurrentUser(t *testing.T) {
 // in unchecked.
 func TestRTCAgentLookupFailureFailsClosed(t *testing.T) {
 	tenant, alice := uuid.New(), uuid.New()
-	ts := newServerCfg(t, signaling.Config{AgentDirectory: fakeDirectory{err: errors.New("db down")}})
+	ts := newGatewayCfg(t, signaling.Config{AgentDirectory: fakeDirectory{err: errors.New("db down")}})
 	if got := dialStatus(t, ts.URL, mintAgent(t, tenant, alice, "alice")); got != http.StatusServiceUnavailable {
 		t.Fatalf("status %d, want 503", got)
 	}

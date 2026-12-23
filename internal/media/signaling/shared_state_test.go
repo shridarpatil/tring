@@ -11,7 +11,9 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/shridarpatil/tring/internal/agentsock"
 	"github.com/shridarpatil/tring/internal/brain"
+	"github.com/shridarpatil/tring/internal/events"
 	"github.com/shridarpatil/tring/internal/media/ivrdrive"
 	"github.com/shridarpatil/tring/internal/media/room"
 	"github.com/shridarpatil/tring/internal/media/sfu"
@@ -56,7 +58,16 @@ func twoServersOn(t *testing.T, store *presence.Store, avail *countingAvailabili
 		if err != nil {
 			t.Fatalf("sfu.New: %v", err)
 		}
-		s := New(Config{SFU: sf, Presence: store, HolderID: holder, Availability: avail})
+		// The agents' presence sockets are served by a holder that does not
+		// read the Away flag itself, as when it runs in another process: the
+		// flag reaches the rings only through the cache and avail, which the
+		// tests count.
+		bus := events.NewLocal()
+		t.Cleanup(bus.Close)
+		agents := agentsock.New(agentsock.Config{Presence: store, HolderID: holder, Bus: bus})
+		s := New(Config{SFU: sf, Presence: store, HolderID: holder, Availability: avail, Bus: bus})
+		setAgents(s, agents)
+		wireBus(bus, s)
 		s.reservations = res
 		s.router = routing.NewRouter(routing.NewMemQueue(), res, routing.NewMemRR(), store, nil, nil, s.log)
 		s.agentRouter = brain.NewAgentRouter(nil, s.router, s, nil, s.log)
@@ -65,18 +76,11 @@ func twoServersOn(t *testing.T, store *presence.Store, avail *countingAvailabili
 	return &sharedEnv{t: t, a: gateway(gwA), b: gateway(gwB), store: store, avail: avail, tenant: uuid.NewString()}
 }
 
-// agentOnA gives sip a presence socket on A and the online fact A writes for
-// it, and returns what A sends on that socket.
+// agentOnA gives sip a presence socket on A's holder (which writes the online
+// fact for it), and returns what the holder sends on that socket.
 func (e *sharedEnv) agentOnA(sip string) *fakeConn {
-	f := &fakeConn{}
-	e.a.mu.Lock()
-	if e.a.agents[e.tenant] == nil {
-		e.a.agents[e.tenant] = map[string]*conn{}
-	}
-	e.a.agents[e.tenant][sip] = f.conn("")
-	e.a.mu.Unlock()
-	e.store.SetOnline(context.Background(), e.tenant, sip, gwA)
-	return f
+	e.t.Helper()
+	return serveSocket(e.t, agentsOf(e.a), e.tenant, sip)
 }
 
 // ring runs one ring attempt on A the way the router does, and returns the
@@ -228,8 +232,7 @@ func waitOnline(t *testing.T, s *Server, tenant, sip string) {
 }
 
 // markOnline writes the online fact a presence socket on s writes, and the
-// cached available flag the api writes, for a test that puts the socket in
-// s.agents itself.
+// cached available flag the api writes.
 func markOnline(s *Server, tenant, sip string) {
 	s.cfg.Presence.SetOnline(context.Background(), tenant, sip, s.cfg.HolderID)
 	s.cfg.Presence.SetAvailability(context.Background(), tenant, sip, true)
@@ -294,6 +297,8 @@ func (failingReads) OnlineAgents(context.Context, string) ([]string, bool) { ret
 
 func (failingReads) IsOnline(context.Context, string, string) bool { return false }
 
+func (failingReads) WrapUpCall(context.Context, string, string) (string, bool) { return "", false }
+
 func TestStoreUnavailableRingsNobody(t *testing.T) {
 	t.Parallel()
 	e := twoServers(t)
@@ -356,7 +361,7 @@ func TestSlowStoreDoesNotHoldTheServerLock(t *testing.T) {
 
 	srv, cli := net.Pipe()
 	t.Cleanup(func() { _ = cli.Close() })
-	go e.a.handleAgentPresence(&conn{Conn: srv}, e.tenant, "bob", false)
+	go agentsOf(e.a).Serve(srv, uuid.MustParse(e.tenant), "bob", "", false)
 	if m := readMsg(t, cli); m.Type != msgReady {
 		t.Fatalf("first message = %+v, want ready", m)
 	}
@@ -469,22 +474,16 @@ func TestPendingWrapUpKeepsAgentOnCall(t *testing.T) {
 	}
 }
 
-// droppingFacts is a store that loses one kind of write, as a timed-out
+// droppingFacts is a store that loses the on-call write, as a timed-out
 // Redis write does: the fact is missing until the next refresh.
 type droppingFacts struct {
 	*presence.Store
-	dropOnCall, dropWrapUp bool
+	dropOnCall bool
 }
 
 func (d *droppingFacts) SetOnCall(ctx context.Context, tenant, sip, holder string) {
 	if !d.dropOnCall {
 		d.Store.SetOnCall(ctx, tenant, sip, holder)
-	}
-}
-
-func (d *droppingFacts) SetWrapUp(ctx context.Context, tenant, sip, callID string, endsAt time.Time, require bool, ttl time.Duration) {
-	if !d.dropWrapUp {
-		d.Store.SetWrapUp(ctx, tenant, sip, callID, endsAt, require, ttl)
 	}
 }
 
@@ -512,32 +511,6 @@ func TestLostOnCallWriteStillNotRungHere(t *testing.T) {
 		t.Fatalf("join: %v", err)
 	}
 	e.a.holdAgentLeg(p, e.tenant, "alice", nil, "")
-	e.notRungHere("alice", alice)
-}
-
-func TestLostWrapUpWriteStillNotRungHere(t *testing.T) {
-	t.Parallel()
-	e := twoServers(t)
-	alice := e.agentOnA("alice")
-	e.a.facts = &droppingFacts{Store: e.store, dropWrapUp: true}
-	wl := newWrapCallLog(map[string]int{"": 60}, false)
-	e.a.cfg.Calls = wl
-	rid := room.RoomID(e.tenant + "/call-" + uuid.NewString())
-	p, err := e.a.rooms.Join(rid, "alice")
-	if err != nil {
-		t.Fatalf("join: %v", err)
-	}
-	e.a.holdAgentLeg(p, e.tenant, "alice", nil, "")
-	wl.open(string(rid))
-	e.a.markLegsConnected(rid)
-	e.a.releaseAgentLeg(p.ID())
-	deadline := time.Now().Add(2 * time.Second)
-	for !alice.saw(msgWrapUp) {
-		if time.Now().After(deadline) {
-			t.Fatal("no wrap-up started")
-		}
-		time.Sleep(time.Millisecond)
-	}
 	e.notRungHere("alice", alice)
 }
 

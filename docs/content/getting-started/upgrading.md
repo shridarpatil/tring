@@ -13,7 +13,50 @@ docker compose up -d
 
 The `tring-gateway` container drains on restart: it stops taking new calls and lets live ones finish, for up to `TRING_GATEWAY_DRAIN_SECONDS` (300 by default). Upgrade outside call hours when you can.
 
-The `tring` container (REST API and console) holds no calls. To restart or upgrade only it, leaving live calls alone, run `docker compose up -d tring`.
+The `tring` container (REST API and console) holds no calls. To restart or upgrade only it, leaving live calls alone, run `docker compose up -d tring`. It does hold agents' presence sockets: a restart disconnects every agent for a few seconds. Their widgets reconnect by themselves, and nobody is rung until they have. A `tring-gateway` restart leaves idle agents connected.
+
+## One-time: the api holds agents' presence sockets
+
+From this release an agent's presence socket (the `/rtc` socket that sends `register`) stays on the api instead of being relayed to a gateway, and the api ends post-call wrap-ups. See [agent state in Redis](/tring/architecture/state-and-ha/#agent-state-in-redis) and [wrap-ups](/tring/architecture/state-and-ha/#wrap-ups).
+
+What changes:
+
+- **Restarts.** A gateway restart leaves idle agents connected and online. An api restart disconnects every agent for a few seconds: the console shows them offline, they are not rung, and their widgets reconnect by themselves. Each reconnect registers the agent again, which restarts the idle clock of every agent who is free and available: after an api restart the longest-idle order starts over. What happens to live calls is unchanged: an api restart leaves them running, and a gateway restart ends that gateway's calls after its drain.
+- **`register` on a gateway.** A gateway answers `register` with an `/rtc` `error` message and closes the socket. Browsers reach `/rtc` on the api (`TRING_GATEWAY_PUBLIC_URL`), so this only matters for a client pointed at port `8087`.
+- **Refused agents.** An agent the api refuses after the WebSocket opens (deleted, renamed, or the user lookup failed) gets an `error` message and a close, where the gateway used to answer HTTP 401 or 503 before the upgrade. The SDK retries with backoff either way. A token that is missing or invalid is still refused with HTTP 401.
+- **Kick.** Renaming or deleting an agent closes their sockets through the `agent.kick` message on the events bus. The gateway control request `POST /control/agent-kick` is gone. About once a minute the api also checks each connected agent against the user directory and disconnects one whose user is gone or now has another SIP username.
+- **Wrap-ups.** A wrap-up's deadline is stored on the call row, and the api ends the wrap-up on the agent's save or once the deadline passes, up to about a second late. No process keeps a timer, so a wrap-up survives a restart of either role. The gateway control request `POST /control/wrap-up-done` is gone. If Redis cannot take the wrap-up fact when a call ends, the agent gets no wrap-up.
+- **Clocks.** The gateway writes a wrap-up's deadline with its clock and the api compares it with its own: keep the hosts' clocks within a few seconds of each other, as rings already need.
+- **Redis.** The api now refuses to start when Redis is configured but only partly reachable at boot, with an error naming the failed part, as the gateway already did. An api-only process (`tring --api`) without Redis refuses `register`. Each ring now writes the agents' last-ring fact before it is published: one more Redis round trip per batch of rings, so with Redis stalled a batch can be held up for about 1 s.
+- **The gateway control port** (`TRING_GATEWAY_CONTROL_URL`) now carries only click-to-call, two-number connect, campaign calls and live-call transfer through the API.
+
+The api applies migration `0044_wrap_up_deadline` when it starts. It adds the column `calls.wrap_up_ends_at` and a partial index. Wrap-ups left open for more than an hour after their call ended, or on a call that never got an end time and started more than an hour ago (lost to a gateway restart or crash on an older release), are closed as `timeout`, with no `call.wrapped_up` webhook. The other open wrap-ups get a deadline from their team's or tenant's setting, counted from the call's end, and the api ends them with their webhook once it passes. Those whose deadline has already passed (a wrap-up from the last hour that the old release never closed) are closed by the api's first sweep after it starts, each sending `call.wrapped_up` at once, so a CRM may see a short burst of them. To see how many wrap-ups are open before you deploy:
+
+```sql
+SELECT count(*) FROM calls WHERE wrap_up_agent_id IS NOT NULL AND wrapped_up_at IS NULL;
+```
+
+ The migration reads `calls` twice and builds the index (not concurrently) in one transaction, and `calls` is locked for reads and writes until it finishes. If your `calls` table is large, time the migration on a copy of the database first.
+
+Upgrade both roles together, outside call hours, the api first:
+
+1. `docker compose pull && docker compose up -d`. The api applies the migration as it starts. A new gateway waits until the schema has it (`waiting for the main node to migrate` in its log), then starts. If you run the roles on separate hosts, start the new api before the new gateway.
+2. While old and new code run side by side, agents may not connect: an old api relays `register` to a gateway, and a new gateway refuses it. Kicks can be lost, and a wrap-up saved through an old api frees the agent only about 10 s after its deadline. A wrap-up begun by an old gateway has no stored deadline; if that gateway stops before its own timer ends it, the call log keeps it open. With a new gateway and an old api, nothing ends wrap-ups at their deadline, since the old api does not sweep: the agent becomes ringable when the wrap-up fact expires, 10 s after the deadline, and the call row stays open until a new api starts, whose first sweep closes it and sends its `call.wrapped_up` late. This ends once both roles are on the new release.
+3. Place one web call and one phone call.
+
+To roll back, go back to the previous image of **both** roles together; an old api with a new gateway refuses every agent's `register`. The previous api refuses to start on a database that has migration 44 (`no migration found for version 44`), so undo the migration first, with both roles stopped:
+
+```sql
+BEGIN;
+DROP INDEX calls_wrap_up_due;
+ALTER TABLE calls DROP COLUMN wrap_up_ends_at;
+UPDATE schema_migrations SET version = 43, dirty = false;
+COMMIT;
+```
+
+Take a database backup before you run it. Wrap-ups the migration closed stay closed. Wrap-ups still open when you roll back are not ended by the previous release: the undo drops their deadline, and the previous gateway does not know them. The agent becomes ringable 10 s after the old deadline, when the wrap-up fact expires, but the call row stays open, with no `call.wrapped_up`. Roll back at a quiet moment, when few or no wrap-ups are open (the query above counts them).
+
+More than one gateway is still not a supported setup: click-to-call, connect, campaigns and live-call transfer through the API still go to the one gateway in `TRING_GATEWAY_CONTROL_URL`, and recordings and per-gateway media and SIP addresses are separate work.
 
 ## One-time: rings travel on the events bus
 
@@ -25,7 +68,7 @@ From this release a gateway rings an agent by publishing the ring on the events 
 4. The gateway now refuses to start when Redis is configured but only partly reachable at boot (some of the presence cache, the event publisher and the event subscriber connected, some did not). The startup error names the failed part and the process exits. (If the part that failed is the presence cache and gateway auth is on, the gateway exits earlier with the auth error, which does not name a part.) Fix Redis, or unset `TRING_REDIS_ADDR` to run a single gateway without Redis. A Redis that is wholly unreachable at boot is handled as before: see [database and cache](/tring/getting-started/configuration/#2-database-and-cache).
 5. Keep the hosts' clocks within a few seconds of each other: each ring carries an expiry, its ring time plus 5 s, that the gateway holding the socket compares with its own clock. A popup is withdrawn early only when that clock is ahead of the ringing gateway's by more than 5 s.
 
-An inbound call pulled by any gateway can now ring any agent. More than one gateway is still not supported: restarting the gateway that holds the presence sockets disconnects every agent until their widget reconnects, and click-to-call, connect, campaigns and the api's control requests still go to one gateway address.
+An inbound call pulled by any gateway can now ring any agent. More than one gateway is still not supported: restarting the gateway that holds the presence sockets disconnects every agent until their widget reconnects, and click-to-call, connect, campaigns and the api's control requests still go to one gateway address. [The api holds agents' presence sockets](#one-time-the-api-holds-agents-presence-sockets) changes the first of these: a gateway restart no longer disconnects agents.
 
 ## One-time: agent state moves to three keys in Redis
 

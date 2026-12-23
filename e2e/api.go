@@ -112,6 +112,12 @@ func (a *API) CreateTeam(name string) {
 	a.do("POST", "/v1/teams", map[string]string{"name": name}, nil)
 }
 
+// SetTeamWrapUp sets the wrap-up window, in seconds, for calls the team's
+// ring reaches.
+func (a *API) SetTeamWrapUp(team string, seconds int) {
+	a.do("PATCH", "/v1/teams/"+team, map[string]int{"wrap_up_seconds": seconds}, nil)
+}
+
 func (a *API) AddTeamAgent(team, agentID string) {
 	a.do("POST", "/v1/teams/"+team+"/agents", map[string]any{"agent_id": agentID, "position": 1}, nil)
 }
@@ -188,10 +194,12 @@ func (a *API) CreateWebhook(name, url string) string {
 
 // CallRow is the part of a call record the tests read.
 type CallRow struct {
-	ID          string  `json:"id"`
-	Status      string  `json:"status"`
-	ToNumber    string  `json:"to_number"`
-	HangupCause *string `json:"hangup_cause"`
+	ID          string     `json:"id"`
+	Status      string     `json:"status"`
+	ToNumber    string     `json:"to_number"`
+	HangupCause *string    `json:"hangup_cause"`
+	WrappedUpAt *time.Time `json:"wrapped_up_at"`
+	WrapUpEnd   *string    `json:"wrap_up_end"`
 }
 
 // Calls lists the call records matching a number.
@@ -270,16 +278,22 @@ func (a *API) AgentToken(agentID string) (token, gatewayURL string) {
 func (a *API) WaitAgentOnline(agentID string) {
 	a.t.Helper()
 	a.waitFor(10*time.Second, "agent "+agentID+" online", func() bool {
-		// status is only filled in on the list response.
-		var list []struct{ ID, Status string }
-		a.do("GET", "/v1/agents", nil, &list)
-		for _, ag := range list {
-			if ag.ID == agentID {
-				return ag.Status == "online"
-			}
-		}
-		return false
+		return a.AgentStatus(agentID) == "online"
 	})
+}
+
+// AgentStatus is the agent's live status as the api reports it.
+func (a *API) AgentStatus(agentID string) string {
+	a.t.Helper()
+	// status is only filled in on the list response.
+	var list []struct{ ID, Status string }
+	a.do("GET", "/v1/agents", nil, &list)
+	for _, ag := range list {
+		if ag.ID == agentID {
+			return ag.Status
+		}
+	}
+	return ""
 }
 
 // Call places a click-to-call (POST /v1/calls) and returns the call id.

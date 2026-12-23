@@ -48,6 +48,9 @@ type wsMsg struct {
 	Token       string `json:"session_token,omitempty"`
 	ResumeMedia bool   `json:"resume_media,omitempty"`
 	MediaKept   bool   `json:"media_kept,omitempty"`
+	// The wrap-up form and its end, on the presence socket.
+	CallID string `json:"call_id,omitempty"`
+	EndsAt string `json:"ends_at,omitempty"`
 }
 
 // sock is one /rtc WebSocket: serialized writes, and every message read

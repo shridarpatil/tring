@@ -79,31 +79,55 @@ func (s *Store) ClearOnCall(ctx context.Context, tenant, sip, holder string) err
 // wall-clock ms, and whether a disposition is required. Both keys are written
 // with the same ttl in one write, so a refresh re-asserts both. A non-positive
 // ttl writes nothing: a wrap-up key without expiry would keep the agent
-// unringable for good.
-func (s *Store) SetWrapUp(ctx context.Context, tenant, sip, callID string, endsAt time.Time, require bool, ttl time.Duration) {
+// unringable for good. It returns the store's error: a wrap-up whose fact may
+// not be there must not begin.
+func (s *Store) SetWrapUp(ctx context.Context, tenant, sip, callID string, endsAt time.Time, require bool, ttl time.Duration) error {
 	if !s.Enabled() || ttl <= 0 {
-		return
+		return nil
 	}
 	form, _ := json.Marshal(wrapUpFormVal{EndsAtMS: endsAt.UnixMilli(), Require: require})
-	s.b.setAll(ctx, map[string][]byte{
+	return s.b.setAll(ctx, map[string][]byte{
 		wrapUpKey(tenant, sip):             []byte(callID),
 		wrapUpFormKey(tenant, sip, callID): form,
 	}, ttl)
 }
 
+// WrapUpCall returns the call the agent is wrapping up, "" for none. known is
+// false when the store could not answer, so a caller can tell "no wrap-up"
+// from "could not ask" (WrapUpFor cannot). A disabled store holds no
+// wrap-ups (SetWrapUp writes nothing), so it answers none.
+func (s *Store) WrapUpCall(ctx context.Context, tenant, sip string) (callID string, known bool) {
+	if !s.Enabled() {
+		return "", true
+	}
+	exists, _, ok := s.b.probe(ctx, []string{wrapUpKey(tenant, sip)}, nil, s.now().UnixMilli())
+	if !ok {
+		return "", false
+	}
+	if !exists[0] {
+		return "", true
+	}
+	v, ok := s.b.get(ctx, wrapUpKey(tenant, sip))
+	if !ok {
+		// It existed a moment ago: a miss now is a lapse or a failure, and
+		// the two cannot be told apart.
+		return "", false
+	}
+	return string(v), true
+}
+
 // ClearWrapUp ends the wrap-up only if it is still for callID, so a late clear
 // for an earlier call never cuts short a newer one. callID's form goes in the
 // same write either way: it is that call's alone, so it is stale once the call
-// is cleared, and another call's form is never touched. It returns an error
-// only when the store could not be asked: a wrap-up for another call, or
-// none, is not a failure, so a caller retrying until success never fights a
-// newer one.
-func (s *Store) ClearWrapUp(ctx context.Context, tenant, sip, callID string) error {
+// is cleared, and another call's form is never touched. cleared reports
+// whether this call removed the wrap-up (of two clears of the same wrap-up,
+// only one does). It returns an error only when the store could not be
+// asked: a wrap-up for another call, or none, is not a failure.
+func (s *Store) ClearWrapUp(ctx context.Context, tenant, sip, callID string) (cleared bool, err error) {
 	if !s.Enabled() {
-		return nil
+		return false, nil
 	}
-	_, err := s.b.compareDeleteWith(ctx, wrapUpKey(tenant, sip), callID, wrapUpFormKey(tenant, sip, callID))
-	return err
+	return s.b.compareDeleteWith(ctx, wrapUpKey(tenant, sip), callID, wrapUpFormKey(tenant, sip, callID))
 }
 
 // agentFacts is what the store knows about one agent.

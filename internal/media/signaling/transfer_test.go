@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/pion/rtp"
 
+	"github.com/shridarpatil/tring/internal/agentsock"
 	"github.com/shridarpatil/tring/internal/media/room"
 	"github.com/shridarpatil/tring/internal/media/sfu"
 	"github.com/shridarpatil/tring/internal/routing"
@@ -40,7 +41,9 @@ func (f *fakeConn) SetReadDeadline(time.Time) error  { return nil }
 func (f *fakeConn) SetWriteDeadline(time.Time) error { return nil }
 
 // conn wraps the fake in the signaling *conn the handlers write through.
-func (f *fakeConn) conn(pid room.ParticipantID) *conn { return &conn{Conn: f, pid: pid} }
+func (f *fakeConn) conn(pid room.ParticipantID) *conn {
+	return &conn{Conn: agentsock.NewConn(f), pid: pid}
+}
 
 // sawFailed reports whether a transfer-failed frame was written.
 func (f *fakeConn) sawFailed() bool { return f.saw(msgTransferFailed) }
@@ -129,11 +132,7 @@ func TestTransferKeepsAgentUntilAnswered(t *testing.T) {
 	if err != nil {
 		t.Fatalf("join agent: %v", err)
 	}
-	target := &fakeConn{}
-	s.mu.Lock()
-	s.agents[tenant.String()] = map[string]*conn{"bob": target.conn("bob-pid")}
-	markOnline(s, tenant.String(), "bob")
-	s.mu.Unlock()
+	target := addSocket(t, s, tenant.String(), "bob")
 
 	fc := &fakeConn{}
 	s.mu.Lock()
@@ -221,11 +220,9 @@ func TestAnsweredTransferPassesIVRHandoffToTarget(t *testing.T) {
 
 	// The IVR is paused in a handoff-wait after routing this call to the agent.
 	resume := make(chan struct{})
-	target := &fakeConn{}
+	target := addSocket(t, s, tenant.String(), "bob")
 	s.mu.Lock()
 	s.handoffs[rid] = &handoff{caller: caller.ID(), resume: resume}
-	s.agents[tenant.String()] = map[string]*conn{"bob": target.conn("bob-pid")}
-	markOnline(s, tenant.String(), "bob")
 	s.mu.Unlock()
 
 	fc := &fakeConn{}
@@ -400,11 +397,7 @@ func TestFailedTransferPlaysNoAnswerMessage(t *testing.T) {
 	}
 
 	// carol is reachable at pre-flight (registered) but never joins → the ring times out.
-	target := &fakeConn{}
-	s.mu.Lock()
-	s.agents[tenant.String()] = map[string]*conn{"carol": target.conn("carol-pid")}
-	markOnline(s, tenant.String(), "carol")
-	s.mu.Unlock()
+	target := addSocket(t, s, tenant.String(), "carol")
 
 	fc := &fakeConn{}
 	done := make(chan struct{})
@@ -455,12 +448,10 @@ func TestTransferNoAnswerReturnsCallToAgent(t *testing.T) {
 	}
 	resume := make(chan struct{})
 	h := &handoff{caller: caller.ID(), resume: resume}
-	target := &fakeConn{}
+	target := addSocket(t, s, tenant.String(), "carol")
 	fc := &fakeConn{}
 	s.mu.Lock()
 	s.handoffs[rid] = h
-	s.agents[tenant.String()] = map[string]*conn{"carol": target.conn("carol-pid")}
-	markOnline(s, tenant.String(), "carol")
 	s.conns[agent.ID()] = fc.conn(agent.ID())
 	s.mu.Unlock()
 
@@ -523,11 +514,9 @@ func TestCallerHangupDuringFallbackTransferEndsCall(t *testing.T) {
 	if err != nil {
 		t.Fatalf("join agent: %v", err)
 	}
-	target := &fakeConn{}
+	target := addSocket(t, s, tenant.String(), "bob")
 	fc := &fakeConn{}
 	s.mu.Lock()
-	s.agents[tenant.String()] = map[string]*conn{"bob": target.conn("bob-pid")}
-	markOnline(s, tenant.String(), "bob")
 	s.conns[agent.ID()] = fc.conn(agent.ID())
 	s.mu.Unlock()
 
@@ -572,11 +561,9 @@ func TestTransferTimeoutReturnsCallToAgent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("join agent: %v", err)
 	}
-	target := &fakeConn{}
+	addSocket(t, s, tenant.String(), "bob")
 	fc := &fakeConn{}
 	s.mu.Lock()
-	s.agents[tenant.String()] = map[string]*conn{"bob": target.conn("bob-pid")}
-	markOnline(s, tenant.String(), "bob")
 	s.conns[agent.ID()] = fc.conn(agent.ID())
 	s.mu.Unlock()
 
@@ -697,11 +684,7 @@ func TestFailedPhoneTransferHangsUpCaller(t *testing.T) {
 	if err != nil {
 		t.Fatalf("join agent: %v", err)
 	}
-	target := &fakeConn{}
-	s.mu.Lock()
-	s.agents[tenant.String()] = map[string]*conn{"carol": target.conn("carol-pid")}
-	markOnline(s, tenant.String(), "carol")
-	s.mu.Unlock()
+	target := addSocket(t, s, tenant.String(), "carol")
 
 	fc := &fakeConn{}
 	done := make(chan struct{})
@@ -807,11 +790,7 @@ func TestFailedOutboundTransferHangsUpCustomer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("join agent: %v", err)
 	}
-	target := &fakeConn{}
-	s.mu.Lock()
-	s.agents[tenant.String()] = map[string]*conn{"carol": target.conn("carol-pid")}
-	markOnline(s, tenant.String(), "carol")
-	s.mu.Unlock()
+	target := addSocket(t, s, tenant.String(), "carol")
 
 	fc := &fakeConn{}
 	done := make(chan struct{})
@@ -905,11 +884,7 @@ func TestTeamTransferQueuesCaller(t *testing.T) {
 	}
 
 	// carol comes online while the caller waits: she is rung and answers.
-	target := &fakeConn{}
-	s.mu.Lock()
-	s.agents[tenant.String()] = map[string]*conn{"carol": target.conn("carol-pid")}
-	markOnline(s, tenant.String(), "carol")
-	s.mu.Unlock()
+	target := addSocket(t, s, tenant.String(), "carol")
 	waitIncoming(t, target)
 	if _, err := s.rooms.Join(rid, "carol"); err != nil {
 		t.Fatalf("join carol: %v", err)
@@ -986,11 +961,9 @@ func TestTransferTargetDeclineReturnsCallAtOnce(t *testing.T) {
 	if err != nil {
 		t.Fatalf("join agent: %v", err)
 	}
-	target := &fakeConn{}
+	target := addSocket(t, s, tenant.String(), "bob")
 	fc := &fakeConn{}
 	s.mu.Lock()
-	s.agents[tenant.String()] = map[string]*conn{"bob": target.conn("bob-pid")}
-	markOnline(s, tenant.String(), "bob")
 	s.conns[agent.ID()] = fc.conn(agent.ID())
 	s.mu.Unlock()
 
@@ -1046,11 +1019,7 @@ func TestAnsweredPhoneTransferKeepsTargetOnCall(t *testing.T) {
 	if err != nil {
 		t.Fatalf("join agent: %v", err)
 	}
-	ringing := &fakeConn{}
-	s.mu.Lock()
-	s.agents[tenant.String()] = map[string]*conn{"bob": ringing.conn("bob-pid")}
-	markOnline(s, tenant.String(), "bob")
-	s.mu.Unlock()
+	ringing := addSocket(t, s, tenant.String(), "bob")
 
 	fc := &fakeConn{}
 	s.mu.Lock()

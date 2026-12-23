@@ -3,6 +3,7 @@ package callrow_test
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -48,7 +49,7 @@ func TestWrapUpQueries(t *testing.T) {
 		t.Fatal("duplicate disposition name accepted")
 	}
 
-	if _, err := pool.Exec(ctx, q.BeginCallWrapUp, f.TenantID, callID, f.UserID, true, ""); err != nil {
+	if _, err := pool.Exec(ctx, q.BeginCallWrapUp, f.TenantID, callID, f.UserID, true, "", time.Now().Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	save := func(agent uuid.UUID) error {

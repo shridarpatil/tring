@@ -16,7 +16,6 @@ package callcdr
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"log/slog"
 	"os"
 	"strings"
@@ -24,7 +23,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 
 	"github.com/shridarpatil/tring/internal/blobstore"
 	"github.com/shridarpatil/tring/internal/cache"
@@ -322,38 +320,15 @@ func AgentCacheKey(tenant uuid.UUID, sip string) string {
 	return "agent:sip:" + tenant.String() + ":" + sip
 }
 
-type agentEntry struct {
-	ID    uuid.UUID `json:"id"`
-	Label string    `json:"label"`
-}
-
 // agentBySIP resolves an agent's id + display label (falling back to the SIP
 // username), from the cache when warm. An unknown SIP errors and isn't cached.
 func (l *Log) agentBySIP(ctx context.Context, tenant uuid.UUID, sip string) (uuid.UUID, string, error) {
-	key := AgentCacheKey(tenant, sip)
-	var e agentEntry
-	if b, ok := l.cache.Get(ctx, key); ok && json.Unmarshal(b, &e) == nil {
-		return e.ID, e.Label, nil
-	}
-	if err := l.db.Pool.QueryRow(ctx, l.q.GetAgentBySIP, tenant, sip).Scan(&e.ID, &e.Label); err != nil {
-		return uuid.Nil, "", err
-	}
-	if b, err := json.Marshal(e); err == nil {
-		l.cache.Set(ctx, key, b, agentCacheTTL)
-	}
-	return e.ID, e.Label, nil
+	return Agents{db: l.db, q: l.q, cache: l.cache}.bySIP(ctx, tenant, sip)
 }
 
-// AgentID returns the id of the tenant's user behind sip, from the cache when
-// warm, or uuid.Nil with no error when there is none. The api drops the cache
-// entry when it deletes the user or renames their SIP username, so a removed
-// agent stops resolving at once.
+// AgentID returns the id of the tenant's user behind sip (Agents.AgentID).
 func (l *Log) AgentID(ctx context.Context, tenant uuid.UUID, sip string) (uuid.UUID, error) {
-	id, _, err := l.agentBySIP(ctx, tenant, sip)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return uuid.Nil, nil
-	}
-	return id, err
+	return Agents{db: l.db, q: l.q, cache: l.cache}.AgentID(ctx, tenant, sip)
 }
 
 // Answered marks the call answered (an agent joined), attributes the answering

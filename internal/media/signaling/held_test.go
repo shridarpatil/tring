@@ -39,16 +39,23 @@ func (h *recordingHolder) holds(r string) bool {
 // channel with the first incoming it receives.
 func agentOn(t *testing.T, s *Server, tenant, sip string) <-chan msg {
 	t.Helper()
-	serverConn, clientConn := net.Pipe()
-	t.Cleanup(func() { _ = clientConn.Close(); _ = serverConn.Close() })
-	s.mu.Lock()
-	if s.agents[tenant] == nil {
-		s.agents[tenant] = map[string]*conn{}
-	}
-	s.agents[tenant][sip] = &conn{Conn: serverConn}
-	s.mu.Unlock()
+	return firstIncoming(t, pipeSocket(t, s, tenant, sip))
+}
+
+// pipeSocket runs a presence socket for sip on s's holder, as a `register`
+// on /rtc does, and returns its client end once it was told ready (it is
+// registered). The cached Away flag and the online fact go in first
+// (markOnline), so the greeting sends nothing more.
+func pipeSocket(t *testing.T, s *Server, tenant, sip string) net.Conn {
+	t.Helper()
 	markOnline(s, tenant, sip)
-	return firstIncoming(t, clientConn)
+	serverConn, clientConn := net.Pipe()
+	t.Cleanup(func() { _ = clientConn.Close() })
+	go agentsOf(s).Serve(serverConn, uuid.MustParse(tenant), sip, "", false)
+	if m := readMsg(t, clientConn); m.Type != msgReady {
+		t.Fatalf("%s's first message = %+v, want ready", sip, m)
+	}
+	return clientConn
 }
 
 // awaitIncoming fails the test unless an incoming arrives.
