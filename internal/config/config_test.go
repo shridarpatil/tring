@@ -48,3 +48,15 @@ func TestWeakSecretsFlagsDefaultsAndShortValues(t *testing.T) {
 		t.Fatalf("WeakSecrets = %v, want [jwt_secret]", got)
 	}
 }
+
+// An operator's leftover TRING_GATEWAY_CONTROL_* (keys that no longer exist)
+// must load without error and change nothing else.
+func TestLoadIgnoresRemovedKeys(t *testing.T) {
+	t.Setenv("TRING_GATEWAY_CONTROL_URL", "http://127.0.0.1:8089")
+	t.Setenv("TRING_GATEWAY_CONTROL_ADDR", "127.0.0.1:8089")
+
+	k := Load()
+	if got := k.String("gateway_addr"); got != ":8087" {
+		t.Errorf("gateway_addr = %q, want :8087", got)
+	}
+}

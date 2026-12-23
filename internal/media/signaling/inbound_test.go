@@ -38,6 +38,14 @@ func (noFlowDIDs) ResolveDID(context.Context, string) (uuid.UUID, string, error)
 
 func pullQueue(t *testing.T) *inq.Queue {
 	t.Helper()
+	return inq.New(testRedis(t))
+}
+
+// testRedis returns a client on the signaling tests' Redis DB (13), flushed
+// before and after the test. Tests sharing it must not run in parallel with
+// each other.
+func testRedis(t *testing.T) *redis.Client {
+	t.Helper()
 	addr := os.Getenv("TRING_TEST_REDIS")
 	if addr == "" {
 		t.Skip("TRING_TEST_REDIS not set")
@@ -49,7 +57,7 @@ func pullQueue(t *testing.T) *inq.Queue {
 	}
 	rdb.FlushDB(ctx)
 	t.Cleanup(func() { rdb.FlushDB(ctx); rdb.Close() })
-	return inq.New(rdb)
+	return rdb
 }
 
 func parkedCall(id string) inq.Call {
@@ -139,11 +147,7 @@ func TestFullGatewayDoesNotPull(t *testing.T) {
 	q := pullQueue(t)
 	ctx := context.Background()
 	s, _ := pullServer(t, q, time.Minute)
-	s.mu.Lock()
-	for _, r := range []room.RoomID{"r1", "r2", "r3", "r4"} { // Max is 4
-		s.pstnCalls[r] = room.CallID(r)
-	}
-	s.mu.Unlock()
+	s.portCalls.Add(4) // Max is 4: four phone calls in progress
 	q.Enqueue(ctx, parkedCall("fs-uuid-1"))
 	if b, ok, _ := q.NextBridge(ctx, 3*time.Second); ok {
 		t.Fatalf("full gateway pulled %+v", b)
@@ -151,9 +155,7 @@ func TestFullGatewayDoesNotPull(t *testing.T) {
 	if s.CanTakeCall() {
 		t.Fatal("CanTakeCall = true at capacity")
 	}
-	s.mu.Lock()
-	delete(s.pstnCalls, "r1")
-	s.mu.Unlock()
+	s.portCalls.Add(-1)
 	if b, ok, _ := q.NextBridge(ctx, 5*time.Second); !ok || b.Call != "fs-uuid-1" {
 		t.Fatalf("call not pulled once a slot freed: %+v %v", b, ok)
 	}
@@ -167,19 +169,13 @@ func TestGatewayFilledDuringPullGivesCallBack(t *testing.T) {
 	ctx := context.Background()
 	s, _ := pullServer(t, q, time.Minute)
 	waitPullBlocked(t)
-	s.mu.Lock()
-	for _, r := range []room.RoomID{"r1", "r2", "r3", "r4"} { // Max is 4
-		s.pstnCalls[r] = room.CallID(r)
-	}
-	s.mu.Unlock()
+	s.portCalls.Add(4) // Max is 4: four phone calls in progress
 	q.Enqueue(ctx, parkedCall("fs-uuid-1"))
 	if b, ok, _ := q.NextBridge(ctx, 3*time.Second); ok {
 		t.Fatalf("gateway that filled during its pull bridged %+v", b)
 	}
 	// Given back, not lost: it is pulled once a slot frees.
-	s.mu.Lock()
-	delete(s.pstnCalls, "r1")
-	s.mu.Unlock()
+	s.portCalls.Add(-1)
 	if b, ok, _ := q.NextBridge(ctx, 5*time.Second); !ok || b.Call != "fs-uuid-1" {
 		t.Fatalf("call not pulled once a slot freed: %+v %v", b, ok)
 	}
@@ -256,5 +252,54 @@ func TestDrainingGatewayDoesNotPull(t *testing.T) {
 	plug.inbound(room.InboundCall{CallID: "sip-1", To: "+918000000001", Pulled: "fs-uuid-1"})
 	if got := nextRefusal(t, plug); got != "retry:sip-1" {
 		t.Fatalf("draining: %s, want retry", got)
+	}
+}
+
+// ReserveCall shares the phone limit with calls in progress and inbound
+// pulls on their way, frees a slot on release (once, however often release
+// is called), and refuses while draining.
+func TestReserveCallSharesThePhoneLimit(t *testing.T) {
+	sf, err := sfu.New(sfu.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := New(Config{SFU: sf, Inbound: &Inbound{Max: 4}})
+	s.portCalls.Add(1) // one call in progress
+	s.pulled.mu.Lock()
+	s.pulled.pending = map[string]*time.Timer{"pulled-1": nil} // one pull on its way
+	s.pulled.mu.Unlock()
+
+	r1, ok1 := s.ReserveCall("/control/call")
+	r2, ok2 := s.ReserveCall("/control/call")
+	if !ok1 || !ok2 {
+		t.Fatalf("reservations with two of four slots used: %v %v", ok1, ok2)
+	}
+	if _, ok := s.ReserveCall("/control/call"); ok {
+		t.Fatal("reserved a fifth slot of four")
+	}
+	if s.inboundSlot() || s.CanTakeCall() {
+		t.Fatal("inbound pull allowed with every slot reserved")
+	}
+	r1()
+	r1() // idempotent: frees one slot, not two
+	r3, ok := s.ReserveCall("/control/call")
+	if !ok {
+		t.Fatal("no slot after a release")
+	}
+	if _, ok := s.ReserveCall("/control/call"); ok {
+		t.Fatal("a second release of the same reservation freed another slot")
+	}
+	r2()
+	r3()
+	s.draining.Store(true)
+	if _, ok := s.ReserveCall("/control/call"); ok {
+		t.Fatal("reserved while draining")
+	}
+
+	free := New(Config{SFU: sf}) // no inbound queue: no phone limit known
+	for range 10 {
+		if _, ok := free.ReserveCall("/control/connect"); !ok {
+			t.Fatal("no limit configured, yet a reservation was refused")
+		}
 	}
 }

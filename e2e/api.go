@@ -310,6 +310,33 @@ func (a *API) Connect(agentNumber, clientNumber string) string {
 	return r.ID
 }
 
+// raw sends a JSON request with the given bearer token (the client's own when
+// empty) and returns the status and body whatever they are, for a test that
+// expects a failure.
+func (a *API) raw(method, path, token string, body any) (int, string) {
+	a.t.Helper()
+	b, err := json.Marshal(body)
+	if err != nil {
+		a.t.Fatal(err)
+	}
+	req, err := http.NewRequest(method, a.base+path, bytes.NewReader(b))
+	if err != nil {
+		a.t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if token == "" {
+		token = a.auth
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		a.t.Fatalf("%s %s: %v", method, path, err)
+	}
+	defer res.Body.Close()
+	out, _ := io.ReadAll(res.Body)
+	return res.StatusCode, string(out)
+}
+
 // waitFor polls cond every 200 ms until it holds or timeout passes.
 func (a *API) waitFor(timeout time.Duration, what string, cond func() bool) {
 	a.t.Helper()

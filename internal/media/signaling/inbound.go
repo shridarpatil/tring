@@ -39,10 +39,14 @@ type Inbound struct {
 	InviteWait time.Duration
 }
 
-// pulls tracks calls this gateway pulled and asked to be bridged here.
+// pulls tracks calls this gateway pulled and asked to be bridged here, and
+// the slots held for new-call control jobs (ReserveCall). Both are counted
+// under one lock, so the inbound queue and the control queue can't together
+// take more calls than the gateway has ports for.
 type pulls struct {
-	mu      sync.Mutex
-	pending map[string]*time.Timer // queued call → requeue timer, until its INVITE comes
+	mu       sync.Mutex
+	pending  map[string]*time.Timer // queued call → requeue timer, until its INVITE comes
+	reserved int                    // slots held by ReserveCall, not yet released
 }
 
 // RunInbound pulls queued calls until ctx ends. It blocks.
@@ -76,13 +80,12 @@ func (s *Server) RunInbound(ctx context.Context) {
 		// queue for another gateway, rather than being bridged here and refused.
 		// The same goes for a gateway whose last slot was taken meanwhile (a
 		// click-to-call or a campaign call): it has no port for this one.
-		if s.draining.Load() || !s.inboundSlot() {
+		if s.draining.Load() || !s.awaitPulled(c.ID) {
 			if _, err := in.Queue.Requeue(ctx, in.Gateway, c.ID); err != nil {
 				s.log.Warn("inbound queue: giving a pulled call back failed; the sweeper will", "call", c.ID, "err", err)
 			}
 			continue
 		}
-		s.awaitPulled(c.ID)
 		if err := in.Queue.RequestBridge(ctx, inq.Bridge{Call: c.ID, Gateway: in.Gateway, Target: in.Target}); err != nil {
 			s.log.Warn("inbound queue: bridge request failed; requeueing", "call", c.ID, "err", err)
 			s.requeuePulled(c.ID)
@@ -96,22 +99,77 @@ func (s *Server) CanTakeCall() bool {
 	return !s.draining.Load() && (s.cfg.Inbound == nil || s.inboundSlot())
 }
 
-// inboundSlot reports whether this gateway can take one more phone call: live
-// phone calls plus pulled ones on their way stay under the plug's capacity.
-func (s *Server) inboundSlot() bool {
-	s.mu.Lock()
-	live := len(s.pstnCalls)
-	s.mu.Unlock()
-	s.pulled.mu.Lock()
-	pending := len(s.pulled.pending)
-	s.pulled.mu.Unlock()
-	return live+pending < s.cfg.Inbound.Max
-}
-
-// awaitPulled arms the requeue of a pulled call whose INVITE doesn't come.
-func (s *Server) awaitPulled(call string) {
+// ReserveCall holds the phone slots a new-call control job (internal/ctlq)
+// will need: two for a connect call (path /control/connect: two phone legs),
+// one for anything else; ctlq calls it with path "" as a trial, released at
+// once, to decide whether to pull at all (any job needs one), and for real
+// with the job's path as soon as the job is in hand. ok is false while
+// draining or without enough free slots. The limit is the one inbound pulls
+// count against: phone ports in use by calls in progress in either direction
+// (so outbound calls count as much as inbound ones, a connect call as two),
+// inbound calls pulled and on their way, and these reservations. With no
+// phone limit configured (no inbound queue) it always succeeds while not
+// draining.
+//
+// The job's handler takes no slot of its own: it counts its call with
+// startPortCall(s), which refuses only while draining, so a reservation never
+// makes its own job's handler refuse. ctlq releases the reservation when the
+// handler returns, by which time a placed call is in portCalls and keeps its
+// slots taken for as long as it runs. release may be called more than once.
+func (s *Server) ReserveCall(path string) (release func(), ok bool) {
+	if s.draining.Load() {
+		return nil, false
+	}
+	if s.cfg.Inbound == nil {
+		return func() {}, true
+	}
+	n := 1
+	if path == "/control/connect" {
+		n = connectPorts
+	}
 	s.pulled.mu.Lock()
 	defer s.pulled.mu.Unlock()
+	if s.usedSlotsLocked()+n > s.cfg.Inbound.Max {
+		return nil, false
+	}
+	s.pulled.reserved += n
+	return sync.OnceFunc(func() {
+		s.pulled.mu.Lock()
+		s.pulled.reserved -= n
+		s.pulled.mu.Unlock()
+	}), true
+}
+
+// inboundSlot reports whether this gateway can take one more phone call.
+func (s *Server) inboundSlot() bool {
+	s.pulled.mu.Lock()
+	defer s.pulled.mu.Unlock()
+	return s.usedSlotsLocked() < s.cfg.Inbound.Max
+}
+
+// usedSlotsLocked counts the phone slots in use: ports held by phone calls
+// in progress in either direction (portCalls, counted from the call's start,
+// two for a connect call; pstnCalls would not do: it lists a call only once
+// it is answered and never lists connect or click-to-call ones), pulled
+// calls on their way, and control-job reservations. Callers hold
+// s.pulled.mu. A pulled call is counted twice for the moment between its
+// INVITE starting a port call and admitPulled taking it off pending: the
+// safe side.
+func (s *Server) usedSlotsLocked() int {
+	return int(s.portCalls.Load()) + len(s.pulled.pending) + s.pulled.reserved
+}
+
+// awaitPulled takes a slot for a pulled call and arms its requeue for when
+// the INVITE doesn't come. false: no slot is free (a click-to-call, campaign
+// call or reservation took the last one during the pull), and nothing is
+// armed. The check and the take are one step under the lock, so a
+// reservation can't take the same slot in between.
+func (s *Server) awaitPulled(call string) bool {
+	s.pulled.mu.Lock()
+	defer s.pulled.mu.Unlock()
+	if s.usedSlotsLocked() >= s.cfg.Inbound.Max {
+		return false
+	}
 	if s.pulled.pending == nil {
 		s.pulled.pending = map[string]*time.Timer{}
 	}
@@ -120,6 +178,7 @@ func (s *Server) awaitPulled(call string) {
 		wait = pullTimeout
 	}
 	s.pulled.pending[call] = time.AfterFunc(wait, func() { s.requeuePulled(call) })
+	return true
 }
 
 // requeuePulled gives a pulled call back to the front of the queue.

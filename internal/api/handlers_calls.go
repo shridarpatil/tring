@@ -1,7 +1,6 @@
 package api
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,6 +20,7 @@ import (
 
 	"github.com/shridarpatil/tring/internal/blobstore"
 	"github.com/shridarpatil/tring/internal/callrow"
+	"github.com/shridarpatil/tring/internal/ctlq"
 )
 
 // Call is a call-log row; the shared definition lives in callrow so the
@@ -123,33 +123,35 @@ func (s *Server) writePlacedCall(w http.ResponseWriter, r *http.Request, tenantI
 	writeJSON(w, http.StatusCreated, c)
 }
 
-// gatewayPlace asks the media gateway to place a call (POST path on its control
-// listener) and returns its call id, or the status + message to answer with.
-// The gateway's own 4xx (bad number, no trunk, agent offline) pass through;
+// gatewayPlace asks a gateway to place a call (path on its control handler)
+// and returns its call id, or the status + message to answer with. The
+// gateway's own 4xx (bad number, no trunk, agent offline) pass through;
 // anything else is a 502.
 func (s *Server) gatewayPlace(ctx context.Context, tenantID uuid.UUID, path string, req any) (uuid.UUID, int, string) {
-	resp, err := s.gatewayPost(ctx, tenantID, path, req)
+	rep, err := s.gatewayPost(ctx, tenantID, path, req)
 	if errors.Is(err, errControlRequest) {
 		s.log.Error("place call: build gateway request", "err", err)
 		return uuid.Nil, http.StatusInternalServerError, "internal error"
 	}
 	if err != nil {
-		s.log.Error("place call: gateway unreachable", "url", s.gatewayControlURL, "err", err)
+		// ctlq.ErrNoReply leaves the outcome unknown (a gateway may have
+		// placed it at the last moment), as an HTTP timeout did: still a
+		// 502, never a retry.
+		s.log.Error("place call: gateway unreachable", "path", path, "err", err)
 		return uuid.Nil, http.StatusBadGateway, "media gateway unavailable"
 	}
-	defer resp.Body.Close()
 	var out struct {
 		CallID uuid.UUID `json:"call_id"`
 		Error  string    `json:"error"`
 	}
-	_ = json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&out)
+	_ = json.Unmarshal(rep.Body, &out)
 	switch {
-	case resp.StatusCode == http.StatusCreated && out.CallID != uuid.Nil:
+	case rep.Status == http.StatusCreated && out.CallID != uuid.Nil:
 		return out.CallID, 0, ""
-	case resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusUnauthorized:
-		return uuid.Nil, resp.StatusCode, out.Error
+	case rep.Status >= 400 && rep.Status < 500 && rep.Status != http.StatusUnauthorized:
+		return uuid.Nil, rep.Status, out.Error
 	default:
-		s.log.Error("place call: gateway refused", "path", path, "status", resp.StatusCode, "error", out.Error)
+		s.log.Error("place call: gateway refused", "path", path, "status", rep.Status, "error", out.Error)
 		return uuid.Nil, http.StatusBadGateway, "call not placed"
 	}
 }
@@ -158,33 +160,56 @@ func (s *Server) gatewayPlace(ctx context.Context, tenantID uuid.UUID, path stri
 // the gateway's).
 var errControlRequest = errors.New("build control request")
 
-// gatewayPost sends one control request to the gateway, authenticated by a
-// fresh control token for the tenant. The caller closes the response body.
-func (s *Server) gatewayPost(ctx context.Context, tenantID uuid.UUID, path string, req any) (*http.Response, error) {
+// controlTimeout bounds every control request (a shorter deadline the caller
+// set is kept): the old HTTP client's timeout, so callers wait no longer than
+// they did.
+const controlTimeout = 10 * time.Second
+
+// gatewayPost sends one control request to the gateways over the control
+// queues, authenticated by a fresh control token for the tenant. A request
+// that starts a new call goes to whichever gateway has room (Any); a transfer
+// is about a call some gateway already holds, so every live gateway is asked
+// (All). With no queues (no Redis) it is ctlq.ErrNoGateway.
+func (s *Server) gatewayPost(ctx context.Context, tenantID uuid.UUID, path string, req any) (ctlq.Reply, error) {
+	all := false
+	switch path {
+	case "/control/connect", "/control/call", "/control/campaign":
+	case "/control/transfer":
+		all = true
+	default:
+		return ctlq.Reply{}, fmt.Errorf("%w: unknown control path %q", errControlRequest, path)
+	}
+	if s.control == nil {
+		return ctlq.Reply{}, ctlq.ErrNoGateway
+	}
 	tok, err := s.issueControlToken(tenantID)
 	if err != nil {
-		return nil, fmt.Errorf("%w: sign token: %w", errControlRequest, err)
+		return ctlq.Reply{}, fmt.Errorf("%w: sign token: %w", errControlRequest, err)
 	}
-	body, _ := json.Marshal(req)
-	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, s.gatewayControlURL+path, bytes.NewReader(body))
+	body, err := json.Marshal(req)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", errControlRequest, err)
+		return ctlq.Reply{}, fmt.Errorf("%w: %w", errControlRequest, err)
 	}
-	hreq.Header.Set("Authorization", "Bearer "+tok)
-	hreq.Header.Set("Content-Type", "application/json")
-	return s.gatewayHTTP.Do(hreq)
+	// Always: the REST routes already carry the 30 s request timeout, which
+	// would otherwise let a job wait 29 s and then dial. An earlier deadline
+	// (the campaign worker's 3 s) is kept.
+	ctx, cancel := context.WithTimeout(ctx, controlTimeout)
+	defer cancel()
+	if all {
+		return s.control.All(ctx, path, tok, body)
+	}
+	return s.control.Any(ctx, path, tok, body)
 }
 
 // gatewayControl sends a control request that answers with no body; any
 // non-2xx status is an error.
 func (s *Server) gatewayControl(ctx context.Context, tenantID uuid.UUID, path string, req any) error {
-	resp, err := s.gatewayPost(ctx, tenantID, path, req)
+	rep, err := s.gatewayPost(ctx, tenantID, path, req)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		return fmt.Errorf("gateway %s: status %d", path, resp.StatusCode)
+	if rep.Status < 200 || rep.Status >= 300 {
+		return fmt.Errorf("gateway %s: status %d", path, rep.Status)
 	}
 	return nil
 }

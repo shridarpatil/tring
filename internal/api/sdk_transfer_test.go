@@ -4,49 +4,57 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 
+	"github.com/shridarpatil/tring/internal/ctlq"
 	"github.com/shridarpatil/tring/internal/dbtest"
 )
 
-// fakeGatewayControl records control requests and answers each with status.
+// fakeGatewayControl stands in for the control queues: it records each
+// request and answers with status; for status >= 300 the body is
+// {"error": errMsg}, otherwise reply. A non-nil err is returned instead of a
+// reply (ctlq.ErrNoGateway, ctlq.ErrNoReply).
 type fakeGatewayControl struct {
 	mu     sync.Mutex
 	paths  []string
 	bodies []map[string]string
+	via    []string // "any" or "all", per request
+	token  string   // the last request's control token
 	status int
 	errMsg string
+	reply  []byte
+	err    error
 }
 
-func (g *fakeGatewayControl) start(t *testing.T) string {
-	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body map[string]string
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		g.mu.Lock()
-		g.paths = append(g.paths, r.Method+" "+r.URL.Path)
-		g.bodies = append(g.bodies, body)
-		status, msg := g.status, g.errMsg
-		g.mu.Unlock()
-		if status >= 300 {
-			controlErrorBody(w, status, msg)
-			return
-		}
-		w.WriteHeader(status)
-	}))
-	t.Cleanup(srv.Close)
-	return srv.URL
+func (g *fakeGatewayControl) Any(_ context.Context, path, token string, body []byte) (ctlq.Reply, error) {
+	return g.record("any", path, token, body)
 }
 
-func controlErrorBody(w http.ResponseWriter, code int, msg string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+func (g *fakeGatewayControl) All(_ context.Context, path, token string, body []byte) (ctlq.Reply, error) {
+	return g.record("all", path, token, body)
+}
+
+func (g *fakeGatewayControl) record(via, path, token string, body []byte) (ctlq.Reply, error) {
+	var decoded map[string]string
+	_ = json.Unmarshal(body, &decoded)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.paths = append(g.paths, "POST "+path)
+	g.bodies = append(g.bodies, decoded)
+	g.via = append(g.via, via)
+	g.token = token
+	if g.err != nil {
+		return ctlq.Reply{}, g.err
+	}
+	if g.status >= 300 {
+		b, _ := json.Marshal(map[string]string{"error": g.errMsg})
+		return ctlq.Reply{Status: g.status, Body: b}, nil
+	}
+	return ctlq.Reply{Status: g.status, Body: g.reply}, nil
 }
 
 // The agent-token transfer endpoint used to send uuid_setvar/uuid_transfer to
@@ -55,7 +63,7 @@ func controlErrorBody(w http.ResponseWriter, code int, msg string) {
 func TestSdkTransferGoesThroughGateway(t *testing.T) {
 	f := dbtest.Setup(t)
 	gw := &fakeGatewayControl{status: http.StatusNoContent}
-	s := NewServer(Config{DB: f.DB, JWTSecret: "test-secret", GatewayPublicURL: "http://gw.test", GatewayControlURL: gw.start(t)})
+	s := NewServer(Config{DB: f.DB, JWTSecret: "test-secret", GatewayPublicURL: "http://gw.test", Control: gw})
 	me := f.AddUser(t, "agent", "me@example.com")
 	roomID := f.TenantID.String() + "/room-1"
 	if _, err := f.DB.Pool.Exec(context.Background(), `
@@ -74,8 +82,8 @@ func TestSdkTransferGoesThroughGateway(t *testing.T) {
 		t.Fatalf("transfer: %d %s, want 200", rec.Code, rec.Body)
 	}
 	gw.mu.Lock()
-	if len(gw.paths) != 1 || gw.paths[0] != "POST /control/transfer" {
-		t.Fatalf("gateway saw %v, want one POST /control/transfer", gw.paths)
+	if len(gw.paths) != 1 || gw.paths[0] != "POST /control/transfer" || gw.via[0] != "all" {
+		t.Fatalf("gateway saw %v via %v, want one POST /control/transfer to all", gw.paths, gw.via)
 	}
 	if b := gw.bodies[0]; b["room"] != roomID || b["sip"] != "me@example.com" || b["to_team"] != "sales" {
 		t.Fatalf("gateway body = %v", b)
@@ -93,6 +101,17 @@ func TestSdkTransferGoesThroughGateway(t *testing.T) {
 		gw.mu.Unlock()
 		if rec := doReq(t, s.Router(), "POST", "/v1/sdk/calls/transfer", tok, `{"to_sip":"bob"}`); rec.Code != tc.want {
 			t.Errorf("gateway %d: got %d %s, want %d", tc.gw, rec.Code, rec.Body, tc.want)
+		}
+	}
+
+	// No gateway, or no reply in time (the outcome is unknown): 502, as for
+	// an unreachable gateway before.
+	for _, err := range []error{ctlq.ErrNoGateway, ctlq.ErrNoReply} {
+		gw.mu.Lock()
+		gw.err = err
+		gw.mu.Unlock()
+		if rec := doReq(t, s.Router(), "POST", "/v1/sdk/calls/transfer", tok, `{"to_sip":"bob"}`); rec.Code != http.StatusBadGateway || errorOf(t, rec) != "media gateway unavailable" {
+			t.Errorf("%v: got %d %s, want 502 media gateway unavailable", err, rec.Code, rec.Body)
 		}
 	}
 

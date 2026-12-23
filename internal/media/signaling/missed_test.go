@@ -170,11 +170,7 @@ func TestMissedRecordedWhileDrainingAndFull(t *testing.T) {
 	spy := &missedSpy{}
 	s := missedServer(t, q, spy)
 	s.draining.Store(true)
-	s.mu.Lock()
-	for _, r := range []room.RoomID{"r1", "r2", "r3", "r4"} {
-		s.pstnCalls[r] = room.CallID(r)
-	}
-	s.mu.Unlock()
+	s.portCalls.Add(4) // full: Max is 4
 	now := time.Now()
 	missCall(t, q, inq.Call{ID: "fs-uuid-1", DID: "+918000000001", ParkedAt: now}, now)
 	deadline := time.Now().Add(5 * time.Second)

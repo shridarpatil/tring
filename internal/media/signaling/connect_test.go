@@ -6,17 +6,22 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/pion/rtp"
+	"github.com/redis/go-redis/v9"
 
 	"github.com/shridarpatil/tring/internal/authtoken"
+	"github.com/shridarpatil/tring/internal/ctlq"
 	"github.com/shridarpatil/tring/internal/dial"
+	"github.com/shridarpatil/tring/internal/gwbeat"
 	"github.com/shridarpatil/tring/internal/ivr"
 	"github.com/shridarpatil/tring/internal/media/room"
 	"github.com/shridarpatil/tring/internal/media/sfu"
@@ -466,4 +471,312 @@ func TestConnectFollowsDialRules(t *testing.T) {
 	if _, err := srv.Connect(context.Background(), uuid.New(), "050-123-4567", "9812345678"); !errors.Is(err, errDialInvalidNumber) {
 		t.Errorf("a foreign number without its country code: err = %v, want errDialInvalidNumber", err)
 	}
+}
+
+// TestControlThroughQueue runs the control handler behind ctlq.Serve, as the
+// gateway does, and checks the api side gets the handler's own answers.
+// Not parallel: it shares the signaling tests' Redis DB, which others flush.
+func TestControlThroughQueue(t *testing.T) {
+	rdb := testRedis(t)
+	s := newConnectServer(t, newConnectOriginator(), newConnectCallLog())
+	h := s.ControlHandler()
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Go(func() { ctlq.Serve(ctx, rdb, "gw-queue", h, s.ReserveCall, s.log) })
+	wg.Go(func() {
+		gwbeat.Run(ctx, rdb, func() gwbeat.Info {
+			calls, draining := s.Load()
+			return gwbeat.Info{ID: "gw-queue", Calls: calls, Draining: draining}
+		}, s.HeldRooms)
+	})
+	t.Cleanup(func() { cancel(); wg.Wait() })
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		live, _ := gwbeat.Live(context.Background(), rdb)
+		if len(live) == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("gateway never listed")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	tok := controlToken(t, authtoken.AudControl, uuid.New(), time.Minute)
+	c := ctlq.NewClient(rdb)
+	rctx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer rcancel()
+
+	rep, err := c.All(rctx, "/control/transfer", tok, []byte(`{"room":"no-such-room","sip":"agent1","to_sip":"agent2"}`))
+	if err != nil || rep.Status != http.StatusNotFound {
+		t.Fatalf("transfer: %+v, %v; want 404", rep, err)
+	}
+
+	bad := `{"agent_number":"1","client_number":"9812345678"}` // not a phone number
+	req := httptest.NewRequest(http.MethodPost, "/control/connect", strings.NewReader(bad))
+	req.Header.Set("Authorization", "Bearer "+tok)
+	direct := httptest.NewRecorder()
+	h.ServeHTTP(direct, req)
+	if direct.Code < 400 || direct.Code >= 500 {
+		t.Fatalf("direct connect status %d, want 4xx", direct.Code)
+	}
+	rep, err = c.Any(rctx, "/control/connect", tok, []byte(bad))
+	if err != nil || rep.Status != direct.Code {
+		t.Fatalf("connect: %+v, %v; want %d", rep, err, direct.Code)
+	}
+}
+
+// blockedPops counts the clients blocked in BLPOP on rdb's DB. CLIENT LIST
+// shows every client's last command on the whole server, so a line counts
+// only when it is in this DB and flagged blocked (b).
+func blockedPops(rdb *redis.Client) int {
+	db := "db=" + strconv.Itoa(rdb.Options().DB)
+	n := 0
+	for _, line := range strings.Split(rdb.ClientList(context.Background()).Val(), "\n") {
+		var inDB, blocked, blpop bool
+		for _, f := range strings.Fields(line) {
+			switch {
+			case f == db:
+				inDB = true
+			case strings.HasPrefix(f, "flags="):
+				blocked = strings.Contains(strings.TrimPrefix(f, "flags="), "b")
+			case f == "cmd=blpop":
+				blpop = true
+			}
+		}
+		if inDB && blocked && blpop {
+			n++
+		}
+	}
+	return n
+}
+
+// A gateway waiting for control jobs holds no phone slot: with room for one
+// call, an inbound pull still finds that slot free.
+func TestIdleControlQueueLeavesSlotForInbound(t *testing.T) {
+	rdb := testRedis(t)
+	sf, err := sfu.New(sfu.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := New(Config{SFU: sf, Inbound: &Inbound{Max: 1}})
+	var asked atomic.Int32
+	take := func(path string) (func(), bool) { asked.Add(1); return s.ReserveCall(path) }
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Go(func() { ctlq.Serve(ctx, rdb, "gw-idle", s.ControlHandler(), take, s.log) })
+	t.Cleanup(func() { cancel(); wg.Wait() })
+	deadline := time.Now().Add(3 * time.Second)
+	for blockedPops(rdb) < 2 || asked.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the control queue's pops never blocked after asking for room")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !s.CanTakeCall() {
+		t.Fatal("an idle control queue is holding the only phone slot")
+	}
+}
+
+// waitPortCalls waits for the gateway's phone-port count to reach want.
+func waitPortCalls(t *testing.T, s *Server, want int64) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for s.portCalls.Load() != want {
+		if time.Now().After(deadline) {
+			t.Fatalf("port count = %d, want %d", s.portCalls.Load(), want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// A connect call holds two phone ports (agent and client legs) for its whole
+// life: it counts two against inbound pulls and control reservations, and
+// the count returns to zero when it ends.
+func TestConnectCountsTwoPorts(t *testing.T) {
+	agent, client := newConnectLeg("out-agent"), newConnectLeg("out-client")
+	o := newConnectOriginator(agent, client)
+	cl := newConnectCallLog()
+	srv := newConnectServer(t, o, cl)
+	srv.cfg.Inbound = &Inbound{Max: 3}
+	if _, err := srv.Connect(context.Background(), uuid.New(), "9876543210", "09812345678"); err != nil {
+		t.Fatal(err)
+	}
+	<-o.dialed
+	<-o.dialed
+	waitPortCalls(t, srv, 2)
+	if !srv.inboundSlot() {
+		t.Fatal("with 2 of 3 ports in use, an inbound pull found no slot")
+	}
+	if _, ok := srv.ReserveCall("/control/connect"); ok {
+		t.Fatal("a second connect was reserved with one port free")
+	}
+	srv.cfg.Inbound.Max = 2
+	if srv.inboundSlot() {
+		t.Fatal("a connect call counted as one port: an inbound pull found a slot at 2 of 2")
+	}
+	close(client.done)
+	waitEnd(t, cl)
+	waitPortCalls(t, srv, 0)
+}
+
+// Every way a connect call fails gives back both ports.
+func TestConnectFailuresFreeBothPorts(t *testing.T) {
+	t.Run("agent not answered", func(t *testing.T) {
+		cl := newConnectCallLog()
+		srv := newConnectServer(t, newConnectOriginator(connectLeg{err: errors.New("486 Busy Here")}), cl)
+		if _, err := srv.Connect(context.Background(), uuid.New(), "9876543210", "9812345678"); err != nil {
+			t.Fatal(err)
+		}
+		waitEnd(t, cl)
+		waitPortCalls(t, srv, 0)
+	})
+	t.Run("client not answered", func(t *testing.T) {
+		cl := newConnectCallLog()
+		srv := newConnectServer(t, newConnectOriginator(newConnectLeg("out-agent"), connectLeg{err: errors.New("480 Temporarily Unavailable")}), cl)
+		if _, err := srv.Connect(context.Background(), uuid.New(), "9876543210", "9812345678"); err != nil {
+			t.Fatal(err)
+		}
+		waitEnd(t, cl)
+		waitPortCalls(t, srv, 0)
+	})
+	t.Run("agent hangs up while the client rings", func(t *testing.T) {
+		agent := newConnectLeg("out-agent")
+		o := newConnectOriginator(agent, connectLeg{})
+		o.block[1] = true
+		cl := newConnectCallLog()
+		srv := newConnectServer(t, o, cl)
+		if _, err := srv.Connect(context.Background(), uuid.New(), "9876543210", "9812345678"); err != nil {
+			t.Fatal(err)
+		}
+		<-o.dialed
+		<-o.dialed
+		waitPortCalls(t, srv, 2)
+		close(agent.done)
+		waitEnd(t, cl)
+		waitPortCalls(t, srv, 0)
+	})
+	t.Run("no call row", func(t *testing.T) {
+		cl := newConnectCallLog()
+		cl.id = uuid.Nil
+		srv := newConnectServer(t, newConnectOriginator(), cl)
+		if _, err := srv.Connect(context.Background(), uuid.New(), "9876543210", "9812345678"); !errors.Is(err, errConnectNoCDR) {
+			t.Fatalf("err = %v, want errConnectNoCDR", err)
+		}
+		waitPortCalls(t, srv, 0)
+	})
+	t.Run("draining", func(t *testing.T) {
+		srv := newConnectServer(t, newConnectOriginator(), newConnectCallLog())
+		srv.draining.Store(true)
+		if _, err := srv.Connect(context.Background(), uuid.New(), "9876543210", "9812345678"); !errors.Is(err, errDraining) {
+			t.Fatalf("err = %v, want errDraining", err)
+		}
+		waitPortCalls(t, srv, 0)
+	})
+}
+
+// ReserveCall weighs a job by the ports its call will hold: with one port
+// free it takes a click-to-call and refuses a connect.
+func TestReserveCallWeighsConnect(t *testing.T) {
+	sf, err := sfu.New(sfu.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := New(Config{SFU: sf, Inbound: &Inbound{Max: 4}})
+	s.portCalls.Add(3)
+	if _, ok := s.ReserveCall("/control/connect"); ok {
+		t.Fatal("a connect was reserved with one port free")
+	}
+	r, ok := s.ReserveCall("/control/call")
+	if !ok {
+		t.Fatal("a click-to-call was refused with one port free")
+	}
+	r()
+	s.portCalls.Add(-1)
+	r, ok = s.ReserveCall("/control/connect")
+	if !ok {
+		t.Fatal("a connect was refused with two ports free")
+	}
+	if _, ok := s.ReserveCall("/control/call"); ok {
+		t.Fatal("a connect's reservation counted as one port")
+	}
+	r()
+	if _, ok := s.ReserveCall("/control/connect"); !ok {
+		t.Fatal("releasing a connect's reservation did not free both ports")
+	}
+}
+
+// A connect job reaching a gateway with one free port goes back unrun and is
+// placed by a gateway with two.
+func TestConnectJobGoesToGatewayWithTwoPorts(t *testing.T) {
+	rdb := testRedis(t)
+	tenant := uuid.New()
+	oneFree := newConnectServer(t, newConnectOriginator(), newConnectCallLog())
+	oneFree.cfg.Inbound = &Inbound{Max: 2}
+	oneFree.portCalls.Add(1)
+	agent, client := newConnectLeg("out-agent"), newConnectLeg("out-client")
+	o := newConnectOriginator(agent, client)
+	cl := newConnectCallLog()
+	twoFree := newConnectServer(t, o, cl)
+	twoFree.cfg.Inbound = &Inbound{Max: 2}
+
+	var refusedA atomic.Int32
+	takeA := func(path string) (func(), bool) {
+		r, ok := oneFree.ReserveCall(path)
+		if !ok && path != "" {
+			refusedA.Add(1)
+		}
+		return r, ok
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Go(func() { ctlq.Serve(ctx, rdb, "gw-one", oneFree.ControlHandler(), takeA, oneFree.log) })
+	for _, id := range []string{"gw-one", "gw-two"} {
+		wg.Go(func() {
+			gwbeat.Run(ctx, rdb, func() gwbeat.Info { return gwbeat.Info{ID: id} }, func() []string { return nil })
+		})
+	}
+	t.Cleanup(func() { cancel(); wg.Wait() })
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		live, _ := gwbeat.Live(context.Background(), rdb)
+		if len(live) == 2 && blockedPops(rdb) >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("gateways never ready")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	type result struct {
+		rep ctlq.Reply
+		err error
+	}
+	res := make(chan result, 1)
+	go func() {
+		rctx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer rcancel()
+		rep, err := ctlq.NewClient(rdb).Any(rctx, "/control/connect", controlToken(t, authtoken.AudControl, tenant, time.Minute),
+			[]byte(`{"agent_number":"9876543210","client_number":"9812345678"}`))
+		res <- result{rep, err}
+	}()
+	for refusedA.Load() == 0 {
+		if time.Now().After(deadline.Add(3 * time.Second)) {
+			t.Fatal("the one-port gateway never took the job in hand")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	wg.Go(func() { ctlq.Serve(ctx, rdb, "gw-two", twoFree.ControlHandler(), twoFree.ReserveCall, twoFree.log) })
+	r := <-res
+	if r.err != nil || r.rep.Status != http.StatusCreated {
+		t.Fatalf("connect: %+v, %v; want 201 from the gateway with two free ports", r.rep, r.err)
+	}
+	if oneFree.portCalls.Load() != 1 {
+		t.Fatalf("the one-port gateway placed the call: ports %d", oneFree.portCalls.Load())
+	}
+	<-o.dialed
+	<-o.dialed
+	close(client.done)
+	waitEnd(t, cl)
 }

@@ -27,6 +27,9 @@ import (
 // connectRingTimeout bounds how long each number rings.
 const connectRingTimeout = 60 * time.Second
 
+// connectPorts is how many phone ports a connect call holds: one per leg.
+const connectPorts = 2
+
 // errConnectNoCDR: the call row couldn't be created, so the call isn't placed
 // (it would be invisible).
 var errConnectNoCDR = errors.New("could not record the call")
@@ -51,7 +54,10 @@ func (s *Server) Connect(ctx context.Context, tenant uuid.UUID, agentNumber, cli
 		return uuid.Nil, fmt.Errorf("%w: %v", errDialNoTrunk, err)
 	}
 
-	if !s.startPortCall() {
+	// Both legs' ports from the start, for the call's whole life, so the
+	// slot count can't let a second call take the client leg's port while
+	// the agent's rings.
+	if !s.startPortCalls(connectPorts) {
 		return uuid.Nil, errDraining
 	}
 
@@ -60,7 +66,7 @@ func (s *Server) Connect(ctx context.Context, tenant uuid.UUID, agentNumber, cli
 	s.cfg.Calls.StartedOutbound(ctx, tenant, string(roomID), agent, client, "", "")
 	callID := s.cfg.Calls.CallID(string(roomID))
 	if callID == uuid.Nil {
-		s.endPortCall()
+		s.endPortCalls(connectPorts)
 		return uuid.Nil, errConnectNoCDR
 	}
 	go s.runConnect(roomID, tenant, agent, client, trunks)
@@ -71,7 +77,7 @@ func (s *Server) Connect(ctx context.Context, tenant uuid.UUID, agentNumber, cli
 // either side to hang up. The agent leg dials on Connect's up-front selection
 // (trunks) so that check doesn't advance a round_robin rotation on its own.
 func (s *Server) runConnect(roomID room.RoomID, tenant uuid.UUID, agent, client string, trunks []trunkselect.Trunk) {
-	defer s.endPortCall()
+	defer s.endPortCalls(connectPorts)
 	s.sfu.SetRoomCodec(roomID, phoneCodec) // two phone legs: no browser, no transcode
 	defer s.sfu.SetRoomCodec(roomID, room.Opus)
 	octx, cancel := context.WithTimeout(context.Background(), connectRingTimeout)
@@ -170,8 +176,9 @@ func closed(ch <-chan struct{}) bool {
 	}
 }
 
-// ControlHandler serves the API-only control endpoints. cmd/tring serves it
-// on its own loopback listener (gateway_control_addr), never on the public one.
+// ControlHandler serves the API-only control endpoints. It has no listener:
+// the control queues (internal/ctlq) run each job the api pushes through it,
+// so it is never reachable over the public /rtc port.
 func (s *Server) ControlHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /control/campaign", s.handleControlCampaign)

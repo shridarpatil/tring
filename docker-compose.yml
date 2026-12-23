@@ -141,8 +141,8 @@ services:
   # them. Host networking so both can speak to FreeSWITCH on the standard
   # 127.0.0.1:8021 ESL port and the host-mapped Postgres on :5434 without
   # bridge-DNS gymnastics, and so the UDP media range exchanges media with
-  # browsers without NAT hairpinning. The app reaches the gateway's control
-  # port on loopback (TRING_GATEWAY_CONTROL_URL).
+  # browsers without NAT hairpinning. The app hands the gateway its control
+  # requests (click-to-call, connect, campaigns, transfers) through Redis.
   #
   # Browsers open /rtc on the app (TRING_GATEWAY_PUBLIC_URL = the app's URL),
   # which holds agents' presence sockets itself (a gateway restart leaves idle

@@ -32,6 +32,7 @@ import (
 	"github.com/shridarpatil/tring/internal/audiostore"
 	"github.com/shridarpatil/tring/internal/callcdr"
 	"github.com/shridarpatil/tring/internal/campaign"
+	"github.com/shridarpatil/tring/internal/ctlq"
 	"github.com/shridarpatil/tring/internal/db"
 	"github.com/shridarpatil/tring/internal/events"
 	"github.com/shridarpatil/tring/internal/flowstore"
@@ -47,15 +48,15 @@ import (
 )
 
 type gatewayRole struct {
-	d           *deps
-	sig         *signaling.Server
-	srv, ctlSrv *http.Server
-	pprofSrv    *http.Server // nil unless gateway_pprof_addr is set
-	hub         *events.Hub
-	cdr         *callcdr.Log
-	hooks       *webhook.Notifier  // nil without a database
-	stopQueue   context.CancelFunc // stops the inbound queue loops and the heartbeat
-	queueDone   sync.WaitGroup
+	d         *deps
+	sig       *signaling.Server
+	srv       *http.Server
+	pprofSrv  *http.Server // nil unless gateway_pprof_addr is set
+	hub       *events.Hub
+	cdr       *callcdr.Log
+	hooks     *webhook.Notifier  // nil without a database
+	stopQueue context.CancelFunc // stops the inbound queue loops and the heartbeat
+	queueDone sync.WaitGroup
 }
 
 func startGateway(d *deps) (*gatewayRole, error) {
@@ -309,10 +310,17 @@ func startGateway(d *deps) (*gatewayRole, error) {
 	}
 
 	// The heartbeat tells the api this gateway is alive; the queue loops pull
-	// parked calls and write the records of calls that ended before pickup.
-	// All three run until shutdown: a draining gateway pulls nothing new but
-	// still beats and still records missed calls. The presence refresh too: it
-	// keeps the agents on draining calls busy.
+	// parked calls and write the records of calls that ended before pickup;
+	// the control queues bring the api's requests (new calls from the shared
+	// list, transfers from this gateway's own). All run until shutdown, which
+	// comes after the drain: a draining gateway pulls nothing new (ReserveCall
+	// and CanTakeCall refuse) but still beats, still records missed calls and
+	// still serves its own control list, so its remaining calls can be
+	// transferred until the last one ends. Both queues pull a new call only
+	// while a phone slot is free and take the slot as soon as the call is in
+	// hand (ReserveCall, inbound pulls): one limit for both. The presence
+	// refresh runs until shutdown too: it keeps the agents on draining calls
+	// busy.
 	qctx, stopQueue := context.WithCancel(context.Background())
 	g.stopQueue = stopQueue
 	g.queueDone.Go(func() { sig.RunPresenceRefresh(qctx) })
@@ -323,6 +331,10 @@ func startGateway(d *deps) (*gatewayRole, error) {
 				return gwbeat.Info{ID: gatewayID, Calls: calls, Max: phoneMax, Draining: draining, RTC: rtcAddr}
 			}, sig.HeldRooms)
 		})
+		g.queueDone.Go(func() {
+			ctlq.Serve(qctx, d.rdb, gatewayID, sig.ControlHandler(), sig.ReserveCall, logger)
+		})
+		logger.Info("control queues: pulling", "gateway", gatewayID)
 	}
 	if inbound != nil {
 		g.queueDone.Go(func() { sig.RunInbound(qctx) })
@@ -347,15 +359,6 @@ func startGateway(d *deps) (*gatewayRole, error) {
 		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
-	// The API's control calls (two-number connect) on their own loopback
-	// listener: never reachable through gateway_addr.
-	g.ctlSrv = &http.Server{
-		Addr:              k.String("gateway_control_addr"),
-		Handler:           sig.ControlHandler(),
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       10 * time.Second,
-		IdleTimeout:       120 * time.Second,
-	}
 	if addr := k.String("gateway_pprof_addr"); addr != "" {
 		ps, err := newPprofServer(addr)
 		if err != nil {
@@ -369,13 +372,6 @@ func startGateway(d *deps) (*gatewayRole, error) {
 			}
 		}()
 	}
-	go func() {
-		logger.Info("gateway control listening", "addr", g.ctlSrv.Addr)
-		if err := g.ctlSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			logger.Error("gateway control serve failed", "err", err)
-			os.Exit(1)
-		}
-	}()
 	go func() {
 		// Both addresses, so a gateway the api can't reach (another box, a
 		// custom port, a stale advertise) is diagnosable from this one line.
@@ -439,7 +435,6 @@ func (g *gatewayRole) shutdown(ctx context.Context) {
 	httpCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	_ = g.srv.Shutdown(httpCtx)
-	_ = g.ctlSrv.Shutdown(httpCtx)
 	if g.pprofSrv != nil {
 		_ = g.pprofSrv.Shutdown(httpCtx)
 	}

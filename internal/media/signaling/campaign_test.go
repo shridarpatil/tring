@@ -307,3 +307,28 @@ func TestCampaignControlReplayDoesNotRedial(t *testing.T) {
 		t.Fatalf("replayed control request dialed %d times", n)
 	}
 }
+
+// A paused or cancelled campaign's claim comes back unclaimed: the request is
+// still accepted (the api must not retry it), nothing is dialed and the slot
+// taken before the claim is given back, so the queue keeps pulling.
+func TestCampaignRefusedClaimDialsNothing(t *testing.T) {
+	t.Parallel()
+	s, m, o := campaignFixture(t, newConnectLeg("customer"), "/missing.ogg")
+	m.claimed = true // Claim now answers claimed=false
+	r := httptest.NewRequest("POST", "/control/campaign", strings.NewReader(`{"attempt_id":"`+m.a.ID.String()+`"}`))
+	r.Header.Set("Authorization", "Bearer "+controlToken(t, authtoken.AudControl, uuid.New(), time.Minute))
+	w := httptest.NewRecorder()
+	s.ControlHandler().ServeHTTP(w, r)
+	if w.Code != 202 {
+		t.Fatalf("status=%d %s", w.Code, w.Body.String())
+	}
+	o.mu.Lock()
+	n := o.n
+	o.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("refused claim dialed %d times", n)
+	}
+	if calls, _ := s.Load(); calls != 0 {
+		t.Fatalf("Load reports %d calls after a refused claim", calls)
+	}
+}

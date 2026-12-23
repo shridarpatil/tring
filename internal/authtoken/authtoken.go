@@ -26,8 +26,8 @@ const (
 	// AudSupervisor: a console operator's single-use token to join one live
 	// call (monitor, whisper, barge), pinned to a room.
 	AudSupervisor = "tring.supervisor"
-	// AudControl: the api's per-request token for the gateway's loopback
-	// control port. Never handed to a client.
+	// AudControl: the api's per-request token on each control job it
+	// queues for a gateway. Never handed to a client.
 	AudControl = "tring.control"
 	// AudConsole: a logged-in console user's session.
 	AudConsole = "tring.console"

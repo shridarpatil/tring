@@ -99,14 +99,6 @@ var defaults = map[string]any{
 	// Empty = per-call ports from the range.
 	"gateway_udp_mux_port": "",
 
-	// gateway_control_addr is the gateway's loopback-only listener for the
-	// API's control calls (click-to-call, two-number connect, campaign calls,
-	// live-call transfer: POST /control/{call,connect,campaign,transfer}), and
-	// gateway_control_url is where the API reaches it. Kept off gateway_addr,
-	// which serves /rtc to the api's relay.
-	"gateway_control_addr": "127.0.0.1:8089",
-	"gateway_control_url":  "http://127.0.0.1:8089",
-
 	// gateway_rtc_advertise is the private host:port where the api reaches this
 	// gateway's /rtc to relay a socket to it. Empty (the default): the gateway
 	// works it out, the port of gateway_addr on the address it reaches Redis

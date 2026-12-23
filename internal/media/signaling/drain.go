@@ -125,8 +125,9 @@ func (s *Server) endCallRecord(rid room.RoomID) {
 }
 
 // activeCalls counts the live calls: web rooms (which include phone rooms an
-// agent has joined) plus phone/connect calls running outside the room manager.
-// A call can be counted twice; Drain only needs zero vs not.
+// agent has joined) plus the phone ports held by calls running outside the
+// room manager (a connect call holds two). A call can be counted twice;
+// Drain only needs zero vs not.
 // Load reports this gateway's live calls and whether it is draining, for its
 // heartbeat (internal/gwbeat).
 func (s *Server) Load() (calls int, draining bool) {
@@ -140,13 +141,21 @@ func (s *Server) activeCalls() int {
 // startPortCall counts a phone/connect call for Drain. false → the gateway is
 // draining and the call must be refused. Counting before checking means Drain
 // can't see zero while a call slips in.
-func (s *Server) startPortCall() bool {
-	s.portCalls.Add(1)
+func (s *Server) startPortCall() bool { return s.startPortCalls(1) }
+
+func (s *Server) endPortCall() { s.endPortCalls(1) }
+
+// startPortCalls counts a call holding n phone ports (a connect call holds
+// two: the agent's leg and the client's), as startPortCall. portCalls is also
+// the phone-slot count against the gateway's limit (usedSlotsLocked), so it
+// counts ports, not calls.
+func (s *Server) startPortCalls(n int64) bool {
+	s.portCalls.Add(n)
 	if s.draining.Load() {
-		s.portCalls.Add(-1)
+		s.portCalls.Add(-n)
 		return false
 	}
 	return true
 }
 
-func (s *Server) endPortCall() { s.portCalls.Add(-1) }
+func (s *Server) endPortCalls(n int64) { s.portCalls.Add(-n) }
