@@ -395,7 +395,7 @@ gateway's UDP media ports (public).
 - **Two gateway IPs, don't conflate:** `TRING_PUBLIC_IP` is browser-facing (pion
   rewrites the host ICE candidate to it — public/elastic IP). `TRING_FSPLUG_SIP_ADVERTISE`
   is FS-facing (where FreeSWITCH sends a pulled call — the gateway's private
-  IP, inside `TRING_GATEWAY_CIDRS`; keep `127.0.0.1` when both share a host). `TRING_GATEWAY_PUBLIC_URL` is the
+  IP, inside `TRING_GATEWAY_CIDRS`; left unset, the gateway uses the address it reaches FreeSWITCH from, which is `127.0.0.1` when both share a host). `TRING_GATEWAY_PUBLIC_URL` is the
   browser-reachable `/rtc` URL: the api's, not the gateway's.
 - **STUN is off and usually unneeded** — calls aren't P2P; the browser connects
   to the gateway (a public server), which learns the reflexive address itself

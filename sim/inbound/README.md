@@ -68,7 +68,7 @@ real stack up.
 4. **Confirm FreeSWITCH's external profile is reachable** on
    `:5080` (`vars.xml: external_sip_port=5080`), that the api and
    Redis are up (the inbound queue), and that the gateway's
-   `TRING_FSPLUG_SIP_ADVERTISE` (default `127.0.0.1`) is inside
+   address for FreeSWITCH (`TRING_FSPLUG_SIP_ADVERTISE`, or the one it works out: `127.0.0.1` on one machine) is inside
    `TRING_GATEWAY_CIDRS`.
 
 5. **Run the gated test:**

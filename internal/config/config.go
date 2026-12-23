@@ -184,9 +184,13 @@ var defaults = map[string]any{
 	// profile SIP port (vars.xml external_sip_port). The gateway's SIP UAS
 	// convention is :5090. FreeSWITCH is told where to send each pulled call
 	// (fsplug_sip_advertise on this port), so nothing else has to match it.
+	// fsplug_sip_advertise is empty by default: the gateway uses the address
+	// it reaches FreeSWITCH (fsplug_fs_sip) from, so gateways on separate boxes
+	// each give their own without per-box config. Set it only when that is
+	// not an address FreeSWITCH can reach (a bridge network, NAT).
 	"fsplug_enabled":       false,
 	"fsplug_sip_listen":    ":5090",
-	"fsplug_sip_advertise": "127.0.0.1",
+	"fsplug_sip_advertise": "",
 	"fsplug_rtp_min":       12000,
 	"fsplug_rtp_max":       12100,
 	"fsplug_fs_sip":        "127.0.0.1:5060",

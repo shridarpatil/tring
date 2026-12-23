@@ -179,13 +179,14 @@ func startGateway(d *deps) (*gatewayRole, error) {
 		redisAddr = k.String("redis_addr")
 	}
 	rtcAddr := rtcAdvertise(k.String("gateway_rtc_advertise"), k.String("gateway_addr"), redisAddr, nil)
+	sipAddr := sipAdvertise(k.String("fsplug_sip_advertise"), k.String("fsplug_fs_sip"), nil)
 	phoneMax := k.Int("fsplug_rtp_max") - k.Int("fsplug_rtp_min") + 1 // one RTP port per call
 	var inbound *signaling.Inbound
 	if k.Bool("fsplug_enabled") && didResolver != nil {
 		if d.rdb == nil {
 			logger.Error("redis unavailable: this gateway takes no inbound phone calls (the inbound queue needs it)")
 		} else {
-			target, terr := sipTarget(k.String("fsplug_sip_advertise"), k.String("fsplug_sip_listen"))
+			target, terr := sipTarget(sipAddr, k.String("fsplug_sip_listen"))
 			if terr != nil {
 				return nil, terr
 			}
@@ -284,7 +285,7 @@ func startGateway(d *deps) (*gatewayRole, error) {
 			}
 			plug, perr := fsplug.New(fsplug.Config{
 				SIPListen:    k.String("fsplug_sip_listen"),
-				SIPAdvertise: k.String("fsplug_sip_advertise"),
+				SIPAdvertise: sipAddr,
 				RTPMin:       k.Int("fsplug_rtp_min"),
 				RTPMax:       k.Int("fsplug_rtp_max"),
 				OpusPT:       111,
@@ -305,7 +306,7 @@ func startGateway(d *deps) (*gatewayRole, error) {
 					logger.Error("fsplug SIP server stopped", "err", rerr)
 				}
 			}()
-			logger.Info("fsplug enabled", "sip", k.String("fsplug_sip_listen"))
+			logger.Info("fsplug enabled", "sip", k.String("fsplug_sip_listen"), "advertise", sipAddr)
 		}
 	}
 

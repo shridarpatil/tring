@@ -49,3 +49,36 @@ func TestLocalAddrForLoopback(t *testing.T) {
 		t.Fatalf("local address for 127.0.0.1 = %v, want loopback", a)
 	}
 }
+
+// TestSIPAdvertise: an explicit setting wins; otherwise the gateway gives
+// FreeSWITCH the address it reaches it from, and loopback when that cannot
+// be found, which only ever reaches a FreeSWITCH on the same box.
+func TestSIPAdvertise(t *testing.T) {
+	from := func(ip string) func(string) (netip.Addr, error) {
+		return func(string) (netip.Addr, error) { return netip.MustParseAddr(ip), nil }
+	}
+	fails := func(string) (netip.Addr, error) { return netip.Addr{}, errors.New("no route") }
+	for _, tc := range []struct {
+		name, set, fsSIP string
+		local            func(string) (netip.Addr, error)
+		want             string
+	}{
+		{"explicit setting wins", "10.9.9.9", "10.0.0.5:5060", from("10.0.0.11"), "10.9.9.9"},
+		{"same box: freeswitch over loopback", "", "127.0.0.1:5060", from("127.0.0.1"), "127.0.0.1"},
+		{"own box: private address", "", "10.0.0.5:5060", from("10.0.0.11"), "10.0.0.11"},
+		{"no freeswitch address", "", "", from("10.0.0.11"), "127.0.0.1"},
+		{"local address unknown", "", "10.0.0.5:5060", fails, "127.0.0.1"},
+		{"unspecified is not an address to give out", "", "10.0.0.5:5060", from("0.0.0.0"), "127.0.0.1"},
+		{"ipv4-mapped is unmapped", "", "10.0.0.5:5060", from("::ffff:10.0.0.11"), "10.0.0.11"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := sipAdvertise(tc.set, tc.fsSIP, tc.local)
+			if got != tc.want {
+				t.Fatalf("sipAdvertise = %q, want %q", got, tc.want)
+			}
+			if _, err := sipTarget(got, ":5090"); err != nil {
+				t.Fatalf("sipTarget refuses %q: %v", got, err)
+			}
+		})
+	}
+}
