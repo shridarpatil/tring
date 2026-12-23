@@ -148,10 +148,17 @@ them. A request that starts a new call (two-number connect, click-to-call, a
 campaign attempt) goes on one shared list, `tring:ctl:calls`, and a gateway
 that is not draining and has a free phone slot pulls the oldest. Outbound calls
 in progress count against a gateway's phone limit together with inbound ones,
-since each holds one port of its `fsplug_rtp_min..max` range. A transfer of a
+since each holds a port of its `fsplug_rtp_min..max` range: a connect call
+holds two (the agent's leg and the client's) and counts as two, and a gateway
+with one free slot leaves a connect for one with two. Legs an IVR dial node or
+an agent's dial-out from the web widget places are not counted. A connect or
+click-to-call that finds every gateway at its limit waits for a slot, up to
+its 10 s deadline, then answers 502. A transfer of a
 live call goes to every live gateway's own list, `tring:ctl:gw:<id>`, and the
-gateway holding the call answers; a draining gateway still reads its own list,
-so its calls can be transferred until the last one ends. The gateway runs each
+gateway holding the call answers. The api returns that answer as soon as it
+arrives, without waiting for the other gateways, and takes their unread jobs
+back off their lists; a draining gateway still reads its own list, so its
+calls can be transferred until the last one ends. The gateway runs each
 job through its control handler in-process and pushes the reply to
 `tring:ctl:reply:<job id>`, where the api waits for it: up to 10 s for connect,
 click-to-call and transfer, 3 s for a campaign attempt. With no live gateway
