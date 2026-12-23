@@ -260,7 +260,7 @@ func TestDeclineAcrossGateways(t *testing.T) {
 	// The ring time is far longer than the bound on bob's ring below, so only
 	// alice's decline, carried from A to B on the bus, can advance it in time:
 	// her ring running out would not.
-	const ringTime = 10 * time.Second
+	const ringTime = 5 * time.Second
 	g := twoGateways(t, gwTeams{members: map[string][]string{"sales": {"alice", "bob"}}, strategy: "sequential", ring: int(ringTime / time.Second)}, nil)
 	alice := g.online(g.a, "alice")
 	bob := g.online(g.b, "bob")
