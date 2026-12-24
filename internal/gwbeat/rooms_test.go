@@ -201,7 +201,7 @@ func TestInfoRoundTripsWithoutRTC(t *testing.T) {
 		t.Fatalf("info = %+v", i)
 	}
 	raw, _ := json.Marshal(Info{ID: "g"})
-	if string(raw) != `{"id":"g","calls":0,"max":0,"draining":false}` {
+	if string(raw) != `{"id":"g","calls":0,"phone":0,"max":0,"draining":false}` {
 		t.Fatalf("marshal = %s", raw)
 	}
 }

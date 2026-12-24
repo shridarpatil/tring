@@ -10,6 +10,8 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+
+	"github.com/shridarpatil/tring/internal/ctlq"
 )
 
 // Call control (hold/resume; later transfer/conference). Two entry points reach
@@ -201,6 +203,11 @@ func (s *Server) handleSdkTransfer(w http.ResponseWriter, r *http.Request) {
 	rep, err := s.gatewayPost(r.Context(), claims.TenantID, "/control/transfer", map[string]string{
 		"room": roomID, "sip": claims.SipUsername, "to_sip": req.ToSip, "to_team": req.ToTeam,
 	})
+	if errors.Is(err, ctlq.ErrNoGateway) {
+		s.log.Warn("transfer: no gateway is running", "path", "/control/transfer")
+		writeError(w, http.StatusBadGateway, "media gateway unavailable")
+		return
+	}
 	if err != nil {
 		s.log.Error("transfer: gateway unreachable", "path", "/control/transfer", "err", err)
 		writeError(w, http.StatusBadGateway, "media gateway unavailable")

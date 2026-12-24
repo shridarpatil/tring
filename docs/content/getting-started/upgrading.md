@@ -15,6 +15,10 @@ The `tring-gateway` container drains on restart: it stops taking new calls and l
 
 The `tring` container (REST API and console) holds no calls. To restart or upgrade only it, leaving live calls alone, run `docker compose up -d tring`. It does hold agents' presence sockets: a restart disconnects every agent for a few seconds. Their widgets reconnect by themselves, and nobody is rung until they have. A `tring-gateway` restart leaves idle agents connected.
 
+## One-time: a full fleet answers 503
+
+From this release a two-number connect or click-to-call that finds every gateway at its phone limit answers `503` `all phone lines are busy, try again` at once. Before, it waited up to 10 s and answered `502` `media gateway unavailable`. Nothing was dialled, so a CRM can send the request again. A request that finds a gateway with room but loses the slot still waits and answers `502` as before. No settings change; if your integration treats only `502` as "call not placed", add `503`.
+
 ## One-time: control requests go through Redis
 
 From this release the api's requests to a gateway (two-number connect, click-to-call, campaign attempts and transferring a live call through the API) go through queues in Redis instead of the gateway's control port. See [control requests from the api](/tring/getting-started/configuration/#control-requests-from-the-api).

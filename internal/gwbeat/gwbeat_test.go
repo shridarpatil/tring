@@ -67,3 +67,19 @@ func TestDeadGatewayDropsOut(t *testing.T) {
 		t.Fatalf("dead gateway's ID left in the set")
 	}
 }
+
+func TestFull(t *testing.T) {
+	for _, c := range []struct {
+		i    Info
+		want bool
+	}{
+		{Info{Phone: 3, Max: 4}, false},
+		{Info{Phone: 4, Max: 4}, true},
+		{Info{Phone: 5, Max: 4}, true},
+		{Info{Phone: 9}, false}, // no limit known
+	} {
+		if got := c.i.Full(); got != c.want {
+			t.Errorf("%+v.Full() = %v, want %v", c.i, got, c.want)
+		}
+	}
+}

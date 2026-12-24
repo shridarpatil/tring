@@ -38,8 +38,9 @@ const idsKey = "tring:gw:ids"
 // Info is what a gateway announces about itself.
 type Info struct {
 	ID       string `json:"id"`
-	Calls    int    `json:"calls"`         // live calls
-	Max      int    `json:"max"`           // phone calls it takes at once (0: no limit known)
+	Calls    int    `json:"calls"`         // load, for picking the least busy gateway; a phone call an agent has joined counts twice
+	Phone    int    `json:"phone"`         // phone slots in use, counted as Max counts them (a connect call holds two)
+	Max      int    `json:"max"`           // phone slots it has (0: no limit known)
 	Draining bool   `json:"draining"`      // shutting down: takes no new calls
 	RTC      string `json:"rtc,omitempty"` // private host:port of this gateway's /rtc; empty: cannot be relayed to
 }
@@ -131,3 +132,7 @@ func Live(ctx context.Context, rdb *redis.Client) ([]Info, error) {
 	}
 	return out, nil
 }
+
+// Full reports whether i has no free phone slot. A gateway with no known
+// limit is never full.
+func (i Info) Full() bool { return i.Max > 0 && i.Phone >= i.Max }
