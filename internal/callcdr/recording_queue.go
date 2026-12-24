@@ -52,7 +52,18 @@ type recordingJob struct {
 	// are omitted by jobs spooled before they existed, which send nothing.
 	EndHook  uuid.UUID `json:"end_webhook_id,omitempty"`
 	Notified bool      `json:"notified,omitempty"`
+
+	// tries and retryAt track this process's retries of a failed job; a
+	// restart starts the count again from the spooled manifest.
+	tries   int
+	retryAt time.Time
 }
+
+// recordingRetries is how long a failed job waits before each further try. A
+// store or encoder hiccup usually clears within these; a job that fails them
+// all stays spooled for the next gateway start, so it cannot spin forever on
+// bad media.
+var recordingRetries = []time.Duration{5 * time.Second, 20 * time.Second, 60 * time.Second}
 
 type recordingQueue struct {
 	dir     string
@@ -67,6 +78,8 @@ type recordingQueue struct {
 	workers int
 	idle    chan struct{}
 	closing bool
+	// retries is the wait before each retry of a failed job (recordingRetries).
+	retries []time.Duration
 }
 
 func newRecordingQueue(dir string, limit int, run func(context.Context, *recordingJob) error, logger *slog.Logger) *recordingQueue {
@@ -77,7 +90,8 @@ func newRecordingQueue(dir string, limit int, run func(context.Context, *recordi
 	idle := make(chan struct{})
 	close(idle)
 	return &recordingQueue{dir: filepath.Join(dir, ".pending-recordings"), limit: limit,
-		log: logger, run: run, ctx: ctx, cancel: cancel, known: make(map[string]bool), idle: idle}
+		log: logger, run: run, ctx: ctx, cancel: cancel, known: make(map[string]bool), idle: idle,
+		retries: recordingRetries}
 }
 
 func (q *recordingQueue) path(j *recordingJob) string {
@@ -156,15 +170,39 @@ func (q *recordingQueue) work() {
 			q.mu.Unlock()
 			return
 		}
-		j := q.pending[0]
-		q.pending[0] = nil
-		q.pending = q.pending[1:]
+		i, wait := q.nextLocked(time.Now())
+		if i < 0 {
+			// Only jobs waiting for a retry are left: sleep until the first is
+			// due. The worker stays counted, so close() keeps waiting for them.
+			q.mu.Unlock()
+			t := time.NewTimer(wait)
+			select {
+			case <-t.C:
+			case <-q.ctx.Done():
+				t.Stop()
+			}
+			continue
+		}
+		j := q.pending[i]
+		q.pending = append(q.pending[:i], q.pending[i+1:]...)
 		q.mu.Unlock()
 		start := time.Now()
 		q.log.Info("cdr: recording processing", "call", j.CallID, "wait", start.Sub(j.QueuedAt))
 		err := q.run(q.ctx, j)
 		if err == nil {
 			err = os.Remove(q.path(j))
+		}
+		if err != nil && q.ctx.Err() == nil && j.tries < len(q.retries) {
+			// A failing store or encoder often recovers within seconds, and a
+			// gateway that is stopping for good has no next start to retry in.
+			in := q.retries[j.tries]
+			j.tries++
+			j.retryAt = time.Now().Add(in)
+			q.log.Warn("cdr: recording job failed, will retry", "call", j.CallID, "try", j.tries, "in", in, "err", err)
+			q.mu.Lock()
+			q.pending = append(q.pending, j)
+			q.mu.Unlock()
+			continue
 		}
 		if err != nil {
 			// Do not spin on bad media or a failing store. Leave the durable job
@@ -177,6 +215,22 @@ func (q *recordingQueue) work() {
 		delete(q.known, j.LegID)
 		q.mu.Unlock()
 	}
+}
+
+// nextLocked returns the index of the first pending job that may run now, or
+// -1 and how long until the earliest retry is due. q.pending is not empty.
+func (q *recordingQueue) nextLocked(now time.Time) (int, time.Duration) {
+	wait := time.Duration(-1)
+	for i, j := range q.pending {
+		d := j.retryAt.Sub(now)
+		if d <= 0 {
+			return i, 0
+		}
+		if wait < 0 || d < wait {
+			wait = d
+		}
+	}
+	return -1, wait
 }
 
 // ResumeRecordings retries jobs left by a stopped gateway. Call once on startup,
@@ -243,8 +297,9 @@ func (q *recordingQueue) validate(j *recordingJob, name string) error {
 	return nil
 }
 
-// CloseRecordings drains queued work until ctx expires, then cancels active
-// encoders/uploads. Unfinished jobs remain on disk. Call after call admission
+// CloseRecordings drains queued work, retries of failed jobs included, until
+// ctx expires, then cancels active encoders/uploads. Unfinished jobs remain on
+// disk. Call after call admission
 // and live rooms have stopped, before closing the database.
 func (l *Log) CloseRecordings(ctx context.Context) error { return l.recordings.close(ctx) }
 
