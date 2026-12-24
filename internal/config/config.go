@@ -120,7 +120,9 @@ var defaults = map[string]any{
 	"media_grace_seconds": 30,
 	// gateway_drain_seconds: on SIGTERM the gateway stops taking new calls and
 	// waits this long for live ones to end before exiting. docker-compose's
-	// gateway stop_grace_period must be longer.
+	// gateway stop_grace_period must be longer. Negative = no limit: it waits
+	// for every call to end and every recording to be stored, for a gateway
+	// that is removed for good (autoscaling).
 	"gateway_drain_seconds": 300,
 	// rtc_dev_tokens mounts an UNAUTHENTICATED agent-token mint at /rtc/dev-token
 	// so the local test client (examples/rtc-test.html) works with `make gateway`

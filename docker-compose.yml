@@ -204,7 +204,8 @@ services:
     # docker stop waits this long before SIGKILL. On SIGTERM the gateway
     # stops taking new calls and lets live ones finish for up to
     # TRING_GATEWAY_DRAIN_SECONDS (default 300), then ends the rest (≤10s) and
-    # flushes recordings (≤20s); keep this above drain + ~40s.
+    # flushes recordings (≤20s); keep this above drain + ~40s. With
+    # TRING_GATEWAY_DRAIN_SECONDS=-1 (no limit) this is the only cap.
     stop_grace_period: 345s
     # After the app, which migrates the schema the gateway reads (the gateway
     # waits for it either way; this only saves the wait on a first start).

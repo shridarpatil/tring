@@ -111,7 +111,7 @@ The gateway role runs browser WebRTC, the IVR, agent routing and call records. B
 | `TRING_GATEWAY_UDP_MUX_PORT` | empty | Serve all browser media on shared UDP ports instead of a port per call: one port (`10000`) or a small range (`10000-10003`, at most 64). Recommended: with per-call ports, a few dozen idle connections can use up the range and block new calls. One port carries a few thousand calls; each port in a range adds its own socket and reader, and calls are spread across them in turn, so use a range if one port drops packets under load. Open just these ports. Two gateways on one host need different ports. The gateway asks for an 8 MB receive buffer on each; Linux caps that at `net.core.rmem_max` (default about 208 KB), so raise it on the gateway host: `sysctl -w net.core.rmem_max=8388608` (persist it in `/etc/sysctl.d/`). If `RcvbufErrors` in `/proc/net/snmp` keeps rising under load, packets are being dropped. |
 | `TRING_GATEWAY_REQUIRE_AUTH` | `true` | When `true`, the gateway will not start without Redis (see the note above). `/rtc` always requires a signed token regardless of this setting. Keep it `true`. |
 | `TRING_MEDIA_GRACE_SECONDS` | `30` | How long a dropped participant's slot is held so a page refresh can rejoin the same call. See [page-refresh grace](/tring/features/web-calling/#page-refresh-grace). |
-| `TRING_GATEWAY_DRAIN_SECONDS` | `300` | On `docker stop` (SIGTERM) the gateway stops taking new calls and waits up to this long for live calls to end. Calls still up after that are ended (callers and agents get a hangup, call records settle as a system end, recordings are finalized) before it exits. Meanwhile it takes no new web call, inbound phone call, connect, click-to-call or campaign attempt (a transfer of one of its live calls still works), and `/healthz` returns 503. Keep the gateway's `stop_grace_period` in `docker-compose.yml` (`345s`) about 40s above it, or Docker kills it before the remaining calls are ended. |
+| `TRING_GATEWAY_DRAIN_SECONDS` | `300` | On `docker stop` (SIGTERM) the gateway stops taking new calls and waits up to this long for live calls to end. Calls still up after that are ended (callers and agents get a hangup, call records settle as a system end, recordings are finalized) before it exits. Meanwhile it takes no new web call, inbound phone call, connect, click-to-call or campaign attempt (a transfer of one of its live calls still works), and `/healthz` returns 503. Keep the gateway's `stop_grace_period` in `docker-compose.yml` (`345s`) about 40s above it, or Docker kills it before the remaining calls are ended. Set `-1` for no limit, on a gateway that is removed for good (an autoscaled instance): it waits for every live call to end and for every recording to be merged and stored, retries included, and only then exits. What decides how long it may take is then the orchestrator's kill timeout (Docker's `stop_grace_period`, Nomad's `kill_timeout` with the client's `max_kill_timeout` raised to match), so set that to the longest call you are willing to wait for. A second SIGTERM ends the wait at once. |
 | `TRING_GATEWAY_PPROF_ADDR` | empty | Serves Go runtime profiles (`/debug/pprof/`) for finding where the gateway's CPU and memory go. Empty is off. Only a loopback address is accepted (`127.0.0.1:6060`); the gateway refuses to start with anything else. Idle until a profile is requested, so it can stay set. See [Profiling the gateway](#profiling-the-gateway). |
 | `TRING_RTC_DEV_TOKENS` | `false` | Mounts an **unauthenticated** token mint at `/rtc/dev-token` for the local test client. It stays on the gateway port (`:8087`), not the api. |
 | `TRING_TRUSTED_PROXIES` | empty | Comma-separated CIDRs of the reverse proxies in front of the **api**. Only `X-Forwarded-For` hops inside these ranges are trusted when logging the client IP and rate limiting console login. Empty ignores `X-Forwarded-For` entirely. |
@@ -273,10 +273,16 @@ quality, bitrate and stereo channel mapping are unchanged. This bounds parallel
 work, not CPU usage as a percentage. A burst of hangups can delay recording
 availability. Logs report queue depth, wait time and processing time.
 
+A merge or upload that fails is tried again after 5, 20 and 60 seconds. A job
+that fails all of those keeps its job file and source files and is retried on
+the next gateway start; monitor `recording job retained for restart recovery`
+errors and spool disk space. On a gateway that will not start again on the same
+disk (an autoscaled instance), such a job is lost with the instance.
+
 The gateway drains recordings for up to 20 seconds during shutdown, then cancels
-active work. Unfinished jobs resume on startup. Failed merges/uploads retain
-their job and source files and are retried on the next gateway start; monitor
-`recording job retained for restart recovery` errors and spool disk space.
+active work; unfinished jobs resume on startup. With
+`TRING_GATEWAY_DRAIN_SECONDS=-1` there is no 20-second limit: it waits until
+every job has finished or used up its retries.
 Use one gateway writer per spool (the API can share it for serving recordings).
 No database schema change is required.
 

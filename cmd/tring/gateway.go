@@ -407,12 +407,22 @@ func sipTarget(advertise, listen string) (string, error) {
 const endCallsTimeout = 10 * time.Second
 
 // drain takes no new calls and lets the live ones finish, up to
-// gateway_drain_seconds, then ends whatever is still up. Keep compose's
-// stop_grace_period above gateway_drain_seconds + endCallsTimeout + the
-// recording flush in shutdown, or Docker SIGKILLs mid-drain. It returns the
-// calls still live when it gave up.
+// gateway_drain_seconds, then ends whatever is still up. A negative
+// gateway_drain_seconds sets no limit: it returns only when the last call has
+// ended, which is what a gateway that is being removed for good wants. Keep
+// compose's stop_grace_period (or the orchestrator's kill timeout) above
+// gateway_drain_seconds + endCallsTimeout + the recording flush in shutdown,
+// or the gateway is killed mid-drain. It returns the calls still live when it
+// gave up.
 func (g *gatewayRole) drain(ctx context.Context) int {
-	dctx, cancel := context.WithTimeout(ctx, time.Duration(g.d.k.Int("gateway_drain_seconds"))*time.Second)
+	secs := g.d.k.Int("gateway_drain_seconds")
+	if secs < 0 {
+		g.d.log.Info("draining with no time limit: waiting for every call to end")
+		g.sig.Drain(ctx)
+		g.d.log.Info("drained, shutting down")
+		return 0
+	}
+	dctx, cancel := context.WithTimeout(ctx, time.Duration(secs)*time.Second)
 	defer cancel()
 	left := g.sig.Drain(dctx)
 	if left == 0 {
@@ -428,6 +438,10 @@ func (g *gatewayRole) drain(ctx context.Context) int {
 	return left
 }
 
+// recordingFlush is how long a stopping gateway with a drain limit waits for
+// recordings still being merged or uploaded.
+const recordingFlush = 20 * time.Second
+
 func (g *gatewayRole) shutdown(ctx context.Context) {
 	// Stop pulling and drop the heartbeat first: the api then returns any call
 	// still on its way here to the queue for another gateway.
@@ -441,7 +455,13 @@ func (g *gatewayRole) shutdown(ctx context.Context) {
 	}
 	g.hub.Close()
 	if g.cdr != nil {
-		recordingCtx, stop := context.WithTimeout(ctx, 20*time.Second)
+		// With no drain limit the gateway may be going away for good (an
+		// autoscaled instance), so every recording is finished, retries
+		// included, before it exits: what is left on its disk is lost.
+		recordingCtx, stop := ctx, context.CancelFunc(func() {})
+		if g.d.k.Int("gateway_drain_seconds") >= 0 {
+			recordingCtx, stop = context.WithTimeout(ctx, recordingFlush)
+		}
 		defer stop()
 		if err := g.cdr.CloseRecordings(recordingCtx); err != nil {
 			g.d.log.Warn("recordings left on disk for next startup", "err", err)

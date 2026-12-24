@@ -136,6 +136,7 @@ func TestRecordingQueueFailureRetainsCheckpointAndSources(t *testing.T) {
 		}
 		return errors.New("upload unavailable")
 	}, queueTestLogger())
+	q.retries = nil // this test is about what a job that gave up leaves behind
 	if err := q.enqueue(j); err != nil {
 		t.Fatal(err)
 	}
@@ -182,6 +183,7 @@ func TestRecordingQueueRejectsForeignCaptureOnRecovery(t *testing.T) {
 func TestFailedRecordingPreservesBothLegs(t *testing.T) {
 	dir := t.TempDir()
 	l := New(nil, nil, dir, queueTestLogger(), nil)
+	l.recordings.retries = nil // the first failure is the one under test
 	j := queueTestJob()
 	for _, role := range []string{"agent", "customer"} {
 		p := filepath.Join(dir, j.LegID+"-"+role+".ogg")
@@ -443,6 +445,7 @@ func TestRecordingReadyKeptWhenCallLookupFails(t *testing.T) {
 	dir := t.TempDir()
 	spy := &readySpy{}
 	l := New(fx.DB, nil, dir, queueTestLogger(), nil).WithWebhooks(spy)
+	l.recordings.retries = nil // the first failure is the one under test
 	j := renderedJob(t, fx, l, dir)
 	j.EndHook = uuid.New()
 	j.Published = true
@@ -458,5 +461,97 @@ func TestRecordingReadyKeptWhenCallLookupFails(t *testing.T) {
 	}
 	if strings.Contains(string(kept), `"notified":true`) {
 		t.Fatalf("job marked notified though nothing was sent: %s", kept)
+	}
+}
+
+// A job that fails is tried again by this process, and the manifest goes once
+// it succeeds: a gateway that stops for good has no next start to retry in.
+func TestRecordingQueueRetriesFailedJob(t *testing.T) {
+	var calls atomic.Int32
+	q := newRecordingQueue(t.TempDir(), 1, func(context.Context, *recordingJob) error {
+		if calls.Add(1) < 3 {
+			return errors.New("store down")
+		}
+		return nil
+	}, queueTestLogger())
+	q.retries = []time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond}
+	defer q.cancel()
+	if err := q.enqueue(queueTestJob()); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.close(context.Background()); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if got := calls.Load(); got != 3 {
+		t.Fatalf("job ran %d times, want 3", got)
+	}
+	if entries, err := os.ReadDir(q.dir); err != nil || len(entries) != 0 {
+		t.Fatalf("manifest remains after a successful retry: %v %v", entries, err)
+	}
+}
+
+// A job that fails every try is left spooled, and the queue goes idle rather
+// than spinning on it.
+func TestRecordingQueueGivesUpAfterRetries(t *testing.T) {
+	var calls atomic.Int32
+	q := newRecordingQueue(t.TempDir(), 1, func(context.Context, *recordingJob) error {
+		calls.Add(1)
+		return errors.New("bad media")
+	}, queueTestLogger())
+	q.retries = []time.Duration{time.Millisecond, time.Millisecond}
+	defer q.cancel()
+	j := queueTestJob()
+	if err := q.enqueue(j); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.close(context.Background()); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if got := calls.Load(); got != 3 {
+		t.Fatalf("job ran %d times, want 1 + 2 retries", got)
+	}
+	if _, err := os.Stat(q.path(j)); err != nil {
+		t.Fatalf("manifest of a job that never succeeded must stay: %v", err)
+	}
+}
+
+// A job waiting for its retry does not block the jobs behind it, and a close
+// whose time runs out stops waiting for the retry and keeps its manifest.
+func TestRecordingQueueRetryWaitYieldsAndCloseCancels(t *testing.T) {
+	bad := queueTestJob()
+	var okRan atomic.Int32
+	q := newRecordingQueue(t.TempDir(), 1, func(_ context.Context, j *recordingJob) error {
+		if j.LegID == bad.LegID {
+			return errors.New("store down")
+		}
+		okRan.Add(1)
+		return nil
+	}, queueTestLogger())
+	q.retries = []time.Duration{time.Hour}
+	defer q.cancel()
+	if err := q.enqueue(bad); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.enqueue(queueTestJob()); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for okRan.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the job behind a retry-waiting one never ran")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if err := q.close(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("close = %v, want deadline exceeded while a retry is pending", err)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("close took %v: it waited for the retry", time.Since(start))
+	}
+	if _, err := os.Stat(q.path(bad)); err != nil {
+		t.Fatalf("pending job's manifest must stay: %v", err)
 	}
 }
