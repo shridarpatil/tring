@@ -124,16 +124,26 @@ func (s *Server) endCallRecord(rid room.RoomID) {
 	}
 }
 
-// activeCalls counts the live calls: web rooms (which include phone rooms an
-// agent has joined) plus the phone ports held by calls running outside the
-// room manager (a connect call holds two). A call can be counted twice;
-// Drain only needs zero vs not.
-// Load reports this gateway's live calls and whether it is draining, for its
-// heartbeat (internal/gwbeat).
+// Load reports this gateway's load (activeCalls) and whether it is draining,
+// for its heartbeat (internal/gwbeat).
 func (s *Server) Load() (calls int, draining bool) {
 	return s.activeCalls(), s.draining.Load()
 }
 
+// PhoneSlots reports the phone slots in use, counted exactly as the phone
+// limit counts them (usedSlotsLocked), for the heartbeat: the api compares it
+// with the gateway's limit to tell a full gateway from one with room.
+func (s *Server) PhoneSlots() int {
+	s.pulled.mu.Lock()
+	defer s.pulled.mu.Unlock()
+	return s.usedSlotsLocked()
+}
+
+// activeCalls counts the live calls: web rooms (which include phone rooms an
+// agent has joined) plus the phone ports held by calls running outside the
+// room manager (a connect call holds two). A call can be counted twice;
+// Drain only needs zero vs not, and the heartbeat uses it only to compare
+// gateways. For capacity, use PhoneSlots.
 func (s *Server) activeCalls() int {
 	return s.rooms.Len() + int(s.portCalls.Load())
 }

@@ -344,3 +344,18 @@ func TestControlNoGateway(t *testing.T) {
 		t.Fatalf("got %d %s, want 502 media gateway unavailable", rec.Code, rec.Body)
 	}
 }
+
+// TestControlEveryGatewayFull: gateways are up but all at their phone limit.
+// Nothing was dialled, so the answer is a 503 the caller can retry on, and it
+// names the reason.
+func TestControlEveryGatewayFull(t *testing.T) {
+	f := dbtest.Setup(t)
+	s := newTestServer(f)
+	s.control = &fakeGatewayControl{err: ctlq.ErrFull}
+	rec := httptest.NewRecorder()
+	s.Router().ServeHTTP(rec, authedRequest(t, s, f, "POST", "/v1/calls/connect",
+		`{"agent_number":"9876543210","client_number":"9812345678"}`))
+	if rec.Code != http.StatusServiceUnavailable || errorOf(t, rec) != "all phone lines are busy, try again" {
+		t.Fatalf("got %d %s, want 503 all phone lines are busy, try again", rec.Code, rec.Body)
+	}
+}

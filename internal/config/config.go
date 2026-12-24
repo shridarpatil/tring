@@ -108,6 +108,13 @@ var defaults = map[string]any{
 	// relay there.
 	"gateway_rtc_advertise": "",
 
+	// metrics_addr serves the api's capacity figures at /metrics (Prometheus
+	// text): live gateways, phone slots in use and in total, calls waiting in
+	// the inbound queue. It is what an autoscaler reads to add or remove
+	// gateways. Empty = off. No authentication and no tenant data: bind it
+	// to a private address.
+	"metrics_addr": "",
+
 	// gateway_pprof_addr serves Go runtime profiles (/debug/pprof/) for
 	// profiling the gateway under load. Empty = off. Loopback only (enforced):
 	// profiles expose stack traces and heap contents.

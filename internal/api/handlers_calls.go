@@ -133,6 +133,17 @@ func (s *Server) gatewayPlace(ctx context.Context, tenantID uuid.UUID, path stri
 		s.log.Error("place call: build gateway request", "err", err)
 		return uuid.Nil, http.StatusInternalServerError, "internal error"
 	}
+	if errors.Is(err, ctlq.ErrFull) {
+		// Nothing was queued or dialled, so the caller may simply try again.
+		s.log.Warn("place call: every gateway is at its phone limit", "path", path)
+		return uuid.Nil, http.StatusServiceUnavailable, "all phone lines are busy, try again"
+	}
+	if errors.Is(err, ctlq.ErrNoGateway) {
+		// Expected while the only gateway restarts or drains: a warning, not
+		// an error someone is paged for.
+		s.log.Warn("place call: no gateway is taking calls", "path", path)
+		return uuid.Nil, http.StatusBadGateway, "media gateway unavailable"
+	}
 	if err != nil {
 		// ctlq.ErrNoReply leaves the outcome unknown (a gateway may have
 		// placed it at the last moment), as an HTTP timeout did: still a

@@ -523,3 +523,44 @@ func TestAllPushErrorIsSilent(t *testing.T) {
 		t.Fatalf("refused pushes = %d, want 1", h.refusedPush.Load())
 	}
 }
+
+// With every gateway that takes calls at its phone limit, the request is
+// refused at once and nothing is queued: the caller is not made to wait out
+// the deadline for a slot the heartbeats say is not there.
+func TestAnyEveryGatewayFull(t *testing.T) {
+	rdb := testRedis(t)
+	beat(t, rdb, gwbeat.Info{ID: "gw-a", Phone: 4, Max: 4})
+	beat(t, rdb, gwbeat.Info{ID: "gw-b", Phone: 5, Max: 4})
+	beat(t, rdb, gwbeat.Info{ID: "gw-c", Draining: true, Max: 4}) // has room, takes nothing
+	start := time.Now()
+	_, err := NewClient(rdb).Any(ctxFor(t, 5*time.Second), "/control/call", "tok", []byte(`{}`))
+	if !errors.Is(err, ErrFull) {
+		t.Fatalf("err = %v, want ErrFull", err)
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("took %v: a full fleet must be refused at once", d)
+	}
+	if n, _ := rdb.LLen(context.Background(), CallsKey).Result(); n != 0 {
+		t.Fatalf("LLEN %s = %d, want 0", CallsKey, n)
+	}
+}
+
+// One gateway with a free slot, or one that announces no limit, is enough for
+// the request to be queued.
+func TestAnyQueuesWhenOneGatewayHasRoom(t *testing.T) {
+	for name, free := range map[string]gwbeat.Info{
+		"free slot": {ID: "gw-b", Phone: 3, Max: 4},
+		"no limit":  {ID: "gw-b", Phone: 9},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rdb := testRedis(t)
+			beat(t, rdb, gwbeat.Info{ID: "gw-a", Phone: 4, Max: 4})
+			beat(t, rdb, free)
+			// Nobody serves the queue, so a queued job ends as "no reply".
+			_, err := NewClient(rdb).Any(ctxFor(t, 300*time.Millisecond), "/control/call", "tok", []byte(`{}`))
+			if !errors.Is(err, ErrNoReply) {
+				t.Fatalf("err = %v, want ErrNoReply (queued, unanswered)", err)
+			}
+		})
+	}
+}

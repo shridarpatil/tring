@@ -128,6 +128,12 @@ type Reply struct {
 // queued.
 var ErrNoGateway = errors.New("ctlq: no gateway")
 
+// ErrFull means gateways are running but every one that takes new calls is at
+// its phone limit, going by their last heartbeats, so nothing was queued. A
+// heartbeat is up to gwbeat.Every old: a slot freed since then is not seen,
+// and the caller is told to try again rather than made to wait.
+var ErrFull = errors.New("ctlq: every gateway is full")
+
 // ErrNoReply means the deadline passed (or the context ended) without a
 // reply. The job may still have run: see the package comment.
 var ErrNoReply = errors.New("ctlq: no reply")
@@ -139,7 +145,9 @@ type Client struct{ rdb *redis.Client }
 func NewClient(rdb *redis.Client) *Client { return &Client{rdb: rdb} }
 
 // Any queues a new-call request for whichever gateway has room first and
-// waits for its reply until ctx's deadline (10 s if it has none).
+// waits for its reply until ctx's deadline (10 s if it has none). With no
+// gateway taking calls it is ErrNoGateway, and with every one of them at its
+// phone limit ErrFull, both at once and with nothing queued.
 func (c *Client) Any(ctx context.Context, path, token string, body []byte) (Reply, error) {
 	ctx, cancel := withDeadline(ctx)
 	defer cancel()
@@ -150,15 +158,22 @@ func (c *Client) Any(ctx context.Context, path, token string, body []byte) (Repl
 	if err != nil {
 		return Reply{}, err
 	}
-	taking := false
+	taking, room := false, false
 	for _, g := range live {
-		if !g.Draining {
-			taking = true
+		if g.Draining {
+			continue
+		}
+		taking = true
+		if !g.Full() {
+			room = true
 			break
 		}
 	}
 	if !taking {
 		return Reply{}, ErrNoGateway
+	}
+	if !room {
+		return Reply{}, ErrFull
 	}
 	expires, err := c.expires(ctx)
 	if err != nil {

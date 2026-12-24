@@ -30,6 +30,7 @@ import (
 	"github.com/shridarpatil/tring/internal/freeswitch"
 	"github.com/shridarpatil/tring/internal/gwbeat"
 	"github.com/shridarpatil/tring/internal/inq"
+	"github.com/shridarpatil/tring/internal/metrics"
 	tringmigrate "github.com/shridarpatil/tring/internal/migrate"
 	"github.com/shridarpatil/tring/internal/queries"
 	"github.com/shridarpatil/tring/internal/rtcrelay"
@@ -52,6 +53,7 @@ type apiRole struct {
 	agents       *agentsock.Holder // agents' presence sockets; nil when this api serves none
 	queueDone    chan struct{}     // inbound queue work; nil without Redis
 	soundsDone   chan struct{}     // one-time copy of existing sounds to the database
+	metricsSrv   *http.Server      // nil unless metrics_addr is set
 }
 
 // openDB migrates, connects and runs first-boot bootstrap: what both the api
@@ -315,6 +317,25 @@ func startAPI(d *deps, o options) (*apiRole, error) {
 		IdleTimeout:       120 * time.Second,
 	}
 
+	// The capacity figures an autoscaler reads, on their own listener so they
+	// are never reachable through the public one. They come from Redis.
+	if addr := k.String("metrics_addr"); addr != "" {
+		if d.rdb == nil {
+			logger.Error("metrics_addr is set but redis is unavailable: no metrics are served")
+		} else {
+			mux := http.NewServeMux()
+			mux.Handle("/metrics", metrics.Handler(d.rdb, logger))
+			a.metricsSrv = &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second,
+				ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second}
+			go func() {
+				logger.Info("metrics listening: no authentication, keep it on a private address", "addr", addr)
+				if err := a.metricsSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+					logger.Error("metrics listen failed", "err", err)
+				}
+			}()
+		}
+	}
+
 	go func() {
 		logger.Info("api listening", "addr", a.srv.Addr)
 		if err := a.srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -339,6 +360,9 @@ func (a *apiRole) shutdown(ctx context.Context) {
 	}
 	a.relay.Close()
 	_ = a.srv.Shutdown(ctx)
+	if a.metricsSrv != nil {
+		_ = a.metricsSrv.Shutdown(ctx)
+	}
 	a.close()
 }
 

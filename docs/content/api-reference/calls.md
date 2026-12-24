@@ -127,7 +127,8 @@ Poll [`GET /v1/calls/{id}`](#get-v1callsid) for the outcome. The call becomes `a
 | `409` | `agent is not connected` (the widget isn't open, or is reconnecting) |
 | `409` | `agent is already on a call` |
 | `422` | `no outbound trunk` |
-| `502` | `media gateway unavailable`: no gateway is running, every gateway stayed at its phone limit for 10 s (a connect call needs two free slots), none answered within 10 s, or Redis is down. After a timeout the call may still have been placed at the last moment; don't retry blindly. |
+| `502` | `media gateway unavailable`: no gateway is running, no gateway had the free slots within 10 s (a connect call needs two), none answered within 10 s, or Redis is down. After a timeout the call may still have been placed at the last moment; don't retry blindly. |
+| `503` | `all phone lines are busy, try again`: gateways are running but every one is at its phone limit. Nothing was dialled, so the request is safe to send again. |
 | `502` | `call not placed`: the gateway could not place it (for example, its phone plug is off) |
 
 ### POST /v1/calls/connect
@@ -187,7 +188,8 @@ Poll [`GET /v1/calls/{id}`](#get-v1callsid) for the outcome. The call becomes `a
 | `400` | `agent_number and client_number are required` |
 | `400` | `invalid destination number: agent_number: …` / `…: client_number: …` |
 | `422` | `no outbound trunk` |
-| `502` | `media gateway unavailable`: no gateway is running, every gateway stayed at its phone limit for 10 s (a connect call needs two free slots), none answered within 10 s, or Redis is down. After a timeout the call may still have been placed at the last moment; don't retry blindly. |
+| `502` | `media gateway unavailable`: no gateway is running, no gateway had the free slots within 10 s (a connect call needs two), none answered within 10 s, or Redis is down. After a timeout the call may still have been placed at the last moment; don't retry blindly. |
+| `503` | `all phone lines are busy, try again`: gateways are running but every one is at its phone limit. Nothing was dialled, so the request is safe to send again. |
 | `502` | `call not placed`: the gateway could not place it (for example, its phone plug is off) |
 
 ## Reading the call log
