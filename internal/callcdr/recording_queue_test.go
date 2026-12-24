@@ -445,6 +445,7 @@ func TestRecordingReadyKeptWhenCallLookupFails(t *testing.T) {
 	dir := t.TempDir()
 	spy := &readySpy{}
 	l := New(fx.DB, nil, dir, queueTestLogger(), nil).WithWebhooks(spy)
+	l.recordings.retries = nil // the first failure is the one under test
 	j := renderedJob(t, fx, l, dir)
 	j.EndHook = uuid.New()
 	j.Published = true
