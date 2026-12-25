@@ -55,6 +55,7 @@ import GotoFlowNode from "../../components/calling/nodes/GotoFlowNode.vue";
 import TimingNode from "../../components/calling/nodes/TimingNode.vue";
 import ConditionNode from "../../components/calling/nodes/ConditionNode.vue";
 import { staleRuleHandles } from "../../lib/condition";
+import { nodePosition } from "../../lib/flowLayout";
 import HangupNode from "../../components/calling/nodes/HangupNode.vue";
 import IVRNodeProperties from "../../components/calling/IVRNodeProperties.vue";
 
@@ -402,11 +403,11 @@ function buildIVRFlowData(): IVRFlowData {
     // Start is always the entry; the executor walks its single
     // outgoing edge to find the real first step.
     entry_node: START_NODE_ID,
-    nodes: nodes.value.map((n) => ({
+    nodes: nodes.value.map((n, i) => ({
       id: n.id,
       type: (n.type || "greeting") as IVRNodeType,
       label: n.data?.label || "",
-      position: { x: n.position.x, y: n.position.y },
+      position: nodePosition(n.position, i),
       config: (n.data?.config || {}) as Record<string, unknown>,
     })),
     edges: edges.value.map((e) => ({
@@ -422,12 +423,12 @@ function loadFromIVRFlowData(d: IVRFlowData) {
   endWebhookId.value = d.end_webhook_id || "";
   removeNodes(nodes.value);
   removeEdges(edges.value);
-  for (const n of d.nodes) {
+  for (const [i, n] of d.nodes.entries()) {
     addNodes([
       {
         id: n.id,
         type: n.type,
-        position: n.position,
+        position: nodePosition(n.position, i),
         data: { label: n.label, config: n.config },
         deletable: n.type !== "start",
       },
