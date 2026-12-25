@@ -384,3 +384,43 @@ func TestSimulateMenuInvalidThenSilenceTimesOut(t *testing.T) {
 		}
 	}
 }
+
+const conditionSimFlow = `{
+  "version": 2,
+  "entry_node": "start",
+  "nodes": [
+    {"id":"start","type":"start","config":{}},
+    {"id":"c","type":"condition","config":{"variable":"tier","rules":[
+      {"id":"p","op":"eq","value":"priority"},
+      {"id":"u","op":"eq","value":"unwired"}
+    ]}},
+    {"id":"vip","type":"hangup","config":{}},
+    {"id":"rest","type":"hangup","config":{}}
+  ],
+  "edges": [
+    {"from":"start","to":"c","condition":"default"},
+    {"from":"c","to":"vip","condition":"rule:p"},
+    {"from":"c","to":"rest","condition":"default"}
+  ]
+}`
+
+func TestSimulateConditionUsesSuppliedVars(t *testing.T) {
+	res, err := SimulateFlow([]byte(conditionSimFlow), SimInput{Vars: map[string]string{"tier": "Priority"}})
+	if err != nil {
+		t.Fatalf("SimulateFlow: %v", err)
+	}
+	if res.EndedAt != "vip" {
+		t.Errorf("ended_at = %s, want vip", res.EndedAt)
+	}
+	if st := res.Steps[1]; st.Action != "branch" || st.Outcome != "rule:p" || st.Detail != "tier equals priority" {
+		t.Errorf("condition step = %+v", st)
+	}
+
+	res, err = SimulateFlow([]byte(conditionSimFlow), SimInput{})
+	if err != nil {
+		t.Fatalf("SimulateFlow: %v", err)
+	}
+	if res.EndedAt != "rest" {
+		t.Errorf("no vars: ended_at = %s, want rest", res.EndedAt)
+	}
+}

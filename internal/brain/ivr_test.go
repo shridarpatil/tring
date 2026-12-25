@@ -32,6 +32,9 @@ func (d *blockingDriver) HTTPCallback(context.Context, *ivr.Node) (ivr.NodeResul
 func (d *blockingDriver) Timing(context.Context, *ivr.Node) (ivr.NodeResult, error) {
 	return ivr.NodeResult{}, nil
 }
+func (d *blockingDriver) Condition(context.Context, *ivr.Node) (ivr.NodeResult, error) {
+	return ivr.NodeResult{}, nil
+}
 func (d *blockingDriver) GotoFlow(context.Context, *ivr.Node) (ivr.NodeResult, error) {
 	return ivr.NodeResult{}, nil
 }

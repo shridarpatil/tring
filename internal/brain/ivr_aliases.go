@@ -24,6 +24,7 @@ const (
 	nodeTransfer     = ivr.NodeTransfer
 	nodeGotoFlow     = ivr.NodeGotoFlow
 	nodeTiming       = ivr.NodeTiming
+	nodeCondition    = ivr.NodeCondition
 	nodeHangup       = ivr.NodeHangup
 )
 
@@ -34,4 +35,5 @@ var (
 	boolFromConfig    = ivr.BoolFromConfig
 	mapFromConfig     = ivr.MapFromConfig
 	evalTimingOutcome = ivr.EvalTimingOutcome
+	evalCondition     = ivr.EvalCondition
 )

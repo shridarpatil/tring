@@ -39,6 +39,9 @@ func (d *scriptDriver) HTTPCallback(_ context.Context, n *ivr.Node) (ivr.NodeRes
 func (d *scriptDriver) Timing(_ context.Context, n *ivr.Node) (ivr.NodeResult, error) {
 	return d.out(n)
 }
+func (d *scriptDriver) Condition(_ context.Context, n *ivr.Node) (ivr.NodeResult, error) {
+	return d.out(n)
+}
 func (d *scriptDriver) GotoFlow(_ context.Context, n *ivr.Node) (ivr.NodeResult, error) {
 	return d.out(n)
 }
@@ -156,7 +159,10 @@ func (d *richDriver) Transfer(_ context.Context, n *ivr.Node) (ivr.NodeResult, e
 func (d *richDriver) HTTPCallback(_ context.Context, n *ivr.Node) (ivr.NodeResult, error) {
 	return d.r(n)
 }
-func (d *richDriver) Timing(_ context.Context, n *ivr.Node) (ivr.NodeResult, error)   { return d.r(n) }
+func (d *richDriver) Timing(_ context.Context, n *ivr.Node) (ivr.NodeResult, error) { return d.r(n) }
+func (d *richDriver) Condition(_ context.Context, n *ivr.Node) (ivr.NodeResult, error) {
+	return d.r(n)
+}
 func (d *richDriver) GotoFlow(_ context.Context, n *ivr.Node) (ivr.NodeResult, error) { return d.r(n) }
 func (d *richDriver) Hangup(_ context.Context, n *ivr.Node) (ivr.NodeResult, error)   { return d.r(n) }
 
@@ -408,5 +414,32 @@ func TestWalkGotoFlowLoopHitsMaxDepth(t *testing.T) {
 	}
 	if len(path) != ivr.MaxDepth {
 		t.Fatalf("steps = %d, want %d", len(path), ivr.MaxDepth)
+	}
+}
+
+// A rule that holds but has no edge wired (a half-built flow) takes the wired
+// "default", and the recorded step says so.
+func TestWalkConditionFallsBackToDefault(t *testing.T) {
+	flow := &ivr.Flow{
+		EntryNode: "s",
+		Nodes: []ivr.Node{
+			{ID: "s", Type: ivr.NodeStart},
+			{ID: "c", Type: ivr.NodeCondition},
+			{ID: "h", Type: ivr.NodeHangup},
+		},
+		Edges: []ivr.Edge{
+			{From: "s", To: "c", Condition: "default"},
+			{From: "c", To: "h", Condition: "default"},
+		},
+	}
+	path, err := ivr.Walk(context.Background(), flow, "s", &scriptDriver{outcomes: map[string]string{"c": "rule:a"}})
+	if err != nil {
+		t.Fatalf("Walk: %v", err)
+	}
+	if want := []string{"s", "c", "h"}; !eq(ids(path), want) {
+		t.Fatalf("path = %v, want %v", ids(path), want)
+	}
+	if path[1].Outcome != "default" {
+		t.Fatalf("condition step outcome = %q, want default", path[1].Outcome)
 	}
 }

@@ -444,6 +444,13 @@ func (d *Driver) Timing(_ context.Context, n *ivr.Node) (ivr.NodeResult, error) 
 	return ivr.NodeResult{Outcome: ivr.EvalTimingOutcome(n.Config, d.now()), Action: "branch"}, nil
 }
 
+// Condition branches on one call variable: the first rule that holds, else
+// "default" (see ivr.EvalCondition).
+func (d *Driver) Condition(_ context.Context, n *ivr.Node) (ivr.NodeResult, error) {
+	outcome, detail := ivr.EvalCondition(n.Config, d.vars)
+	return ivr.NodeResult{Outcome: outcome, Action: "branch", Detail: detail}, nil
+}
+
 // Transfer routes the call to an agent (or team) by ringing them into the room
 // — the membership change. When an agent joins, the IVR participant leaves and
 // the caller is connected; the outcome is "completed". If nobody answers (or no

@@ -308,6 +308,13 @@ func (d *simDriver) Timing(_ context.Context, n *ivrNode) (ivr.NodeResult, error
 	return ivr.NodeResult{Outcome: outcome, Action: "branch", Detail: fmt.Sprintf("%s → %s", d.in.Now.Format("Mon 15:04"), open)}, nil
 }
 
+// Condition branches on the variables the run has so far (the operator's
+// starting vars, gathered digits, callback fields), as a live call does.
+func (d *simDriver) Condition(_ context.Context, n *ivrNode) (ivr.NodeResult, error) {
+	outcome, detail := evalCondition(n.Config, d.vars)
+	return ivr.NodeResult{Outcome: outcome, Action: "branch", Detail: detail}, nil
+}
+
 // GotoFlow doesn't recurse into the linked flow: the trace ends here with a
 // note, so the operator tests the target flow separately.
 func (d *simDriver) GotoFlow(_ context.Context, n *ivrNode) (ivr.NodeResult, error) {

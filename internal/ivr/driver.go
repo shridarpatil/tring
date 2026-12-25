@@ -51,6 +51,7 @@ type CallDriver interface {
 	Transfer(ctx context.Context, n *Node) (NodeResult, error)
 	HTTPCallback(ctx context.Context, n *Node) (NodeResult, error)
 	Timing(ctx context.Context, n *Node) (NodeResult, error)
+	Condition(ctx context.Context, n *Node) (NodeResult, error)
 	GotoFlow(ctx context.Context, n *Node) (NodeResult, error)
 	Hangup(ctx context.Context, n *Node) (NodeResult, error) // terminal: Outcome ""
 }
@@ -84,8 +85,11 @@ func Walk(ctx context.Context, flow *Flow, entry string, d CallDriver) ([]Step, 
 			at = &t
 		}
 		res, err := runNode(ctx, node, d)
-		if node.Type == NodeTransfer {
+		switch node.Type {
+		case NodeTransfer:
 			res.Outcome = TransferOutcome(flow, node.ID, res.Outcome)
+		case NodeCondition:
+			res.Outcome = ConditionOutcome(flow, node.ID, res.Outcome)
 		}
 		outcome := res.Outcome
 		// The call ended while this node ran (the caller hung up): its wait gave
@@ -148,6 +152,8 @@ func runNode(ctx context.Context, node *Node, d CallDriver) (NodeResult, error) 
 		return d.HTTPCallback(ctx, node)
 	case NodeTiming:
 		return d.Timing(ctx, node)
+	case NodeCondition:
+		return d.Condition(ctx, node)
 	case NodeGotoFlow:
 		return d.GotoFlow(ctx, node)
 	case NodeHangup:

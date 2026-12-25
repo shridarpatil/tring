@@ -542,7 +542,7 @@ func validateCampaignFlow(f *ivr.Flow) error {
 		}
 		ids[n.ID] = true
 		switch n.Type {
-		case ivr.NodeStart, ivr.NodeGreeting, ivr.NodeMenu, ivr.NodeGather, ivr.NodeTransfer, ivr.NodeHTTPCallback, ivr.NodeTiming, ivr.NodeHangup:
+		case ivr.NodeStart, ivr.NodeGreeting, ivr.NodeMenu, ivr.NodeGather, ivr.NodeTransfer, ivr.NodeHTTPCallback, ivr.NodeTiming, ivr.NodeCondition, ivr.NodeHangup:
 		default:
 			return fmt.Errorf("unsupported campaign IVR node: %s", n.Type)
 		}

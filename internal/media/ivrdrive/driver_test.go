@@ -1182,3 +1182,56 @@ func TestGotoFlowLoadFailureIsAnError(t *testing.T) {
 		t.Fatalf("path = %+v, want one error step", path)
 	}
 }
+
+func conditionFlow() *ivr.Flow {
+	return &ivr.Flow{
+		EntryNode: "s",
+		Nodes: []ivr.Node{
+			{ID: "s", Type: ivr.NodeStart},
+			{ID: "ga", Type: ivr.NodeGather, Config: map[string]interface{}{
+				"audio_file": "lang.ogg", "num_digits": float64(1),
+				"timeout_seconds": float64(1), "store_as": "lang",
+			}},
+			{ID: "c", Type: ivr.NodeCondition, Config: map[string]interface{}{
+				"variable": "lang",
+				"rules": []interface{}{
+					map[string]interface{}{"id": "en", "op": "eq", "value": "1"},
+					map[string]interface{}{"id": "hi", "op": "eq", "value": "2"},
+				},
+			}},
+			{ID: "en", Type: ivr.NodeHangup},
+			{ID: "hi", Type: ivr.NodeHangup},
+			{ID: "other", Type: ivr.NodeHangup},
+		},
+		Edges: []ivr.Edge{
+			{From: "s", To: "ga", Condition: "default"},
+			{From: "ga", To: "c", Condition: "default"},
+			{From: "c", To: "en", Condition: "rule:en"},
+			{From: "c", To: "hi", Condition: "rule:hi"},
+			{From: "c", To: "other", Condition: "default"},
+		},
+	}
+}
+
+func TestConditionBranchesOnGatheredVariable(t *testing.T) {
+	t.Run("matching rule", func(t *testing.T) {
+		fake := &fakePrompts{played: make(chan string, 16)}
+		path := runFlow(t, newDriver(fake, nil), fake, conditionFlow(), map[string][]string{"lang.ogg": {"2"}})
+		if want := []string{"s", "ga", "c", "hi"}; !eq(ids(path), want) {
+			t.Fatalf("path = %v, want %v", ids(path), want)
+		}
+		if st := path[2]; st.Action != "branch" || st.Detail != "lang equals 2" || st.Outcome != "rule:hi" {
+			t.Fatalf("condition step = %+v", st)
+		}
+	})
+	t.Run("no rule matches", func(t *testing.T) {
+		fake := &fakePrompts{played: make(chan string, 16)}
+		path := runFlow(t, newDriver(fake, nil), fake, conditionFlow(), map[string][]string{"lang.ogg": {"9"}})
+		if want := []string{"s", "ga", "c", "other"}; !eq(ids(path), want) {
+			t.Fatalf("path = %v, want %v", ids(path), want)
+		}
+		if st := path[2]; st.Detail != "lang: otherwise" || st.Outcome != "default" {
+			t.Fatalf("condition step = %+v", st)
+		}
+	})
+}
