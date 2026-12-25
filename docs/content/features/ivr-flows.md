@@ -154,7 +154,9 @@ The URL must resolve to a public address. Requests to loopback, private, link-lo
 | One agent | `agent_sip`: the agent's `sip_username` | Rings that agent. |
 | A phone number | `number`: the number to dial | Dials the number over your outbound trunk and connects it to the caller. |
 
-All target fields accept variables, for example `"team": "{{team}}"` or `"number": "{{dest}}"` from an earlier HTTP callback.
+All target fields accept variables, for example `"team": "{{team}}"` or `"number": "{{dest}}"` from an earlier HTTP callback. In the editor, pick **Agent from a variable…** or **Team from a variable…** under **Transfer to** and type the variable, for example `{{agent}}`.
+
+A team or agent variable that the call never got, or that came back empty, rings nobody: the step takes `no_answer`. It does not fall back to ringing all agents.
 
 Other fields:
 

@@ -182,7 +182,7 @@ Rings agents and connects the caller, or dials a phone number.
 | `greeting_text` | string | Optional announcement played to the caller before anyone rings, such as "This call may be recorded". Spoken with text-to-speech when the flow is saved. Doesn't take `{{vars}}`. |
 | `audio_file` | string | Optional announcement audio from your sound library. Wins over `greeting_text`. If it can't be played, the transfer goes ahead without it. |
 
-The target fields (`team`, `agent_sip`, `label`, `number`, `caller_id`) accept `{{vars}}`. In agent mode, if both `agent_sip` and `team` are set, `agent_sip` is used. With neither, all available agents ring.
+The target fields (`team`, `agent_sip`, `label`, `number`, `caller_id`) accept `{{vars}}`. A `team` or `agent_sip` written as a variable that is unset or resolves to empty takes `no_answer`; it does not ring all agents. In agent mode, if both `agent_sip` and `team` are set, `agent_sip` is used. With neither, all available agents ring.
 
 Outcomes:
 

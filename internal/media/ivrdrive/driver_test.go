@@ -1274,3 +1274,55 @@ func TestMenuStoresNothingOnInvalidKey(t *testing.T) {
 		t.Fatalf("an invalid key was stored as %q", got)
 	}
 }
+
+// A transfer aimed at {{agent}} or {{team}} must not fall back to "ring every
+// agent" when the variable comes back empty (the CRM returned null or ""):
+// with no target the router rings the whole tenant.
+func TestTransferEmptyVariableTargetTakesNoAnswer(t *testing.T) {
+	for _, key := range []string{"agent_sip", "team"} {
+		t.Run(key, func(t *testing.T) {
+			fake := &fakePrompts{played: make(chan string, 16)}
+			agents := &fakeAgents{outcome: "completed"}
+			rang := false
+			agents.onRing = func() { rang = true }
+			d := ivrdrive.New(ivrdrive.Config{Prompts: fake, Agents: agents, Room: "r", Vars: map[string]string{"who": "  "}})
+			flow := &ivr.Flow{
+				EntryNode: "x",
+				Nodes: []ivr.Node{
+					{ID: "x", Type: ivr.NodeTransfer, Config: map[string]interface{}{key: "{{who}}"}},
+					{ID: "done", Type: ivr.NodeHangup},
+					{ID: "vm", Type: ivr.NodeHangup},
+				},
+				Edges: []ivr.Edge{
+					{From: "x", To: "done", Condition: "completed"},
+					{From: "x", To: "vm", Condition: "no_answer"},
+				},
+			}
+			path := runFlow(t, d, fake, flow, nil)
+			if want := []string{"x", "vm"}; !eq(ids(path), want) {
+				t.Fatalf("path = %v, want %v", ids(path), want)
+			}
+			if rang {
+				t.Fatal("rang agents for an empty target")
+			}
+		})
+	}
+}
+
+func TestTransferVariableTargetRingsThatAgent(t *testing.T) {
+	fake := &fakePrompts{played: make(chan string, 16)}
+	agents := &fakeAgents{outcome: "completed"}
+	d := ivrdrive.New(ivrdrive.Config{Prompts: fake, Agents: agents, Room: "r", Vars: map[string]string{"agent": "asha"}})
+	flow := &ivr.Flow{
+		EntryNode: "x",
+		Nodes: []ivr.Node{
+			{ID: "x", Type: ivr.NodeTransfer, Config: map[string]interface{}{"agent_sip": "{{agent}}", "team": ""}},
+			{ID: "done", Type: ivr.NodeHangup},
+		},
+		Edges: []ivr.Edge{{From: "x", To: "done", Condition: "completed"}},
+	}
+	runFlow(t, d, fake, flow, nil)
+	if agents.gotTgt.AgentSIP != "asha" || agents.gotTgt.Team != "" {
+		t.Fatalf("ring target = %+v, want agent asha", agents.gotTgt)
+	}
+}

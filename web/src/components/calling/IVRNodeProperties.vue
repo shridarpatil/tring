@@ -8,6 +8,7 @@ import type { IVRNodeType, Flow, Agent, Team, Webhook } from "../../api/types";
 import AudioPicker from "../AudioPicker.vue";
 import ScheduleEditor from "../ScheduleEditor.vue";
 import { CONDITION_OPS, conditionRules, newRuleId, type ConditionRule } from "../../lib/condition";
+import { transferTargetOf, withTransferTarget, type VarMode } from "../../lib/transferTarget";
 
 interface VueFlowNode {
   id: string;
@@ -83,28 +84,25 @@ function commit() {
 watch(label, commit);
 watch(config, commit, { deep: true });
 
-// ─── Transfer target (team | specific agent | phone number | all) ───
-// One select drives mutually-exclusive config keys: config.team (a team name),
-// config.agent_sip (one agent) or config.number (dial a phone number, may hold
-// {{vars}}). Empty = ring all available agents.
+// ─── Transfer target (team | agent | from a variable | phone number | all) ───
+// One select drives mutually-exclusive config keys (see lib/transferTarget).
+// transferVarMode keeps a "from a variable" choice selected while its box is
+// still empty; it is per node, so it resets when another node is opened.
+const transferVarMode = ref<VarMode>("");
+watch(
+  () => props.node.id,
+  () => {
+    transferVarMode.value = "";
+  },
+);
 const transferTarget = computed<string>({
   get() {
-    if (config.value.number !== undefined) return "number";
-    if (config.value.team) return `team:${config.value.team}`;
-    if (config.value.agent_sip) return `agent:${config.value.agent_sip}`;
-    return "";
+    return transferTargetOf(config.value, transferVarMode.value);
   },
   set(v: string) {
-    const next = { ...config.value };
-    delete next.team;
-    delete next.agent_sip;
-    delete next.number;
-    delete next.ring_seconds;
-    delete next.caller_id;
-    if (v === "number") next.number = "";
-    else if (v.startsWith("team:")) next.team = v.slice(5);
-    else if (v.startsWith("agent:")) next.agent_sip = v.slice(6);
-    config.value = next;
+    const next = withTransferTarget(config.value, v);
+    transferVarMode.value = next.mode;
+    config.value = next.config;
   },
 });
 
@@ -393,6 +391,8 @@ if (props.node.type === "timing" && !Array.isArray(config.value.schedule)) {
           <select v-model="transferTarget">
             <option value="">All available agents (ring everyone)</option>
             <option value="number">Phone number…</option>
+            <option value="agent_var">Agent from a variable…</option>
+            <option value="team_var">Team from a variable…</option>
             <optgroup v-if="availableTeams && availableTeams.length" label="Teams">
               <option v-for="t in availableTeams" :key="t.name" :value="`team:${t.name}`">
                 {{ t.name }} ({{ t.strategy }})
@@ -405,6 +405,36 @@ if (props.node.type === "timing" && !Array.isArray(config.value.schedule)) {
             </optgroup>
           </select>
         </label>
+
+        <!-- Agent or team named by a call variable, e.g. one an HTTP callback returned. -->
+        <template v-if="transferTarget === 'agent_var'">
+          <label class="fld">
+            <span class="fl">Agent variable</span>
+            <input v-model="config.agent_sip" class="mono" placeholder="{{agent}}" />
+          </label>
+          <p class="sub-note">
+            The agent's SIP username, from an earlier <strong>HTTP callback</strong>. If that agent is busy the
+            caller waits up to 2 minutes, then takes the <strong>queue T/O</strong> exit. An unknown agent, or a
+            variable that is missing or empty, takes <strong>no answer</strong>.
+          </p>
+          <p v-if="!String(config.agent_sip || '').trim()" class="warn-note">
+            Enter a variable such as <code v-pre>{{agent}}</code>. Left empty, this step rings all agents.
+          </p>
+        </template>
+        <template v-if="transferTarget === 'team_var'">
+          <label class="fld">
+            <span class="fl">Team variable</span>
+            <input v-model="config.team" class="mono" placeholder="{{team}}" />
+          </label>
+          <p class="sub-note">
+            The team's name, from an earlier <strong>HTTP callback</strong>. That team's strategy, wait time and
+            hold music apply. An unknown team, or a variable that is missing or empty, takes
+            <strong>no answer</strong>.
+          </p>
+          <p v-if="!String(config.team || '').trim()" class="warn-note">
+            Enter a variable such as <code v-pre>{{team}}</code>. Left empty, this step rings all agents.
+          </p>
+        </template>
 
         <!-- Optional announcement played to the caller before anyone rings. -->
         <label class="fld">

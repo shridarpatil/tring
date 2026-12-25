@@ -482,9 +482,19 @@ func (d *Driver) Transfer(ctx context.Context, n *ivr.Node) (ivr.NodeResult, err
 	if label == "" {
 		label, masked = "Web Caller", "Web Caller"
 	}
+	teamTmpl, agentTmpl := ivr.StringFromConfig(n.Config, "team"), ivr.StringFromConfig(n.Config, "agent_sip")
+	team := strings.TrimSpace(ivr.SubstituteVars(teamTmpl, d.vars))
+	agent := strings.TrimSpace(ivr.SubstituteVars(agentTmpl, d.vars))
+	// A target written as {{var}} that comes back empty (the lookup returned
+	// null or "") names nobody. Left alone it would read as "no target", which
+	// rings every agent of the tenant: fail over instead.
+	if (strings.TrimSpace(teamTmpl) != "" && team == "") || (strings.TrimSpace(agentTmpl) != "" && agent == "") {
+		d.log.Info("ivrdrive transfer: the target variable is empty, reporting no_answer", "team", teamTmpl, "agent_sip", agentTmpl)
+		return ivr.NodeResult{Outcome: "no_answer", Action: "transfer", Detail: "no target"}, nil
+	}
 	target := Target{
-		Team:        ivr.SubstituteVars(ivr.StringFromConfig(n.Config, "team"), d.vars),
-		AgentSIP:    ivr.SubstituteVars(ivr.StringFromConfig(n.Config, "agent_sip"), d.vars),
+		Team:        team,
+		AgentSIP:    agent,
 		Label:       label,
 		MaskedLabel: masked,
 		Answered:    func() { d.nodeEvent(n, "answered", "") },
