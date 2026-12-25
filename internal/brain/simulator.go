@@ -249,6 +249,9 @@ func (d *simDriver) Menu(_ context.Context, n *ivrNode) (ivr.NodeResult, error) 
 			return ivr.NodeResult{Outcome: "timeout", Action: "prompt_dtmf", Detail: detail, DTMF: last}, nil
 		}
 		if _, valid := opts[k]; valid {
+			if store := stringFromConfig(n.Config, "store_as"); store != "" {
+				d.vars[store] = k
+			}
 			return ivr.NodeResult{Outcome: "digit:" + k, Action: "prompt_dtmf", Detail: detail, DTMF: k}, nil
 		}
 		last = k // invalid → re-prompt

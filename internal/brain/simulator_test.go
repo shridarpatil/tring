@@ -424,3 +424,45 @@ func TestSimulateConditionUsesSuppliedVars(t *testing.T) {
 		t.Errorf("no vars: ended_at = %s, want rest", res.EndedAt)
 	}
 }
+
+const menuStoreFlow = `{
+  "version": 2,
+  "entry_node": "start",
+  "nodes": [
+    {"id":"start","type":"start","config":{}},
+    {"id":"m","type":"menu","config":{"store_as":"lang","max_retries":0,
+      "options":{"1":{"label":"English"},"2":{"label":"Hindi"}}}},
+    {"id":"c","type":"condition","config":{"variable":"lang","rules":[{"id":"hi","op":"eq","value":"2"}]}},
+    {"id":"hindi","type":"hangup","config":{}},
+    {"id":"rest","type":"hangup","config":{}}
+  ],
+  "edges": [
+    {"from":"start","to":"m","condition":"default"},
+    {"from":"m","to":"c","condition":"digit:1"},
+    {"from":"m","to":"c","condition":"digit:2"},
+    {"from":"m","to":"c","condition":"max_retries"},
+    {"from":"m","to":"c","condition":"timeout"},
+    {"from":"c","to":"hindi","condition":"rule:hi"},
+    {"from":"c","to":"rest","condition":"default"}
+  ]
+}`
+
+func TestSimulateMenuStoresChoice(t *testing.T) {
+	res, err := SimulateFlow([]byte(menuStoreFlow), SimInput{DTMF: []string{"2"}})
+	if err != nil {
+		t.Fatalf("SimulateFlow: %v", err)
+	}
+	if res.Vars["lang"] != "2" || res.EndedAt != "hindi" {
+		t.Fatalf("vars = %v ended_at = %s, want lang=2 ending at hindi", res.Vars, res.EndedAt)
+	}
+	// An invalid key and silence store nothing.
+	for _, keys := range [][]string{{"9"}, nil} {
+		res, err = SimulateFlow([]byte(menuStoreFlow), SimInput{DTMF: keys})
+		if err != nil {
+			t.Fatalf("SimulateFlow: %v", err)
+		}
+		if got, ok := res.Vars["lang"]; ok || res.EndedAt != "rest" {
+			t.Fatalf("keys %v: lang = %q (set %v), ended_at = %s; want nothing stored, ending at rest", keys, got, ok, res.EndedAt)
+		}
+	}
+}

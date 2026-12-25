@@ -293,6 +293,9 @@ func stepForInteractive(node *ivrNode, input string, vars map[string]string, now
 		opts := mapFromConfig(node.Config, "options")
 		step.DTMFInput = input
 		if _, ok := opts[input]; ok {
+			if storeAs := stringFromConfig(node.Config, "store_as"); storeAs != "" {
+				vars[storeAs] = input
+			}
 			step.Outcome = "digit:" + input
 			return step, "digit:" + input
 		}

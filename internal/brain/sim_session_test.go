@@ -245,3 +245,22 @@ func TestSessionConditionUnwiredRuleTakesDefault(t *testing.T) {
 		t.Fatalf("condition step outcome = %q, want default", st.Outcome)
 	}
 }
+
+func TestSessionMenuStoresChoice(t *testing.T) {
+	m := NewSimManager()
+	snap, _ := m.Start(context.Background(), simOwner, "", []byte(menuStoreFlow), SimInput{})
+	snap, err := m.Input(context.Background(), simOwner, snap.SessionID, "2")
+	if err != nil {
+		t.Fatalf("Input: %v", err)
+	}
+	if snap.Vars["lang"] != "2" || snap.EndedAt != "hindi" {
+		t.Fatalf("vars = %v ended_at = %s, want lang=2 ending at hindi", snap.Vars, snap.EndedAt)
+	}
+
+	// An invalid key with no retries left takes max_retries and stores nothing.
+	snap, _ = m.Start(context.Background(), simOwner, "", []byte(menuStoreFlow), SimInput{})
+	snap, _ = m.Input(context.Background(), simOwner, snap.SessionID, "9")
+	if got, ok := snap.Vars["lang"]; ok || snap.EndedAt != "rest" {
+		t.Fatalf("invalid key: lang = %q (set %v), ended_at = %s", got, ok, snap.EndedAt)
+	}
+}

@@ -381,6 +381,11 @@ func (d *Driver) Menu(ctx context.Context, n *ivr.Node) (ivr.NodeResult, error) 
 			return ivr.NodeResult{Outcome: "timeout", Action: "prompt_dtmf", Detail: file}, nil
 		}
 		if _, valid := options[digit]; valid {
+			// store_as keeps the choice for later nodes (a condition, a
+			// callback body); only a valid option is worth keeping.
+			if store := ivr.StringFromConfig(n.Config, "store_as"); store != "" {
+				d.vars[store] = digit
+			}
 			return ivr.NodeResult{Outcome: "digit:" + digit, Action: "prompt_dtmf", Detail: file, DTMF: digit}, nil
 		}
 		// Invalid → say so (the node's invalid-input message, if any), then

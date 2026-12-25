@@ -1235,3 +1235,42 @@ func TestConditionBranchesOnGatheredVariable(t *testing.T) {
 		}
 	})
 }
+
+// menuStoreFlow is menuFlow with the menu saving its choice as "lang".
+func menuStoreFlow(retries int) *ivr.Flow {
+	flow := menuFlow()
+	for i := range flow.Nodes {
+		if flow.Nodes[i].ID == "m" {
+			flow.Nodes[i].Config["store_as"] = "lang"
+			flow.Nodes[i].Config["max_retries"] = float64(retries)
+		}
+	}
+	return flow
+}
+
+func TestMenuStoresChoice(t *testing.T) {
+	fake := &fakePrompts{played: make(chan string, 16)}
+	d := newDriver(fake, nil)
+	runFlow(t, d, fake, menuStoreFlow(0), map[string][]string{"menu.ogg": {"1"}})
+	if got := d.Vars()["lang"]; got != "1" {
+		t.Fatalf("stored choice = %q, want 1", got)
+	}
+}
+
+func TestMenuStoresNothingOnTimeout(t *testing.T) {
+	fake := &fakePrompts{played: make(chan string, 16)}
+	d := newDriver(fake, nil)
+	runFlow(t, d, fake, menuStoreFlow(0), nil)
+	if got, ok := d.Vars()["lang"]; ok {
+		t.Fatalf("a timed-out menu stored %q", got)
+	}
+}
+
+func TestMenuStoresNothingOnInvalidKey(t *testing.T) {
+	fake := &fakePrompts{played: make(chan string, 16)}
+	d := newDriver(fake, nil)
+	runFlow(t, d, fake, menuStoreFlow(0), map[string][]string{"menu.ogg": {"9"}})
+	if got, ok := d.Vars()["lang"]; ok {
+		t.Fatalf("an invalid key was stored as %q", got)
+	}
+}
