@@ -27,6 +27,7 @@ import {
   Users,
   ExternalLink,
   Clock,
+  GitBranch,
   PhoneOff,
   PlayCircle,
   Play,
@@ -52,6 +53,8 @@ import HTTPCallbackNode from "../../components/calling/nodes/HTTPCallbackNode.vu
 import TransferNode from "../../components/calling/nodes/TransferNode.vue";
 import GotoFlowNode from "../../components/calling/nodes/GotoFlowNode.vue";
 import TimingNode from "../../components/calling/nodes/TimingNode.vue";
+import ConditionNode from "../../components/calling/nodes/ConditionNode.vue";
+import { staleRuleHandles } from "../../lib/condition";
 import HangupNode from "../../components/calling/nodes/HangupNode.vue";
 import IVRNodeProperties from "../../components/calling/IVRNodeProperties.vue";
 
@@ -197,6 +200,7 @@ const nodeTypes: Record<string, any> = {
   transfer: markRaw(TransferNode),
   goto_flow: markRaw(GotoFlowNode),
   timing: markRaw(TimingNode),
+  condition: markRaw(ConditionNode),
   hangup: markRaw(HangupNode),
 };
 
@@ -209,6 +213,7 @@ const palette: { type: IVRNodeType; label: string; icon: any; color: string }[] 
   { type: "transfer", label: "Transfer", icon: Users, color: "bg-amber-600" },
   { type: "goto_flow", label: "Goto Flow", icon: ExternalLink, color: "bg-teal-600" },
   { type: "timing", label: "Timing", icon: Clock, color: "bg-cyan-600" },
+  { type: "condition", label: "Condition", icon: GitBranch, color: "bg-indigo-600" },
   { type: "hangup", label: "Hangup", icon: PhoneOff, color: "bg-red-600" },
 ];
 
@@ -219,6 +224,7 @@ const {
   addEdges,
   removeNodes,
   removeEdges,
+  updateNodeData,
   onConnect,
   project,
 } = useVueFlow({
@@ -267,7 +273,7 @@ const defaultConfigs: Record<IVRNodeType, Record<string, any>> = {
   // Start has no configurable settings — it's a pure passthrough.
   start: {},
   greeting: { audio_file: "", greeting_text: "", interruptible: false },
-  menu: { audio_file: "", greeting_text: "", timeout_seconds: 10, max_retries: 3, options: {} },
+  menu: { audio_file: "", greeting_text: "", timeout_seconds: 10, max_retries: 3, options: {}, store_as: "" },
   gather: {
     audio_file: "",
     greeting_text: "",
@@ -292,6 +298,7 @@ const defaultConfigs: Record<IVRNodeType, Record<string, any>> = {
       { day: "sunday", enabled: false, start_time: "09:00", end_time: "17:00" },
     ],
   },
+  condition: { variable: "", rules: [] },
   hangup: { audio_file: "", greeting_text: "" },
 };
 
@@ -347,12 +354,19 @@ onConnect((params) => {
 });
 
 function onUpdateNode(updated: any) {
-  const idx = nodes.value.findIndex((n) => n.id === updated.id);
-  if (idx >= 0) {
-    nodes.value[idx] = {
-      ...nodes.value[idx],
-      data: { ...nodes.value[idx].data, ...updated.data },
-    };
+  const node = nodes.value.find((n) => n.id === updated.id);
+  if (!node) return;
+  // updateNodeData, not a swap of the array entry: Vue Flow hands each card
+  // its own node object, so a replaced entry is saved but never redrawn.
+  updateNodeData(updated.id, updated.data || {});
+  if (node.type === "condition") {
+    // A removed rule takes its exit with it: drop the edge that left from it.
+    const mine = edges.value.filter((e) => e.source === updated.id);
+    const stale = staleRuleHandles(
+      updated.data?.config,
+      mine.map((e) => e.sourceHandle || ""),
+    );
+    if (stale.length > 0) removeEdges(mine.filter((e) => stale.includes(e.sourceHandle || "")));
   }
 }
 

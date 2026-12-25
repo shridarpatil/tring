@@ -3,10 +3,11 @@
 // currently selected node. Per-node-type config blocks cover all 8 IVR
 // node types. Bare inputs are styled by Oat; only structural layout is scoped.
 import { computed, ref, watch } from "vue";
-import { Trash2, Volume2, Grid3X3, Hash, Globe, Users, ExternalLink, Clock, PhoneOff, Plus, X } from "lucide-vue-next";
+import { Trash2, Volume2, Grid3X3, Hash, Globe, Users, ExternalLink, Clock, GitBranch, PhoneOff, Plus, X } from "lucide-vue-next";
 import type { IVRNodeType, Flow, Agent, Team, Webhook } from "../../api/types";
 import AudioPicker from "../AudioPicker.vue";
 import ScheduleEditor from "../ScheduleEditor.vue";
+import { CONDITION_OPS, conditionRules, newRuleId, type ConditionRule } from "../../lib/condition";
 
 interface VueFlowNode {
   id: string;
@@ -40,6 +41,7 @@ const iconFor: Record<string, any> = {
   transfer: Users,
   goto_flow: ExternalLink,
   timing: Clock,
+  condition: GitBranch,
   hangup: PhoneOff,
 };
 
@@ -52,6 +54,7 @@ const colorFor: Record<string, string> = {
   transfer: "#d97706",
   goto_flow: "#0d9488",
   timing: "#0891b2",
+  condition: "#4f46e5",
   hangup: "#dc2626",
 };
 
@@ -124,6 +127,25 @@ function removeMenuOption(d: string) {
   const opts = { ...((config.value.options || {}) as Record<string, { label: string }>) };
   delete opts[d];
   config.value = { ...config.value, options: opts };
+}
+
+// ─── Condition rules editor ─────────────────────────────────────────
+// Every edit replaces config.rules with a new array so the canvas card and its
+// exits redraw. A rule keeps its id for life: the edge leaving it is keyed on
+// the id, so changing the operator or value never disconnects it.
+const condRules = computed<ConditionRule[]>(() => conditionRules(config.value));
+function setCondRules(rules: ConditionRule[]) {
+  config.value = { ...config.value, rules };
+}
+function addCondRule() {
+  const rules = condRules.value;
+  setCondRules([...rules, { id: newRuleId(rules.map((r) => r.id)), op: "eq", value: "" }]);
+}
+function updateCondRule(id: string, patch: Partial<ConditionRule>) {
+  setCondRules(condRules.value.map((r) => (r.id === id ? { ...r, ...patch } : r)));
+}
+function removeCondRule(id: string) {
+  setCondRules(condRules.value.filter((r) => r.id !== id));
 }
 
 // ─── HTTP headers editor ────────────────────────────────────────────
@@ -269,6 +291,13 @@ if (props.node.type === "timing" && !Array.isArray(config.value.schedule)) {
             <button type="button" class="mini-add" @click="addMenuOption"><Plus :size="14" /></button>
           </div>
         </div>
+        <label class="fld">
+          <span class="fl">Save choice as (variable name)</span>
+          <input v-model="config.store_as" class="mono" placeholder="lang" />
+          <span class="sub-note">
+            Optional. Keeps the key the caller pressed, so a later Condition step or callback can use it.
+          </span>
+        </label>
       </template>
 
       <!-- ── GATHER ────────────────────────────────────────────── -->
@@ -466,6 +495,50 @@ if (props.node.type === "timing" && !Array.isArray(config.value.schedule)) {
       <template v-if="node.type === 'timing'">
         <div class="fl" style="margin-bottom: 0.25rem">Business hours</div>
         <ScheduleEditor v-model="config.schedule" />
+      </template>
+
+      <!-- ── CONDITION ─────────────────────────────────────────── -->
+      <template v-if="node.type === 'condition'">
+        <label class="fld">
+          <span class="fl">Variable</span>
+          <input v-model="config.variable" class="mono" placeholder="lang" />
+          <span class="sub-note">
+            A value the call already holds: a field returned by an HTTP callback, digits saved by a Gather
+            or Menu step, <code>caller</code> or <code>did</code>.
+          </span>
+        </label>
+        <div>
+          <div class="fl" style="margin-bottom: 0.5rem">Rules</div>
+          <div v-if="condRules.length === 0" class="empty-note">
+            No rules yet. Every call takes Otherwise.
+          </div>
+          <div v-for="(r, i) in condRules" :key="r.id" class="edit-row">
+            <span class="digit-chip">{{ i + 1 }}</span>
+            <select
+              :value="r.op"
+              style="flex: 0 0 13rem"
+              :aria-label="`Rule ${i + 1} operator`"
+              @change="(e) => updateCondRule(r.id, { op: (e.target as HTMLSelectElement).value as ConditionRule['op'] })"
+            >
+              <option v-for="o in CONDITION_OPS" :key="o.op" :value="o.op">{{ o.label }}</option>
+            </select>
+            <input
+              :value="r.value"
+              placeholder="en"
+              style="min-width: 0"
+              :aria-label="`Rule ${i + 1} value`"
+              @input="(e) => updateCondRule(r.id, { value: (e.target as HTMLInputElement).value })"
+            />
+            <button type="button" class="mini-del" :aria-label="`Remove rule ${i + 1}`" @click="removeCondRule(r.id)">
+              <X :size="14" />
+            </button>
+          </div>
+          <button type="button" class="outline small" @click="addCondRule"><Plus :size="14" /> Add rule</button>
+          <p class="sub-note">
+            Checked top to bottom. The first rule that is true wins; if none is, the call takes
+            <strong>Otherwise</strong>. Greater and less compare as numbers.
+          </p>
+        </div>
       </template>
 
       <!-- ── NOTIFY WEBHOOK (every node) ──────────────────────── -->

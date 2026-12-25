@@ -266,6 +266,7 @@ export type IVRNodeType =
   | "transfer"
   | "goto_flow"
   | "timing"
+  | "condition"
   | "hangup";
 
 export interface IVRNodePosition {
