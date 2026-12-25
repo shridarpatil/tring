@@ -10,6 +10,7 @@ import (
 
 	"github.com/shridarpatil/tring/internal/media/ivrdrive"
 	"github.com/shridarpatil/tring/internal/media/sfu"
+	"github.com/shridarpatil/tring/internal/routing"
 )
 
 type fakeAvailability struct{ available bool }
@@ -186,5 +187,74 @@ func TestPushDuringLookupWins(t *testing.T) {
 		if got := ringAllCandidates(t, s, tenant); len(got) != want {
 			t.Fatalf("pushed available=%v: candidates = %v, want %d", pushed, got, want)
 		}
+	}
+}
+
+// A caller sent to one named agent stops waiting at once when that agent can't
+// take the call however long they hold: logged out, or Away. A busy agent
+// (on a call, wrapping up) is still worth the wait. An agent the store can't
+// vouch for either way is waited for.
+func TestDirectTransferGivesUpOnOfflineOrAwayAgent(t *testing.T) {
+	s := newHandoffServer(t)
+	ctx := context.Background()
+	exhausted := func(room, sip string) bool {
+		t.Helper()
+		_, eff, cleanup := s.Prepare(ctx, "t/"+room, ivrdrive.Target{AgentSIP: sip}, false, func(context.Context) []string { return []string{sip} }, "", "")
+		defer cleanup()
+		ex, ok := eff.(routing.Exhaustible)
+		if !ok {
+			t.Fatal("the ring effects are not routing.Exhaustible")
+		}
+		return ex.Exhausted()
+	}
+
+	if !exhausted("offline", "nobody") {
+		t.Fatal("an agent who is not logged in: want the wait given up")
+	}
+
+	markOnline(s, "t", "alice")
+	if exhausted("free", "alice") {
+		t.Fatal("a free agent: want to ring them, not give up")
+	}
+
+	s.cfg.Presence.SetOnCall(ctx, "t", "alice", "gw")
+	if exhausted("busy", "alice") {
+		t.Fatal("a busy agent: want the caller to wait")
+	}
+	// On a call with the presence socket down (a tab refresh mid-call) is busy,
+	// not gone.
+	markOnline(s, "t", "carol")
+	s.cfg.Presence.SetOnCall(ctx, "t", "carol", "gw")
+	if err := s.cfg.Presence.ClearOnline(ctx, "t", "carol", ""); err != nil {
+		t.Logf("ClearOnline: %v", err)
+	}
+
+	markOnline(s, "t", "bob")
+	s.cfg.Presence.SetAvailability(ctx, "t", "bob", false)
+	if !exhausted("away", "bob") {
+		t.Fatal("an Away agent: want the wait given up")
+	}
+	s.cfg.Presence.SetAvailability(ctx, "t", "bob", true)
+	if exhausted("back", "bob") {
+		t.Fatal("an agent back from Away: want to ring them")
+	}
+
+	// A team or ring-all is never exhausted this way.
+	_, eff, cleanup := s.Prepare(ctx, "t/team", ivrdrive.Target{Team: "sales"}, false, func(context.Context) []string { return nil }, "", "")
+	defer cleanup()
+	if eff.(routing.Exhaustible).Exhausted() {
+		t.Fatal("a team with nobody online must keep queueing")
+	}
+}
+
+// When the store can't answer, nobody is declared gone: the caller keeps
+// waiting rather than being routed on a read that failed.
+func TestDirectTransferWaitsWhenStoreCannotAnswer(t *testing.T) {
+	s := newHandoffServer(t)
+	s.reads = failingReads{}
+	_, eff, cleanup := s.Prepare(context.Background(), "t/x", ivrdrive.Target{AgentSIP: "alice"}, false, func(context.Context) []string { return []string{"alice"} }, "", "")
+	defer cleanup()
+	if eff.(routing.Exhaustible).Exhausted() {
+		t.Fatal("an unreadable store: want the caller to keep waiting")
 	}
 }

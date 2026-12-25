@@ -11,6 +11,7 @@ type factReader interface {
 	CachedAvailabilityMany(ctx context.Context, tenant string, sips []string) (available, known map[string]bool, ok bool)
 	OnlineAgents(ctx context.Context, tenant string) ([]string, bool)
 	IsOnline(ctx context.Context, tenant, sip string) bool
+	Offline(ctx context.Context, tenant, sip string) (offline, ok bool)
 	WrapUpCall(ctx context.Context, tenant, sip string) (callID string, known bool)
 }
 
@@ -105,6 +106,23 @@ func (s *Server) agentOnline(ctx context.Context, tenant, sip string) bool {
 	ctx, cancel := s.ringCtx(ctx)
 	defer cancel()
 	return s.presenceReads().IsOnline(ctx, tenant, sip)
+}
+
+// agentGone reports that a named agent can't take a call however long the
+// caller waits: logged out, or marked Away. Busy (on a call, wrapping up) is
+// not gone. What can't be read in the ring bound counts as not gone, so a slow
+// store keeps the caller waiting instead of routing them on a failed read.
+// It reads Redis (and maybe the database): never call it with s.mu held.
+func (s *Server) agentGone(tenant, sip string) bool {
+	ctx, cancel := s.ringCtx(context.Background())
+	defer cancel()
+	if offline, ok := s.presenceReads().Offline(ctx, tenant, sip); !ok {
+		return false
+	} else if offline {
+		return true
+	}
+	available, ok := s.lookupAvailability(ctx, tenant, sip)
+	return ok && !available
 }
 
 // busyHereLocked reports whether this gateway itself holds a call leg for the

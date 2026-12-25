@@ -528,3 +528,25 @@ func TestWrapUpCallTellsNoneFromUnknown(t *testing.T) {
 		t.Fatalf("disabled store: %q, known=%v; want none, known", id, known)
 	}
 }
+
+// Offline is "nobody to ring until they log in": no presence socket and no
+// call leg. An agent on a call whose socket dropped is busy, not offline.
+func TestOffline(t *testing.T) {
+	ctx := context.Background()
+	s := NewMem()
+	if off, ok := s.Offline(ctx, "t", "alice"); !ok || !off {
+		t.Fatalf("never seen: Offline = %v, %v; want true, true", off, ok)
+	}
+	s.SetOnline(ctx, "t", "alice", "h")
+	if off, ok := s.Offline(ctx, "t", "alice"); !ok || off {
+		t.Fatalf("online: Offline = %v, %v; want false, true", off, ok)
+	}
+	s.SetOnCall(ctx, "t", "bob", "gw")
+	if off, ok := s.Offline(ctx, "t", "bob"); !ok || off {
+		t.Fatalf("on a call with no socket: Offline = %v, %v; want false, true", off, ok)
+	}
+	var none *Store
+	if _, ok := none.Offline(ctx, "t", "alice"); ok {
+		t.Fatal("a disabled store must not answer")
+	}
+}

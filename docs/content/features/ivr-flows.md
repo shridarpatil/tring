@@ -151,7 +151,7 @@ The URL must resolve to a public address. Requests to loopback, private, link-lo
 |---|---|---|
 | All available agents | none of `team`, `agent_sip`, `number` | Rings every connected, free agent of the tenant at once. |
 | A team | `team`: team name | Rings the team's members with the team's strategy, queueing if all are busy. See [Agents and routing](/tring/features/agents-and-routing/). |
-| One agent | `agent_sip`: the agent's `sip_username` | Rings that agent. |
+| One agent | `agent_sip`: the agent's `sip_username` | Rings that agent. If they are busy the caller waits for them (`max_wait`); if they are Away or not logged in the step takes `no_answer` at once. |
 | A phone number | `number`: the number to dial | Dials the number over your outbound trunk and connects it to the caller. |
 
 All target fields accept variables, for example `"team": "{{team}}"` or `"number": "{{dest}}"` from an earlier HTTP callback. In the editor, pick **Agent from a variable…** or **Team from a variable…** under **Transfer to** and type the variable, for example `{{agent}}`.
@@ -164,7 +164,7 @@ Other fields:
 |---|---|---|---|
 | `label` | team, agent, all | the caller's identity | What the ringing agent sees instead of the caller's number. Use it to mask the number, for example `Customer {{mask}}`. With no label and no caller identity, agents see `Web Caller`. |
 | `ring_seconds` | number | `30` | How long to ring the number. |
-| `max_wait` | agent | `120` | Seconds the caller holds for one agent who is busy, wrapping up, away or offline, before the step takes `queue_timeout`. **Wait for this agent** in the editor. At most 3600. Once the agent is free they ring for up to 30 seconds, which can run past this time. A team uses its own wait time from the Teams page. |
+| `max_wait` | agent | `120` | Seconds the caller holds for one agent who is busy (on a call or wrapping up), before the step takes `queue_timeout`. An agent who is Away or not logged in is not waited for: the step takes `no_answer` at once. **Wait for this agent** in the editor. At most 3600. Once the agent is free they ring for up to 30 seconds, which can run past this time. A team uses its own wait time from the Teams page. |
 | `caller_id` | number | the trunk's own number | The number the person dialed sees. Must be one of your tenant's active numbers, or the dial is refused. |
 | `greeting_text` | all | | An announcement played to the caller before anyone rings, for example "This call may be recorded for quality purposes". Spoken with text-to-speech when the flow is saved. |
 | `audio_file` | all | | An announcement from your sound library instead of text. If it can't be played, the transfer goes ahead without it. |

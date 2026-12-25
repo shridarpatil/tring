@@ -440,9 +440,10 @@ if (props.node.type === "timing" && !Array.isArray(config.value.schedule)) {
           <span class="fl">Wait for this agent (seconds)</span>
           <input v-model.number="config.max_wait" type="number" min="5" max="3600" placeholder="120" />
           <span class="sub-note">
-            How long the caller holds while the agent is busy, away or offline, before taking the
+            How long the caller holds while the agent is busy (on a call or wrapping up), before taking the
             <strong>queue T/O</strong> exit. Empty: 2 minutes. Once the agent is free they ring for up to 30
-            seconds, which can run past this time.
+            seconds, which can run past this time. An agent who is Away or not logged in is not waited for:
+            the call takes <strong>no answer</strong> at once.
           </span>
         </label>
 
