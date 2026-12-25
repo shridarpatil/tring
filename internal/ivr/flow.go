@@ -21,6 +21,7 @@ const (
 	NodeTransfer     = "transfer"
 	NodeGotoFlow     = "goto_flow"
 	NodeTiming       = "timing"
+	NodeCondition    = "condition"
 	NodeHangup       = "hangup"
 )
 
