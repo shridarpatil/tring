@@ -164,6 +164,7 @@ Other fields:
 |---|---|---|---|
 | `label` | team, agent, all | the caller's identity | What the ringing agent sees instead of the caller's number. Use it to mask the number, for example `Customer {{mask}}`. With no label and no caller identity, agents see `Web Caller`. |
 | `ring_seconds` | number | `30` | How long to ring the number. |
+| `max_wait` | agent | `120` | Seconds the caller holds for one agent who is busy, wrapping up, away or offline, before the step takes `queue_timeout`. **Wait for this agent** in the editor. At most 3600. Once the agent is free they ring for up to 30 seconds, which can run past this time. A team uses its own wait time from the Teams page. |
 | `caller_id` | number | the trunk's own number | The number the person dialed sees. Must be one of your tenant's active numbers, or the dial is refused. |
 | `greeting_text` | all | | An announcement played to the caller before anyone rings, for example "This call may be recorded for quality purposes". Spoken with text-to-speech when the flow is saved. |
 | `audio_file` | all | | An announcement from your sound library instead of text. If it can't be played, the transfer goes ahead without it. |

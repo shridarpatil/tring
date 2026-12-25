@@ -179,6 +179,7 @@ Rings agents and connects the caller, or dials a phone number.
 | `number` | string | Dial this phone number instead of ringing agents. The presence of the `number` key switches the node to number mode. |
 | `caller_id` | string | Number mode: the caller ID to present. Must be one of your tenant's numbers. Empty uses the trunk's own DID. |
 | `ring_seconds` | integer | Number mode: how long to ring, default `30`. |
+| `max_wait` | integer | Agent mode (`agent_sip`): seconds the caller holds for an agent who is busy, away or offline before the node takes `queue_timeout`. Default `120`, at most `3600`. Ignored for a team, which uses its own setting. |
 | `greeting_text` | string | Optional announcement played to the caller before anyone rings, such as "This call may be recorded". Spoken with text-to-speech when the flow is saved. Doesn't take `{{vars}}`. |
 | `audio_file` | string | Optional announcement audio from your sound library. Wins over `greeting_text`. If it can't be played, the transfer goes ahead without it. |
 

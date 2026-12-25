@@ -8,7 +8,7 @@ import type { IVRNodeType, Flow, Agent, Team, Webhook } from "../../api/types";
 import AudioPicker from "../AudioPicker.vue";
 import ScheduleEditor from "../ScheduleEditor.vue";
 import { CONDITION_OPS, conditionRules, newRuleId, type ConditionRule } from "../../lib/condition";
-import { transferTargetOf, withTransferTarget, type VarMode } from "../../lib/transferTarget";
+import { isAgentTarget, transferTargetOf, withTransferTarget, type VarMode } from "../../lib/transferTarget";
 
 interface VueFlowNode {
   id: string;
@@ -413,8 +413,7 @@ if (props.node.type === "timing" && !Array.isArray(config.value.schedule)) {
             <input v-model="config.agent_sip" class="mono" placeholder="{{agent}}" />
           </label>
           <p class="sub-note">
-            The agent's SIP username, from an earlier <strong>HTTP callback</strong>. If that agent is busy the
-            caller waits up to 2 minutes, then takes the <strong>queue T/O</strong> exit. An unknown agent, or a
+            The agent's SIP username, from an earlier <strong>HTTP callback</strong>. An unknown agent, or a
             variable that is missing or empty, takes <strong>no answer</strong>.
           </p>
           <p v-if="!String(config.agent_sip || '').trim()" class="warn-note">
@@ -435,6 +434,17 @@ if (props.node.type === "timing" && !Array.isArray(config.value.schedule)) {
             Enter a variable such as <code v-pre>{{team}}</code>. Left empty, this step rings all agents.
           </p>
         </template>
+
+        <!-- One agent has no team to take a wait time from, so the step carries it. -->
+        <label v-if="isAgentTarget(transferTarget)" class="fld">
+          <span class="fl">Wait for this agent (seconds)</span>
+          <input v-model.number="config.max_wait" type="number" min="5" max="3600" placeholder="120" />
+          <span class="sub-note">
+            How long the caller holds while the agent is busy, away or offline, before taking the
+            <strong>queue T/O</strong> exit. Empty: 2 minutes. Once the agent is free they ring for up to 30
+            seconds, which can run past this time.
+          </span>
+        </label>
 
         <!-- Optional announcement played to the caller before anyone rings. -->
         <label class="fld">

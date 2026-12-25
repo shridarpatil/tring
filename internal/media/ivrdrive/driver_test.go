@@ -1326,3 +1326,33 @@ func TestTransferVariableTargetRingsThatAgent(t *testing.T) {
 		t.Fatalf("ring target = %+v, want agent asha", agents.gotTgt)
 	}
 }
+
+// A Transfer to one agent carries its own wait (max_wait, seconds) to the
+// router. A team keeps its own setting, so the node's value is not sent.
+func TestTransferAgentMaxWait(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  map[string]interface{}
+		vars map[string]string
+		want time.Duration
+	}{
+		{"agent with a wait", map[string]interface{}{"agent_sip": "alice", "max_wait": float64(45)}, nil, 45 * time.Second},
+		{"agent from a variable", map[string]interface{}{"agent_sip": "{{agent}}", "max_wait": float64(20)}, map[string]string{"agent": "asha"}, 20 * time.Second},
+		{"agent without a wait", map[string]interface{}{"agent_sip": "alice"}, nil, 0},
+		{"negative is ignored", map[string]interface{}{"agent_sip": "alice", "max_wait": float64(-5)}, nil, 0},
+		{"capped at an hour", map[string]interface{}{"agent_sip": "alice", "max_wait": float64(999999)}, nil, time.Hour},
+		{"team ignores it", map[string]interface{}{"team": "sales", "max_wait": float64(45)}, nil, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fake := &fakePrompts{played: make(chan string, 16)}
+			agents := &fakeAgents{outcome: "completed"}
+			d := ivrdrive.New(ivrdrive.Config{Prompts: fake, Agents: agents, Room: "r", Vars: tt.vars})
+			flow := &ivr.Flow{EntryNode: "x", Nodes: []ivr.Node{{ID: "x", Type: ivr.NodeTransfer, Config: tt.cfg}}}
+			runFlow(t, d, fake, flow, nil)
+			if agents.gotTgt.MaxWait != tt.want {
+				t.Fatalf("MaxWait = %s, want %s", agents.gotTgt.MaxWait, tt.want)
+			}
+		})
+	}
+}

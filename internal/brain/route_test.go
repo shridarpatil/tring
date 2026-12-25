@@ -303,3 +303,22 @@ func TestAgentRouterStintWhenEnterFails(t *testing.T) {
 		t.Fatalf("leaves = %+v, want one answered with uuid.Nil", st.leaves)
 	}
 }
+
+// A single-agent transfer waits as long as its node says (the Transfer's
+// max_wait), not the router's 2-minute default: with nobody answering, a
+// 1-second wait reports queue_timeout straight after it.
+func TestAgentRouterAgentTargetHonoursMaxWait(t *testing.T) {
+	tp := effTransport{eff: noAnswerEffects{}}
+	r := NewAgentRouter(fakeTeams{}, routing.NewRouter(routing.NewMemQueue(), routing.NewMemReservations(), routing.NewMemRR(), nil, nil, nil, nil), tp, nil, nil)
+	start := time.Now()
+	got, err := r.Ring(context.Background(), uuid.New().String()+"/room", ivrdrive.Target{AgentSIP: "alice", MaxWait: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "queue_timeout" {
+		t.Fatalf("outcome = %q, want queue_timeout", got)
+	}
+	if took := time.Since(start); took > 20*time.Second {
+		t.Fatalf("waited %s, want about the node's 1s max_wait", took)
+	}
+}

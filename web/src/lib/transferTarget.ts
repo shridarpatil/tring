@@ -39,5 +39,12 @@ export function withTransferTarget(
     mode = "team";
   } else if (target.startsWith("team:")) next.team = target.slice(5);
   else if (target.startsWith("agent:")) next.agent_sip = target.slice(6);
+  // max_wait is the wait for one agent; a team has its own on the Teams page.
+  if (!isAgentTarget(target)) delete next.max_wait;
   return { config: next, mode };
+}
+
+// isAgentTarget: the choice rings one agent (named, or from a variable).
+export function isAgentTarget(target: string): boolean {
+  return target === "agent_var" || target.startsWith("agent:");
 }

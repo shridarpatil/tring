@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { transferTargetOf, withTransferTarget } from "./transferTarget.ts";
+import { isAgentTarget, transferTargetOf, withTransferTarget } from "./transferTarget.ts";
 
 test("transferTargetOf: fixed targets", () => {
   assert.equal(transferTargetOf({ team: "", agent_sip: "" }, ""), "");
@@ -29,4 +29,21 @@ test("withTransferTarget: one target at a time, other settings kept", () => {
   assert.deepEqual(withTransferTarget(base, "team:sales"), { config: { priority: true, label: "L", team: "sales" }, mode: "" });
   assert.deepEqual(withTransferTarget(base, "number"), { config: { priority: true, label: "L", number: "" }, mode: "" });
   assert.deepEqual(withTransferTarget(base, ""), { config: { priority: true, label: "L" }, mode: "" });
+});
+
+test("withTransferTarget: the agent wait time stays with an agent target only", () => {
+  const base = { agent_sip: "asha", max_wait: 45 };
+  assert.deepEqual(withTransferTarget(base, "agent:ravi").config, { agent_sip: "ravi", max_wait: 45 });
+  assert.deepEqual(withTransferTarget(base, "agent_var").config, { agent_sip: "", max_wait: 45 });
+  assert.deepEqual(withTransferTarget(base, "team:sales").config, { team: "sales" });
+  assert.deepEqual(withTransferTarget(base, "number").config, { number: "" });
+  assert.deepEqual(withTransferTarget(base, "").config, {});
+});
+
+test("isAgentTarget", () => {
+  assert.equal(isAgentTarget("agent:asha"), true);
+  assert.equal(isAgentTarget("agent_var"), true);
+  assert.equal(isAgentTarget("team:sales"), false);
+  assert.equal(isAgentTarget("team_var"), false);
+  assert.equal(isAgentTarget(""), false);
 });

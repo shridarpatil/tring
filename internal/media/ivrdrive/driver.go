@@ -47,7 +47,11 @@ type Target struct {
 	// MaskedLabel is Label as an agent with masked numbers sees it: rendered
 	// with the caller's number masked. "" → mask.Number(Label).
 	MaskedLabel string
-	Answered    func() // optional: called once an agent answers, before the call is waited out
+	// MaxWait is how long the caller waits for AgentSIP before the transfer
+	// gives up (the node's max_wait). 0 → the router's default. Unused for a
+	// team, which has its own setting.
+	MaxWait  time.Duration
+	Answered func() // optional: called once an agent answers, before the call is waited out
 }
 
 // Agents rings an agent into the call's room — the transfer membership change.
@@ -498,6 +502,11 @@ func (d *Driver) Transfer(ctx context.Context, n *ivr.Node) (ivr.NodeResult, err
 		Label:       label,
 		MaskedLabel: masked,
 		Answered:    func() { d.nodeEvent(n, "answered", "") },
+	}
+	// One agent has no team to take a wait time from, so the node carries it.
+	// Capped at an hour: a typo must not park a caller on hold all day.
+	if wait := ivr.IntFromConfig(n.Config, "max_wait", 0); target.AgentSIP != "" && target.Team == "" && wait > 0 {
+		target.MaxWait = min(time.Duration(wait)*time.Second, time.Hour)
 	}
 	detail := target.Team
 	if detail == "" {
