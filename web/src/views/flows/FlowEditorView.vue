@@ -55,7 +55,7 @@ import GotoFlowNode from "../../components/calling/nodes/GotoFlowNode.vue";
 import TimingNode from "../../components/calling/nodes/TimingNode.vue";
 import ConditionNode from "../../components/calling/nodes/ConditionNode.vue";
 import { staleRuleHandles } from "../../lib/condition";
-import { nodePosition } from "../../lib/flowLayout";
+import { nodePosition, pickStart } from "../../lib/flowLayout";
 import HangupNode from "../../components/calling/nodes/HangupNode.vue";
 import IVRNodeProperties from "../../components/calling/IVRNodeProperties.vue";
 
@@ -249,16 +249,22 @@ function onPaneClick() {
   selectedNodeId.value = null;
 }
 
-// Every flow has exactly one Start node with this fixed ID. Pinning
-// the ID means we don't need to track "which node is the entry" in
-// reactive state — `entry_node` in the persisted flow always equals
-// START_NODE_ID, and the Start node's single "default" outgoing edge
-// is what the executor walks first.
+// Every flow has exactly one Start node: the flow's `entry_node`, whose single
+// "default" outgoing edge is what the executor walks first. The editor creates
+// it with the id START_NODE_ID, but a flow written through the API names its
+// start node anything ("start"), so startNodeId tracks the one this flow has
+// (see pickStart). Adding a second Start beside it broke such flows.
 const START_NODE_ID = "node_start";
+const startNodeId = ref(START_NODE_ID);
 let nodeCounter = 0;
 
 function ensureStartNode() {
-  if (nodes.value.some((n) => n.id === START_NODE_ID)) return;
+  const existing = nodes.value.find((n) => n.type === "start");
+  if (existing) {
+    startNodeId.value = existing.id;
+    return;
+  }
+  startNodeId.value = START_NODE_ID;
   addNodes([
     {
       id: START_NODE_ID,
@@ -376,7 +382,7 @@ async function requestDeleteSelectedNode() {
   if (!node) return;
   // Start is the implicit entry point — every flow has exactly one.
   // Hard-block its deletion rather than silently breaking the flow.
-  if (node.id === START_NODE_ID) {
+  if (node.type === "start") {
     alert("The Start node is the flow's entry point and can't be removed.");
     return;
   }
@@ -402,7 +408,7 @@ function buildIVRFlowData(): IVRFlowData {
     version: 2,
     // Start is always the entry; the executor walks its single
     // outgoing edge to find the real first step.
-    entry_node: START_NODE_ID,
+    entry_node: startNodeId.value,
     nodes: nodes.value.map((n, i) => ({
       id: n.id,
       type: (n.type || "greeting") as IVRNodeType,
@@ -423,7 +429,10 @@ function loadFromIVRFlowData(d: IVRFlowData) {
   endWebhookId.value = d.end_webhook_id || "";
   removeNodes(nodes.value);
   removeEdges(edges.value);
+  // A stray, unconnected second Start (saved by an older editor) is left out.
+  const start = pickStart(d.nodes, d.edges, d.entry_node);
   for (const [i, n] of d.nodes.entries()) {
+    if (start.drop.includes(n.id)) continue;
     addNodes([
       {
         id: n.id,
@@ -453,27 +462,27 @@ function loadFromIVRFlowData(d: IVRFlowData) {
       },
     ]);
   }
-  // Migration for flows saved before Start nodes existed: ensure one
-  // is present, and if the persisted entry_node points at a real node,
-  // wire Start → that node so the executor reaches it.
+  if (start.startId) {
+    startNodeId.value = start.startId;
+    return;
+  }
+  // Flows saved before Start nodes existed: add one, and if the persisted
+  // entry_node points at a real node, wire Start → that node so the executor
+  // reaches it.
   ensureStartNode();
   if (d.entry_node && d.entry_node !== START_NODE_ID && nodes.value.find((n) => n.id === d.entry_node)) {
-    const alreadyWired = edges.value.some(
-      (e) => e.source === START_NODE_ID && e.target === d.entry_node,
-    );
-    if (!alreadyWired) {
-      addEdges([
-        {
-          id: `e_${START_NODE_ID}_default_${d.entry_node}`,
-          source: START_NODE_ID,
-          target: d.entry_node,
-          sourceHandle: "default",
-          type: "default",
-          animated: true,
-          markerEnd: MarkerType.ArrowClosed,
-        },
-      ]);
-    }
+    addEdges([
+      {
+        id: `e_${START_NODE_ID}_default_${d.entry_node}`,
+        source: START_NODE_ID,
+        target: d.entry_node,
+        sourceHandle: "default",
+        targetHandle: "input", // without it the edge is not bound, and is not saved
+        type: "default",
+        animated: true,
+        markerEnd: MarkerType.ArrowClosed,
+      },
+    ]);
   }
 }
 
