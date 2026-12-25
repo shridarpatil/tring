@@ -214,7 +214,8 @@ The rules are checked top to bottom and the call leaves by the first one that is
 
 - Variables are stored as text, so a callback's `45` and `"45"` are the same value. The number operators read both sides as numbers when they run; if either side is not a number, the rule is false.
 - "Equals" is a text match: `45.0` does not equal `45`. Use the number operators for amounts.
-- A variable the call never set is empty text. Only "not equals" can be true for it.
+- If the call never got the variable (the callback that should set it failed, or returned no such field), the node takes **Otherwise** whatever the rules say. So "not equals" is not true for every caller during an outage. The same goes for a rule whose `value` is a `{{variable}}` the call never set: that rule is skipped.
+- A variable that is set but empty (a callback returned `""` or `null`) is compared as empty text: "equals" with a blank value matches it.
 - A rule's `value` accepts variables, for example `{{limit}}`.
 - One node checks one variable. To check a second one (language, then customer tier), put another Condition node on each exit.
 

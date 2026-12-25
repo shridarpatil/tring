@@ -32,7 +32,16 @@ func TestEvalCondition(t *testing.T) {
 		{"no rule true", "lang", langRules, map[string]string{"lang": "kn"}, "default", "lang: otherwise"},
 		{"eq ignores case and spaces", "lang", langRules, map[string]string{"lang": " Hi "}, "rule:b", "lang equals hi"},
 		{"missing variable, eq", "lang", rules(rule("a", "eq", "en")), nil, "default", "lang: otherwise"},
-		{"missing variable, ne", "lang", rules(rule("a", "ne", "en")), nil, "rule:a", "lang not equals en"},
+		// A lookup that failed must not route callers: a "not equals" rule
+		// would otherwise be true for everyone whenever the CRM is down.
+		{"missing variable, ne", "lang", rules(rule("a", "ne", "en")), nil, "default", "lang: otherwise"},
+		{"missing variable, eq blank", "lang", rules(rule("a", "eq", "")), nil, "default", "lang: otherwise"},
+		{"empty variable, eq blank", "lang", rules(rule("a", "eq", "")), map[string]string{"lang": ""}, "rule:a", "lang equals "},
+		{"empty variable, ne", "lang", rules(rule("a", "ne", "en")), map[string]string{"lang": ""}, "rule:a", "lang not equals en"},
+		{"unresolved value, ne", "lang", rules(rule("a", "ne", "{{missing}}")), map[string]string{"lang": "en"}, "default", "lang: otherwise"},
+		{"number written as a JSON number, eq", "tier", []interface{}{map[string]interface{}{"id": "a", "op": "eq", "value": float64(1)}}, map[string]string{"tier": "1"}, "rule:a", "tier equals 1"},
+		{"number written as a JSON number, gt", "age", []interface{}{map[string]interface{}{"id": "a", "op": "gt", "value": float64(18)}}, map[string]string{"age": "21"}, "rule:a", "age greater than 18"},
+		{"JSON number value, variable unset", "tier", []interface{}{map[string]interface{}{"id": "a", "op": "eq", "value": float64(1)}}, nil, "default", "tier: otherwise"},
 		{"braced variable name", "{{lang}}", langRules, map[string]string{"lang": "en"}, "rule:a", "lang equals en"},
 
 		{"gt as numbers, not text", "bal", rules(rule("a", "gt", "9")), map[string]string{"bal": "10"}, "rule:a", "bal greater than 9"},

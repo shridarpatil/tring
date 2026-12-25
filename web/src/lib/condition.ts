@@ -48,7 +48,8 @@ export function conditionRules(config: Record<string, any> | undefined): Conditi
     out.push({
       id: r.id,
       op: typeof r.op === "string" ? (r.op as ConditionOp) : "eq",
-      value: typeof r.value === "string" ? r.value : "",
+      // A value saved through the API as a number (18) still shows as "18".
+      value: typeof r.value === "string" ? r.value : typeof r.value === "number" ? String(r.value) : "",
     });
   }
   return out;

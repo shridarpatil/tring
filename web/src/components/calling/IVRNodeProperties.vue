@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // IVRNodeProperties — right-side panel that edits the config of the
-// currently selected node. Per-node-type config blocks cover all 8 IVR
-// node types. Bare inputs are styled by Oat; only structural layout is scoped.
+// currently selected node. Per-node-type config blocks cover every IVR
+// node type. Bare inputs are styled by Oat; only structural layout is scoped.
 import { computed, ref, watch } from "vue";
 import { Trash2, Volume2, Grid3X3, Hash, Globe, Users, ExternalLink, Clock, GitBranch, PhoneOff, Plus, X } from "lucide-vue-next";
 import type { IVRNodeType, Flow, Agent, Team, Webhook } from "../../api/types";
@@ -536,7 +536,8 @@ if (props.node.type === "timing" && !Array.isArray(config.value.schedule)) {
           <button type="button" class="outline small" @click="addCondRule"><Plus :size="14" /> Add rule</button>
           <p class="sub-note">
             Checked top to bottom. The first rule that is true wins; if none is, the call takes
-            <strong>Otherwise</strong>. Greater and less compare as numbers.
+            <strong>Otherwise</strong>. Greater and less compare as numbers. A call that never got this
+            variable (a failed callback, for example) always takes Otherwise.
           </p>
         </div>
       </template>

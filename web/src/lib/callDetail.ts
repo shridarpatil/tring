@@ -259,7 +259,7 @@ function ivrActor(st: IvrStep, call: Call): string {
 }
 
 // fullStepText is the human detail for an IVR row.
-function fullStepText(st: IvrStep): string {
+export function fullStepText(st: IvrStep): string {
   switch (st.node_type) {
     case "start": return "Call entered flow";
     case "greeting": return "Played greeting";
@@ -271,6 +271,8 @@ function fullStepText(st: IvrStep): string {
     case "transfer": return `Transfer → ${st.detail || "agent"} — ${st.outcome === "completed" ? "answered" : "no answer"}`;
     case "hangup": return "Hung up";
     case "goto_flow": return st.outcome === "error" ? "Go to flow — failed" : "Went to another flow";
+    // The outcome is the rule's internal id; the detail is the rule as written.
+    case "condition": return st.detail ? `Condition — ${st.detail}` : "Condition";
     default: return st.outcome ? `${st.node_type} — ${st.outcome}` : st.node_type;
   }
 }

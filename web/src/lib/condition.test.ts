@@ -50,3 +50,7 @@ test("staleRuleHandles: exits of removed rules, never Otherwise", () => {
   assert.deepEqual(staleRuleHandles(config, ["rule:a", "default"]), []);
   assert.deepEqual(staleRuleHandles(undefined, ["rule:a", "default"]), ["rule:a"]);
 });
+
+test("conditionRules: a value written as a JSON number shows as that number", () => {
+  assert.deepEqual(conditionRules({ rules: [{ id: "a", op: "gt", value: 18 }] }), [{ id: "a", op: "gt", value: "18" }]);
+});

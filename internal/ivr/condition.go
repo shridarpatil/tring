@@ -23,8 +23,14 @@ var conditionLabels = map[string]string{
 //
 // Call variables are all text (an http_callback's 45 is stored as "45"), so
 // eq/ne compare text, ignoring case and surrounding spaces, while gt/lt/gte/lte
-// read both sides as numbers and are false when either side isn't one. A
-// variable the call never set is empty text. A rule's value may hold {{vars}}.
+// read both sides as numbers and are false when either side isn't one. A rule's
+// value may hold {{vars}}.
+//
+// What the call doesn't know never picks a rule: a variable the call never set
+// (the lookup that should have filled it failed) takes "default" whatever the
+// rules say, and so does a rule whose value still holds an unresolved {{var}}.
+// Otherwise "not equals" would be true for every caller during a CRM outage.
+// A variable that is set but empty is compared like any other text.
 //
 // A flow written through the API can carry anything: a rule that isn't an
 // object, has no id or an unknown op is skipped rather than failing the call.
@@ -40,19 +46,28 @@ func EvalCondition(config map[string]interface{}, vars map[string]string) (outco
 	if name == "" {
 		return "default", otherwise
 	}
+	left, set := vars[name]
+	if !set {
+		return "default", otherwise
+	}
 	list, _ := config["rules"].([]interface{})
-	left := vars[name]
 	for _, raw := range list {
 		r, ok := raw.(map[string]interface{})
 		if !ok {
 			continue
 		}
-		id, op, value := StringFromConfig(r, "id"), StringFromConfig(r, "op"), StringFromConfig(r, "value")
+		// A value written through the API as a JSON number (18, not "18") is
+		// still the value the author meant.
+		id, op, value := StringFromConfig(r, "id"), StringFromConfig(r, "op"), StringifyJSON(r["value"])
 		label, known := conditionLabels[op]
 		if id == "" || !known {
 			continue
 		}
-		if conditionHolds(op, left, SubstituteVars(value, vars)) {
+		right := SubstituteVars(value, vars)
+		if strings.Contains(value, "{{") && strings.Contains(right, "{{") {
+			continue // compares against a variable the call never set
+		}
+		if conditionHolds(op, left, right) {
 			return "rule:" + id, name + " " + label + " " + value
 		}
 	}
