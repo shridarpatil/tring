@@ -60,7 +60,7 @@ All routes on this page take a tenant API key or a console session. See [Authent
 |---|---|---|
 | `from` | string | Source node ID. |
 | `to` | string | Destination node ID. |
-| `condition` | string | The outcome of `from` that follows this edge, for example `default`, `digit:1`, `timeout`. |
+| `condition` | string | The outcome of `from` that follows this edge, for example `default`, `digit:1`, `timeout`, `rule:en`. |
 
 ### How a call walks the graph
 
@@ -121,6 +121,8 @@ Plays a prompt and waits for one digit. The caller can press a valid option whil
 | `timeout_seconds` | integer | `10` | How long to wait for a digit after the prompt. |
 | `max_retries` | integer | `3` | Extra tries after the first, used by silence or an invalid key. `0`: one try, no replay. |
 | `invalid_audio_file` / `invalid_text` | string | | Invalid-input message, for example "Sorry, that's not a valid option." `invalid_text` is turned into speech when the flow is saved (unless it contains `{{variables}}`); an uploaded `invalid_audio_file` takes precedence. Empty: the prompt is just replayed. |
+
+| `store_as` | string | | Optional variable name to store the digit of the chosen option in. Nothing is stored on `timeout` or `max_retries`. |
 
 Outcomes: `digit:<d>` for a valid option (for example `digit:1`); `timeout` when the last try got no key; `max_retries` when the last try got an invalid key.
 
@@ -206,6 +208,20 @@ Outcomes: `in_hours` or `out_of_hours`.
 - An enabled day is open from `start_time` (inclusive) to `end_time` (exclusive). If the times are missing or invalid, it's open all day.
 - A day not in the schedule is closed. No `schedule` at all means always open.
 - Times are evaluated in the gateway server's local time zone. There's no per-tenant time zone yet.
+
+
+#### `condition`
+
+Branches on one call variable. See [Condition](/tring/features/ivr-flows/#condition) for how values are compared.
+
+| Config | Type | Description |
+|---|---|---|
+| `variable` | string | Name of the variable to check, for example `lang`. |
+| `rules` | array | Rules checked in order: `{"id": "en", "op": "eq", "value": "en"}`. `id` is a short string unique within the node; it names the rule's outcome. `op` is one of `eq`, `ne`, `gt`, `lt`, `gte`, `lte`. `value` accepts `{{vars}}`. |
+
+Outcomes: `rule:<id>` for the first rule that is true; `default` when none is, or when the true rule has no edge and `default` has one.
+
+A rule with no `id` or an unknown `op` is skipped. `gt`, `lt`, `gte` and `lte` compare as numbers and are false when either side is not a number.
 
 #### `goto_flow`
 

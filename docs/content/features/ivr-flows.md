@@ -84,6 +84,7 @@ Outcome: `default`.
 | `timeout_seconds` | `10` | How long to wait for a digit after the prompt ends. |
 | `max_retries` | `3` | How many times to replay the prompt after silence or an invalid digit. `0`: one try, no replay. |
 | `invalid_text` / `invalid_audio_file` | | Invalid-input message, for example "Sorry, that's not a valid option." Played after an invalid digit, before the prompt is replayed. Text is turned into speech when the flow is saved. Empty: the prompt is just replayed. |
+| `store_as` | | Optional variable name to keep the digit pressed in, for example `lang`. Shown in the editor as **Save choice as**. Only a valid option is stored; a timeout or an invalid key stores nothing. |
 
 The caller can press a valid option while the prompt is still playing (barge-in); invalid keys are ignored until the prompt ends. After the prompt, silence replays the prompt and an invalid key plays the invalid-input message and replays it, until `max_retries` replays are used up. The last try's ending picks the exit.
 
@@ -191,6 +192,55 @@ Hours are evaluated in the server's timezone (`TZ`, see [Configuration](/tring/g
 | `in_hours` | Open now. |
 | `out_of_hours` | Closed now. |
 
+### Condition
+
+`type: "condition"`. Branches on one [variable](#variables) the call already holds, for example a field returned by an HTTP callback or a Menu's saved choice. It plays nothing and takes no time.
+
+| Field | What it does |
+|---|---|
+| `variable` | The variable to check, for example `lang`. |
+| `rules` | A list of rules, each `{"id": "...", "op": "eq", "value": "en"}`. Every rule is its own exit. The editor creates the `id`; over the API, give each rule a short unique one. |
+
+The rules are checked top to bottom and the call leaves by the first one that is true. If none is, it takes **Otherwise**, which every Condition node has.
+
+| Operator in the editor | `op` | Compares as |
+|---|---|---|
+| equals | `eq` | Text, ignoring upper and lower case and spaces around the value. |
+| not equals | `ne` | Text, the same way. |
+| greater than | `gt` | Numbers. |
+| less than | `lt` | Numbers. |
+| greater than or equal to | `gte` | Numbers. |
+| less than or equal to | `lte` | Numbers. |
+
+- Variables are stored as text, so a callback's `45` and `"45"` are the same value. The number operators read both sides as numbers when they run; if either side is not a number, the rule is false.
+- "Equals" is a text match: `45.0` does not equal `45`. Use the number operators for amounts.
+- A variable the call never set is empty text. Only "not equals" can be true for it.
+- A rule's `value` accepts variables, for example `{{limit}}`.
+- One node checks one variable. To check a second one (language, then customer tier), put another Condition node on each exit.
+
+| Outcome | When |
+|---|---|
+| `rule:<id>` | That rule was the first true one. |
+| `default` | Otherwise: no rule was true. Also taken when the true rule's exit isn't connected and Otherwise is. |
+
+Example: skip the language menu for callers whose language your CRM already knows.
+
+```json
+{
+  "id": "lang_check",
+  "type": "condition",
+  "config": {
+    "variable": "lang",
+    "rules": [
+      { "id": "en", "op": "eq", "value": "en" },
+      { "id": "hi", "op": "eq", "value": "hi" }
+    ]
+  }
+}
+```
+
+With an HTTP callback before it that answers `{"lang": "hi"}`, the call takes `rule:hi`. If the callback fails or returns no `lang`, it takes `default`, which you connect to the language menu.
+
 ### Go to flow
 
 `type: "goto_flow"`. Config: `flow_id`, the target flow.
@@ -209,13 +259,14 @@ The Test panel does not follow the jump: it stops at this node with "would jump 
 
 ## Variables
 
-Use `{{name}}` in an HTTP callback's `url` and `body_template`, and in a Transfer's `team`, `agent_sip`, `number`, `caller_id` and `label`. Unknown variables are left in place as `{{name}}`, which makes typos visible in logs.
+Use `{{name}}` in an HTTP callback's `url` and `body_template`, in a Transfer's `team`, `agent_sip`, `number`, `caller_id` and `label`, and in a Condition rule's `value`. A [Condition](#condition) node branches on a variable. Unknown variables are left in place as `{{name}}`, which makes typos visible in logs.
 
 | Variable | Set by | Value |
 |---|---|---|
 | `caller` | the call | Phone and WhatsApp: the caller's number (a WhatsApp caller without a visible number can appear as a WhatsApp user id). Web: the visitor's `client_ref`, empty for anonymous visitors. |
 | `did` | the call | Phone and WhatsApp: the number the caller dialed. Not set on web calls. |
 | your `store_as` name | Gather | The digits entered. |
+| your `store_as` name | Menu | The digit of the option chosen. |
 | any top-level field | HTTP callback | Fields of a `2xx` JSON object response. |
 
 Example: route callers by your CRM's answer.
@@ -272,6 +323,8 @@ The simulator follows the flow exactly as a live call does: menus re-prompt on i
 - With real API calls off, HTTP callbacks are not sent; they take `http:2xx` (over the API, `http_outcome` can force `http:non2xx`).
 - Transfers take `completed` unless forced to `no_answer` or `queue_timeout` (which falls back to `no_answer` unless the node wires a `queue_timeout` edge).
 - Timing nodes use the current time unless a time is supplied.
+
+Condition nodes run as on a call, on the variables the test has so far: digits from a Menu or Gather, and fields from a real HTTP callback. The panel has no field for typing a variable's value, so to test a branch that depends on your backend, keep **Make real API calls** on, or pass `vars` to the API's one-shot run.
 
 The same simulator is available over the API as a one-shot run (`POST /v1/flows/{id}/simulate` with `caller`, `dtmf[]`, `vars`, `now`, `transfer_outcome`, `http_outcome`, `real_http`, `notify_webhooks`) and as an interactive session (`POST /v1/flows/{id}/simulate/start`, then `POST /v1/flows/simulate/sessions/{sid}/input` with `{"dtmf": "1"}`). Idle sessions expire after 10 minutes. See the [Flows API](/tring/api-reference/flows/).
 
