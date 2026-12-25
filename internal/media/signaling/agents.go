@@ -665,6 +665,10 @@ type pionRing struct {
 	// only is the one agent a direct transfer rings ("" for a team / ring-all):
 	// once they decline, nobody is left to answer (Exhausted).
 	only string
+	// gone caches the last "only is logged out or Away" read, taken at goneAt
+	// (see Exhausted). Guarded by s.mu.
+	gone   bool
+	goneAt time.Time
 	// team is the team this ring is for ("" for a direct agent / ring-all); the
 	// answering agent's leg carries it, for its wrap-up settings.
 	team string
@@ -717,16 +721,33 @@ func (p *pionRing) stopHold() {
 	}
 }
 
+// goneCheckEvery spaces the "is the agent gone" reads of one waiting caller.
+// The router asks on every hold tick; logging out or going Away does not need
+// noticing faster than this.
+const goneCheckEvery = time.Second
+
 // Exhausted satisfies routing.Exhaustible: a direct transfer's only agent
-// declined, so the caller stops waiting for them (the Transfer node's
-// no_answer; an agent transfer goes back to the transferring agent).
+// declined, logged out or is Away, so the caller stops waiting for them (the
+// Transfer node's no_answer; an agent transfer goes back to the transferring
+// agent). A busy agent is still waited for.
 func (p *pionRing) Exhausted() bool {
 	if p.only == "" {
 		return false
 	}
 	p.s.mu.Lock()
-	defer p.s.mu.Unlock()
-	return p.declined[p.only]
+	declined, fresh, gone := p.declined[p.only], time.Since(p.goneAt) < goneCheckEvery, p.gone
+	p.s.mu.Unlock()
+	if declined {
+		return true
+	}
+	if fresh {
+		return gone
+	}
+	gone = p.s.agentGone(p.tenant, p.only) // outside s.mu: it reads Redis
+	p.s.mu.Lock()
+	p.gone, p.goneAt = gone, time.Now()
+	p.s.mu.Unlock()
+	return gone
 }
 
 // Answered backstops the async case: an agent joined mid-hold (outside a Ring).

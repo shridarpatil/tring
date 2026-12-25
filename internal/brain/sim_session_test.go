@@ -216,3 +216,51 @@ func TestSessionMenuRepromptShowsInvalidMessage(t *testing.T) {
 		t.Fatalf("re-prompt = %+v, want the invalid-input message first", snap.AwaitingNode)
 	}
 }
+
+func TestSessionConditionBranchesWithoutPausing(t *testing.T) {
+	m := NewSimManager()
+	snap, err := m.Start(context.Background(), simOwner, "", []byte(conditionSimFlow), SimInput{Vars: map[string]string{"tier": "priority"}})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if snap.Status != StatusEnded || snap.EndedAt != "vip" {
+		t.Fatalf("status = %s ended_at = %s, want ended at vip", snap.Status, snap.EndedAt)
+	}
+	if st := snap.Steps[1]; st.Action != "branch" || st.Outcome != "rule:p" || st.Detail != "tier equals priority" {
+		t.Fatalf("condition step = %+v", st)
+	}
+}
+
+// A rule that holds with no edge wired takes "default", as on a live call.
+func TestSessionConditionUnwiredRuleTakesDefault(t *testing.T) {
+	m := NewSimManager()
+	snap, err := m.Start(context.Background(), simOwner, "", []byte(conditionSimFlow), SimInput{Vars: map[string]string{"tier": "unwired"}})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if snap.Status != StatusEnded || snap.EndedAt != "rest" || snap.Error != "" {
+		t.Fatalf("status = %s ended_at = %s error = %q, want ended at rest", snap.Status, snap.EndedAt, snap.Error)
+	}
+	if st := snap.Steps[1]; st.Outcome != "default" {
+		t.Fatalf("condition step outcome = %q, want default", st.Outcome)
+	}
+}
+
+func TestSessionMenuStoresChoice(t *testing.T) {
+	m := NewSimManager()
+	snap, _ := m.Start(context.Background(), simOwner, "", []byte(menuStoreFlow), SimInput{})
+	snap, err := m.Input(context.Background(), simOwner, snap.SessionID, "2")
+	if err != nil {
+		t.Fatalf("Input: %v", err)
+	}
+	if snap.Vars["lang"] != "2" || snap.EndedAt != "hindi" {
+		t.Fatalf("vars = %v ended_at = %s, want lang=2 ending at hindi", snap.Vars, snap.EndedAt)
+	}
+
+	// An invalid key with no retries left takes max_retries and stores nothing.
+	snap, _ = m.Start(context.Background(), simOwner, "", []byte(menuStoreFlow), SimInput{})
+	snap, _ = m.Input(context.Background(), simOwner, snap.SessionID, "9")
+	if got, ok := snap.Vars["lang"]; ok || snap.EndedAt != "rest" {
+		t.Fatalf("invalid key: lang = %q (set %v), ended_at = %s", got, ok, snap.EndedAt)
+	}
+}

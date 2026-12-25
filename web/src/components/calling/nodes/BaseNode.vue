@@ -27,6 +27,7 @@ const gradientMap: Record<string, string> = {
   "bg-red-600": "linear-gradient(to right, #dc2626, #f43f5e)",
   "bg-cyan-600": "linear-gradient(to right, #0891b2, #06b6d4)",
   "bg-teal-600": "linear-gradient(to right, #0d9488, #14b8a6)",
+  "bg-indigo-600": "linear-gradient(to right, #4f46e5, #6366f1)",
   "bg-slate-700": "linear-gradient(to right, #334155, #475569)",
 };
 

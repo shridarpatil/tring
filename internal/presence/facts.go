@@ -172,6 +172,21 @@ func (s *Store) Ringable(ctx context.Context, tenant string, sips []string) (rin
 	return ringable, true
 }
 
+// Offline reports whether nobody can be rung as sip until they log in: no
+// presence socket and no call leg. An agent on a call whose socket dropped (a
+// tab refresh) is busy, not offline. ok=false when the store could not answer,
+// so a caller can tell "logged out" from "don't know".
+func (s *Store) Offline(ctx context.Context, tenant, sip string) (offline, ok bool) {
+	if !s.Enabled() {
+		return false, false
+	}
+	facts, ok := s.readFacts(ctx, tenant, []string{sip})
+	if !ok {
+		return false, false
+	}
+	return !facts[0].online && !facts[0].onCall, true
+}
+
 // Facts returns the derived status of one agent. On a call comes first, with
 // or without the online fact: a call leg is busy whether or not the agent's
 // presence socket is up, and the api's rename guard and dashboard rely on

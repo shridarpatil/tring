@@ -27,6 +27,7 @@ import {
   Users,
   ExternalLink,
   Clock,
+  GitBranch,
   PhoneOff,
   PlayCircle,
   Play,
@@ -52,6 +53,9 @@ import HTTPCallbackNode from "../../components/calling/nodes/HTTPCallbackNode.vu
 import TransferNode from "../../components/calling/nodes/TransferNode.vue";
 import GotoFlowNode from "../../components/calling/nodes/GotoFlowNode.vue";
 import TimingNode from "../../components/calling/nodes/TimingNode.vue";
+import ConditionNode from "../../components/calling/nodes/ConditionNode.vue";
+import { staleRuleHandles } from "../../lib/condition";
+import { nodePosition, pickStart } from "../../lib/flowLayout";
 import HangupNode from "../../components/calling/nodes/HangupNode.vue";
 import IVRNodeProperties from "../../components/calling/IVRNodeProperties.vue";
 
@@ -197,6 +201,7 @@ const nodeTypes: Record<string, any> = {
   transfer: markRaw(TransferNode),
   goto_flow: markRaw(GotoFlowNode),
   timing: markRaw(TimingNode),
+  condition: markRaw(ConditionNode),
   hangup: markRaw(HangupNode),
 };
 
@@ -209,6 +214,7 @@ const palette: { type: IVRNodeType; label: string; icon: any; color: string }[] 
   { type: "transfer", label: "Transfer", icon: Users, color: "bg-amber-600" },
   { type: "goto_flow", label: "Goto Flow", icon: ExternalLink, color: "bg-teal-600" },
   { type: "timing", label: "Timing", icon: Clock, color: "bg-cyan-600" },
+  { type: "condition", label: "Condition", icon: GitBranch, color: "bg-indigo-600" },
   { type: "hangup", label: "Hangup", icon: PhoneOff, color: "bg-red-600" },
 ];
 
@@ -219,6 +225,7 @@ const {
   addEdges,
   removeNodes,
   removeEdges,
+  updateNodeData,
   onConnect,
   project,
 } = useVueFlow({
@@ -242,16 +249,22 @@ function onPaneClick() {
   selectedNodeId.value = null;
 }
 
-// Every flow has exactly one Start node with this fixed ID. Pinning
-// the ID means we don't need to track "which node is the entry" in
-// reactive state — `entry_node` in the persisted flow always equals
-// START_NODE_ID, and the Start node's single "default" outgoing edge
-// is what the executor walks first.
+// Every flow has exactly one Start node: the flow's `entry_node`, whose single
+// "default" outgoing edge is what the executor walks first. The editor creates
+// it with the id START_NODE_ID, but a flow written through the API names its
+// start node anything ("start"), so startNodeId tracks the one this flow has
+// (see pickStart). Adding a second Start beside it broke such flows.
 const START_NODE_ID = "node_start";
+const startNodeId = ref(START_NODE_ID);
 let nodeCounter = 0;
 
 function ensureStartNode() {
-  if (nodes.value.some((n) => n.id === START_NODE_ID)) return;
+  const existing = nodes.value.find((n) => n.type === "start");
+  if (existing) {
+    startNodeId.value = existing.id;
+    return;
+  }
+  startNodeId.value = START_NODE_ID;
   addNodes([
     {
       id: START_NODE_ID,
@@ -267,7 +280,7 @@ const defaultConfigs: Record<IVRNodeType, Record<string, any>> = {
   // Start has no configurable settings — it's a pure passthrough.
   start: {},
   greeting: { audio_file: "", greeting_text: "", interruptible: false },
-  menu: { audio_file: "", greeting_text: "", timeout_seconds: 10, max_retries: 3, options: {} },
+  menu: { audio_file: "", greeting_text: "", timeout_seconds: 10, max_retries: 3, options: {}, store_as: "" },
   gather: {
     audio_file: "",
     greeting_text: "",
@@ -292,6 +305,7 @@ const defaultConfigs: Record<IVRNodeType, Record<string, any>> = {
       { day: "sunday", enabled: false, start_time: "09:00", end_time: "17:00" },
     ],
   },
+  condition: { variable: "", rules: [] },
   hangup: { audio_file: "", greeting_text: "" },
 };
 
@@ -347,12 +361,19 @@ onConnect((params) => {
 });
 
 function onUpdateNode(updated: any) {
-  const idx = nodes.value.findIndex((n) => n.id === updated.id);
-  if (idx >= 0) {
-    nodes.value[idx] = {
-      ...nodes.value[idx],
-      data: { ...nodes.value[idx].data, ...updated.data },
-    };
+  const node = nodes.value.find((n) => n.id === updated.id);
+  if (!node) return;
+  // updateNodeData, not a swap of the array entry: Vue Flow hands each card
+  // its own node object, so a replaced entry is saved but never redrawn.
+  updateNodeData(updated.id, updated.data || {});
+  if (node.type === "condition") {
+    // A removed rule takes its exit with it: drop the edge that left from it.
+    const mine = edges.value.filter((e) => e.source === updated.id);
+    const stale = staleRuleHandles(
+      updated.data?.config,
+      mine.map((e) => e.sourceHandle || ""),
+    );
+    if (stale.length > 0) removeEdges(mine.filter((e) => stale.includes(e.sourceHandle || "")));
   }
 }
 
@@ -361,7 +382,7 @@ async function requestDeleteSelectedNode() {
   if (!node) return;
   // Start is the implicit entry point — every flow has exactly one.
   // Hard-block its deletion rather than silently breaking the flow.
-  if (node.id === START_NODE_ID) {
+  if (node.type === "start") {
     alert("The Start node is the flow's entry point and can't be removed.");
     return;
   }
@@ -387,12 +408,12 @@ function buildIVRFlowData(): IVRFlowData {
     version: 2,
     // Start is always the entry; the executor walks its single
     // outgoing edge to find the real first step.
-    entry_node: START_NODE_ID,
-    nodes: nodes.value.map((n) => ({
+    entry_node: startNodeId.value,
+    nodes: nodes.value.map((n, i) => ({
       id: n.id,
       type: (n.type || "greeting") as IVRNodeType,
       label: n.data?.label || "",
-      position: { x: n.position.x, y: n.position.y },
+      position: nodePosition(n.position, i),
       config: (n.data?.config || {}) as Record<string, unknown>,
     })),
     edges: edges.value.map((e) => ({
@@ -408,12 +429,15 @@ function loadFromIVRFlowData(d: IVRFlowData) {
   endWebhookId.value = d.end_webhook_id || "";
   removeNodes(nodes.value);
   removeEdges(edges.value);
-  for (const n of d.nodes) {
+  // A stray, unconnected second Start (saved by an older editor) is left out.
+  const start = pickStart(d.nodes, d.edges, d.entry_node);
+  for (const [i, n] of d.nodes.entries()) {
+    if (start.drop.includes(n.id)) continue;
     addNodes([
       {
         id: n.id,
         type: n.type,
-        position: n.position,
+        position: nodePosition(n.position, i),
         data: { label: n.label, config: n.config },
         deletable: n.type !== "start",
       },
@@ -438,27 +462,27 @@ function loadFromIVRFlowData(d: IVRFlowData) {
       },
     ]);
   }
-  // Migration for flows saved before Start nodes existed: ensure one
-  // is present, and if the persisted entry_node points at a real node,
-  // wire Start → that node so the executor reaches it.
+  if (start.startId) {
+    startNodeId.value = start.startId;
+    return;
+  }
+  // Flows saved before Start nodes existed: add one, and if the persisted
+  // entry_node points at a real node, wire Start → that node so the executor
+  // reaches it.
   ensureStartNode();
   if (d.entry_node && d.entry_node !== START_NODE_ID && nodes.value.find((n) => n.id === d.entry_node)) {
-    const alreadyWired = edges.value.some(
-      (e) => e.source === START_NODE_ID && e.target === d.entry_node,
-    );
-    if (!alreadyWired) {
-      addEdges([
-        {
-          id: `e_${START_NODE_ID}_default_${d.entry_node}`,
-          source: START_NODE_ID,
-          target: d.entry_node,
-          sourceHandle: "default",
-          type: "default",
-          animated: true,
-          markerEnd: MarkerType.ArrowClosed,
-        },
-      ]);
-    }
+    addEdges([
+      {
+        id: `e_${START_NODE_ID}_default_${d.entry_node}`,
+        source: START_NODE_ID,
+        target: d.entry_node,
+        sourceHandle: "default",
+        targetHandle: "input", // without it the edge is not bound, and is not saved
+        type: "default",
+        animated: true,
+        markerEnd: MarkerType.ArrowClosed,
+      },
+    ]);
   }
 }
 

@@ -154,7 +154,7 @@ Reservations live in Redis and are shared by gateways using that Redis; without 
 | Transfer target | Behaviour |
 |---|---|
 | All available agents | Rings every connected, idle, available agent of the tenant at once. No queue settings apply; the default wait is 2 minutes and each ring attempt is 30 seconds. |
-| One agent (`agent_sip`) | Rings that agent, with the same defaults. The caller hears the tenant's hold music while waiting. |
+| One agent (`agent_sip`) | Rings that agent, 30 seconds per attempt. If they are busy (on a call or wrapping up), the caller waits for them and hears the tenant's hold music: 2 minutes by default, or the Transfer step's **Wait for this agent** (`max_wait`). If they are Away or not logged in, there is no wait: the step takes `no_answer` at once. The agent can be named by a variable, for example `{{agent}}` from an HTTP callback. See [Transfer](/tring/features/ivr-flows/#transfer). |
 
 ## What the agent sees
 

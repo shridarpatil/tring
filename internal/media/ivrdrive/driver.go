@@ -47,7 +47,11 @@ type Target struct {
 	// MaskedLabel is Label as an agent with masked numbers sees it: rendered
 	// with the caller's number masked. "" → mask.Number(Label).
 	MaskedLabel string
-	Answered    func() // optional: called once an agent answers, before the call is waited out
+	// MaxWait is how long the caller waits for AgentSIP before the transfer
+	// gives up (the node's max_wait). 0 → the router's default. Unused for a
+	// team, which has its own setting.
+	MaxWait  time.Duration
+	Answered func() // optional: called once an agent answers, before the call is waited out
 }
 
 // Agents rings an agent into the call's room — the transfer membership change.
@@ -381,6 +385,11 @@ func (d *Driver) Menu(ctx context.Context, n *ivr.Node) (ivr.NodeResult, error) 
 			return ivr.NodeResult{Outcome: "timeout", Action: "prompt_dtmf", Detail: file}, nil
 		}
 		if _, valid := options[digit]; valid {
+			// store_as keeps the choice for later nodes (a condition, a
+			// callback body); only a valid option is worth keeping.
+			if store := ivr.StringFromConfig(n.Config, "store_as"); store != "" {
+				d.vars[store] = digit
+			}
 			return ivr.NodeResult{Outcome: "digit:" + digit, Action: "prompt_dtmf", Detail: file, DTMF: digit}, nil
 		}
 		// Invalid → say so (the node's invalid-input message, if any), then
@@ -444,6 +453,13 @@ func (d *Driver) Timing(_ context.Context, n *ivr.Node) (ivr.NodeResult, error) 
 	return ivr.NodeResult{Outcome: ivr.EvalTimingOutcome(n.Config, d.now()), Action: "branch"}, nil
 }
 
+// Condition branches on one call variable: the first rule that holds, else
+// "default" (see ivr.EvalCondition).
+func (d *Driver) Condition(_ context.Context, n *ivr.Node) (ivr.NodeResult, error) {
+	outcome, detail := ivr.EvalCondition(n.Config, d.vars)
+	return ivr.NodeResult{Outcome: outcome, Action: "branch", Detail: detail}, nil
+}
+
 // Transfer routes the call to an agent (or team) by ringing them into the room
 // — the membership change. When an agent joins, the IVR participant leaves and
 // the caller is connected; the outcome is "completed". If nobody answers (or no
@@ -470,12 +486,27 @@ func (d *Driver) Transfer(ctx context.Context, n *ivr.Node) (ivr.NodeResult, err
 	if label == "" {
 		label, masked = "Web Caller", "Web Caller"
 	}
+	teamTmpl, agentTmpl := ivr.StringFromConfig(n.Config, "team"), ivr.StringFromConfig(n.Config, "agent_sip")
+	team := strings.TrimSpace(ivr.SubstituteVars(teamTmpl, d.vars))
+	agent := strings.TrimSpace(ivr.SubstituteVars(agentTmpl, d.vars))
+	// A target written as {{var}} that comes back empty (the lookup returned
+	// null or "") names nobody. Left alone it would read as "no target", which
+	// rings every agent of the tenant: fail over instead.
+	if (strings.TrimSpace(teamTmpl) != "" && team == "") || (strings.TrimSpace(agentTmpl) != "" && agent == "") {
+		d.log.Info("ivrdrive transfer: the target variable is empty, reporting no_answer", "team", teamTmpl, "agent_sip", agentTmpl)
+		return ivr.NodeResult{Outcome: "no_answer", Action: "transfer", Detail: "no target"}, nil
+	}
 	target := Target{
-		Team:        ivr.SubstituteVars(ivr.StringFromConfig(n.Config, "team"), d.vars),
-		AgentSIP:    ivr.SubstituteVars(ivr.StringFromConfig(n.Config, "agent_sip"), d.vars),
+		Team:        team,
+		AgentSIP:    agent,
 		Label:       label,
 		MaskedLabel: masked,
 		Answered:    func() { d.nodeEvent(n, "answered", "") },
+	}
+	// One agent has no team to take a wait time from, so the node carries it.
+	// Capped at an hour: a typo must not park a caller on hold all day.
+	if wait := ivr.IntFromConfig(n.Config, "max_wait", 0); target.AgentSIP != "" && target.Team == "" && wait > 0 {
+		target.MaxWait = min(time.Duration(wait)*time.Second, time.Hour)
 	}
 	detail := target.Team
 	if detail == "" {

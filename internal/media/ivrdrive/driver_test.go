@@ -1182,3 +1182,177 @@ func TestGotoFlowLoadFailureIsAnError(t *testing.T) {
 		t.Fatalf("path = %+v, want one error step", path)
 	}
 }
+
+func conditionFlow() *ivr.Flow {
+	return &ivr.Flow{
+		EntryNode: "s",
+		Nodes: []ivr.Node{
+			{ID: "s", Type: ivr.NodeStart},
+			{ID: "ga", Type: ivr.NodeGather, Config: map[string]interface{}{
+				"audio_file": "lang.ogg", "num_digits": float64(1),
+				"timeout_seconds": float64(1), "store_as": "lang",
+			}},
+			{ID: "c", Type: ivr.NodeCondition, Config: map[string]interface{}{
+				"variable": "lang",
+				"rules": []interface{}{
+					map[string]interface{}{"id": "en", "op": "eq", "value": "1"},
+					map[string]interface{}{"id": "hi", "op": "eq", "value": "2"},
+				},
+			}},
+			{ID: "en", Type: ivr.NodeHangup},
+			{ID: "hi", Type: ivr.NodeHangup},
+			{ID: "other", Type: ivr.NodeHangup},
+		},
+		Edges: []ivr.Edge{
+			{From: "s", To: "ga", Condition: "default"},
+			{From: "ga", To: "c", Condition: "default"},
+			{From: "c", To: "en", Condition: "rule:en"},
+			{From: "c", To: "hi", Condition: "rule:hi"},
+			{From: "c", To: "other", Condition: "default"},
+		},
+	}
+}
+
+func TestConditionBranchesOnGatheredVariable(t *testing.T) {
+	t.Run("matching rule", func(t *testing.T) {
+		fake := &fakePrompts{played: make(chan string, 16)}
+		path := runFlow(t, newDriver(fake, nil), fake, conditionFlow(), map[string][]string{"lang.ogg": {"2"}})
+		if want := []string{"s", "ga", "c", "hi"}; !eq(ids(path), want) {
+			t.Fatalf("path = %v, want %v", ids(path), want)
+		}
+		if st := path[2]; st.Action != "branch" || st.Detail != "lang equals 2" || st.Outcome != "rule:hi" {
+			t.Fatalf("condition step = %+v", st)
+		}
+	})
+	t.Run("no rule matches", func(t *testing.T) {
+		fake := &fakePrompts{played: make(chan string, 16)}
+		path := runFlow(t, newDriver(fake, nil), fake, conditionFlow(), map[string][]string{"lang.ogg": {"9"}})
+		if want := []string{"s", "ga", "c", "other"}; !eq(ids(path), want) {
+			t.Fatalf("path = %v, want %v", ids(path), want)
+		}
+		if st := path[2]; st.Detail != "lang: otherwise" || st.Outcome != "default" {
+			t.Fatalf("condition step = %+v", st)
+		}
+	})
+}
+
+// menuStoreFlow is menuFlow with the menu saving its choice as "lang".
+func menuStoreFlow(retries int) *ivr.Flow {
+	flow := menuFlow()
+	for i := range flow.Nodes {
+		if flow.Nodes[i].ID == "m" {
+			flow.Nodes[i].Config["store_as"] = "lang"
+			flow.Nodes[i].Config["max_retries"] = float64(retries)
+		}
+	}
+	return flow
+}
+
+func TestMenuStoresChoice(t *testing.T) {
+	fake := &fakePrompts{played: make(chan string, 16)}
+	d := newDriver(fake, nil)
+	runFlow(t, d, fake, menuStoreFlow(0), map[string][]string{"menu.ogg": {"1"}})
+	if got := d.Vars()["lang"]; got != "1" {
+		t.Fatalf("stored choice = %q, want 1", got)
+	}
+}
+
+func TestMenuStoresNothingOnTimeout(t *testing.T) {
+	fake := &fakePrompts{played: make(chan string, 16)}
+	d := newDriver(fake, nil)
+	runFlow(t, d, fake, menuStoreFlow(0), nil)
+	if got, ok := d.Vars()["lang"]; ok {
+		t.Fatalf("a timed-out menu stored %q", got)
+	}
+}
+
+func TestMenuStoresNothingOnInvalidKey(t *testing.T) {
+	fake := &fakePrompts{played: make(chan string, 16)}
+	d := newDriver(fake, nil)
+	runFlow(t, d, fake, menuStoreFlow(0), map[string][]string{"menu.ogg": {"9"}})
+	if got, ok := d.Vars()["lang"]; ok {
+		t.Fatalf("an invalid key was stored as %q", got)
+	}
+}
+
+// A transfer aimed at {{agent}} or {{team}} must not fall back to "ring every
+// agent" when the variable comes back empty (the CRM returned null or ""):
+// with no target the router rings the whole tenant.
+func TestTransferEmptyVariableTargetTakesNoAnswer(t *testing.T) {
+	for _, key := range []string{"agent_sip", "team"} {
+		t.Run(key, func(t *testing.T) {
+			fake := &fakePrompts{played: make(chan string, 16)}
+			agents := &fakeAgents{outcome: "completed"}
+			rang := false
+			agents.onRing = func() { rang = true }
+			d := ivrdrive.New(ivrdrive.Config{Prompts: fake, Agents: agents, Room: "r", Vars: map[string]string{"who": "  "}})
+			flow := &ivr.Flow{
+				EntryNode: "x",
+				Nodes: []ivr.Node{
+					{ID: "x", Type: ivr.NodeTransfer, Config: map[string]interface{}{key: "{{who}}"}},
+					{ID: "done", Type: ivr.NodeHangup},
+					{ID: "vm", Type: ivr.NodeHangup},
+				},
+				Edges: []ivr.Edge{
+					{From: "x", To: "done", Condition: "completed"},
+					{From: "x", To: "vm", Condition: "no_answer"},
+				},
+			}
+			path := runFlow(t, d, fake, flow, nil)
+			if want := []string{"x", "vm"}; !eq(ids(path), want) {
+				t.Fatalf("path = %v, want %v", ids(path), want)
+			}
+			if rang {
+				t.Fatal("rang agents for an empty target")
+			}
+		})
+	}
+}
+
+func TestTransferVariableTargetRingsThatAgent(t *testing.T) {
+	fake := &fakePrompts{played: make(chan string, 16)}
+	agents := &fakeAgents{outcome: "completed"}
+	d := ivrdrive.New(ivrdrive.Config{Prompts: fake, Agents: agents, Room: "r", Vars: map[string]string{"agent": "asha"}})
+	flow := &ivr.Flow{
+		EntryNode: "x",
+		Nodes: []ivr.Node{
+			{ID: "x", Type: ivr.NodeTransfer, Config: map[string]interface{}{"agent_sip": "{{agent}}", "team": ""}},
+			{ID: "done", Type: ivr.NodeHangup},
+		},
+		Edges: []ivr.Edge{{From: "x", To: "done", Condition: "completed"}},
+	}
+	runFlow(t, d, fake, flow, nil)
+	if agents.gotTgt.AgentSIP != "asha" || agents.gotTgt.Team != "" {
+		t.Fatalf("ring target = %+v, want agent asha", agents.gotTgt)
+	}
+}
+
+// A Transfer to one agent carries its own wait (max_wait, seconds) to the
+// router. A team keeps its own setting, so the node's value is not sent.
+func TestTransferAgentMaxWait(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  map[string]interface{}
+		vars map[string]string
+		want time.Duration
+	}{
+		{"agent with a wait", map[string]interface{}{"agent_sip": "alice", "max_wait": float64(45)}, nil, 45 * time.Second},
+		{"agent from a variable", map[string]interface{}{"agent_sip": "{{agent}}", "max_wait": float64(20)}, map[string]string{"agent": "asha"}, 20 * time.Second},
+		{"agent without a wait", map[string]interface{}{"agent_sip": "alice"}, nil, 0},
+		{"negative is ignored", map[string]interface{}{"agent_sip": "alice", "max_wait": float64(-5)}, nil, 0},
+		{"capped at an hour", map[string]interface{}{"agent_sip": "alice", "max_wait": float64(999999)}, nil, time.Hour},
+		{"team ignores it", map[string]interface{}{"team": "sales", "max_wait": float64(45)}, nil, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fake := &fakePrompts{played: make(chan string, 16)}
+			agents := &fakeAgents{outcome: "completed"}
+			d := ivrdrive.New(ivrdrive.Config{Prompts: fake, Agents: agents, Room: "r", Vars: tt.vars})
+			flow := &ivr.Flow{EntryNode: "x", Nodes: []ivr.Node{{ID: "x", Type: ivr.NodeTransfer, Config: tt.cfg}}}
+			runFlow(t, d, fake, flow, nil)
+			if agents.gotTgt.MaxWait != tt.want {
+				t.Fatalf("MaxWait = %s, want %s", agents.gotTgt.MaxWait, tt.want)
+			}
+		})
+	}
+}

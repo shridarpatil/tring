@@ -221,6 +221,10 @@ func (m *SimManager) runUntilPause(ctx context.Context, s *simSession, input str
 		case nodeTransfer:
 			// A number looked up by an earlier callback shows resolved.
 			step.Detail = ivr.SubstituteVars(step.Detail, s.vars)
+		case nodeCondition:
+			// A rule with no edge wired takes "default", as ivr.Walk does.
+			outcome = ivr.ConditionOutcome(s.flow, node.ID, outcome)
+			step.Outcome = outcome
 		}
 		input = "" // input is consumed by exactly one node
 		s.steps = append(s.steps, step)
@@ -289,6 +293,9 @@ func stepForInteractive(node *ivrNode, input string, vars map[string]string, now
 		opts := mapFromConfig(node.Config, "options")
 		step.DTMFInput = input
 		if _, ok := opts[input]; ok {
+			if storeAs := stringFromConfig(node.Config, "store_as"); storeAs != "" {
+				vars[storeAs] = input
+			}
 			step.Outcome = "digit:" + input
 			return step, "digit:" + input
 		}
@@ -343,6 +350,11 @@ func stepForInteractive(node *ivrNode, input string, vars map[string]string, now
 		step.Detail = "would jump to flow " + flowID
 		step.Outcome = ""
 		return step, ""
+
+	case nodeCondition:
+		step.Action = "branch"
+		step.Outcome, step.Detail = evalCondition(node.Config, vars)
+		return step, step.Outcome
 
 	case nodeTiming:
 		step.Action = "branch"

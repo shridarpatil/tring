@@ -110,7 +110,7 @@ So one handler can read `data.call.client_ref`, `data.call.agent_sip` and `data.
 | `id`, `type`, `label` | string | The step that sent it. `id` is the step's id in the flow definition: the console generates ids like `node_1764592800123_3` (the start step is `node_start`), and the `n_…` ids on this page are illustrative. It changes if the step is deleted and re-added, so match on `type` and `outcome`, or on `label` to tell two steps of the same type apart. |
 | `outcome` | string | The step's result: the edge the flow takes next (`default`, `digit:2`, `timeout`, `in_hours`, `http:2xx`, `no_answer`, …). A transfer sends `answered` when someone picks up. |
 | `dtmf` | string | Keys the caller pressed in this step: the menu choice, or the digits a gather collected. Empty otherwise. |
-| `vars` | object | The flow's variables so far: `caller`, `did`, gathered values and fields from HTTP callbacks. On a web call `caller` is the `client_ref` (also in `data.call.client_ref`) and there is no `did`; on a phone call `caller` is the caller's number as the carrier sent it and `did` is the number dialled. Numbers are never masked here. |
+| `vars` | object | The flow's variables so far: `caller`, `did`, gathered values, a menu's saved choice and fields from HTTP callbacks. On a web call `caller` is the `client_ref` (also in `data.call.client_ref`) and there is no `did`; on a phone call `caller` is the caller's number as the carrier sent it and `did` is the number dialled. Numbers are never masked here. |
 
 #### Outcomes by step
 
@@ -123,6 +123,7 @@ So one handler can read `data.call.client_ref`, `data.call.agent_sip` and `data.
 | `gather` | `default`, `timeout` | The digits collected |
 | `http_callback` | `http:2xx`, `http:non2xx` | Empty |
 | `timing` | `in_hours`, `out_of_hours` | Empty |
+| `condition` | `rule:<id>` (the id of the rule that was true), `default` | Empty |
 | `transfer` | `answered` (`data.call.agent_sip` names the agent), `no_answer`, `queue_timeout` (only when that edge is wired, otherwise `no_answer`) | Empty |
 | `goto_flow`, `hangup` | Empty | Empty |
 

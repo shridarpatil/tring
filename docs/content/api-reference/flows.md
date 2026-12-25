@@ -60,7 +60,7 @@ All routes on this page take a tenant API key or a console session. See [Authent
 |---|---|---|
 | `from` | string | Source node ID. |
 | `to` | string | Destination node ID. |
-| `condition` | string | The outcome of `from` that follows this edge, for example `default`, `digit:1`, `timeout`. |
+| `condition` | string | The outcome of `from` that follows this edge, for example `default`, `digit:1`, `timeout`, `rule:en`. |
 
 ### How a call walks the graph
 
@@ -121,6 +121,7 @@ Plays a prompt and waits for one digit. The caller can press a valid option whil
 | `timeout_seconds` | integer | `10` | How long to wait for a digit after the prompt. |
 | `max_retries` | integer | `3` | Extra tries after the first, used by silence or an invalid key. `0`: one try, no replay. |
 | `invalid_audio_file` / `invalid_text` | string | | Invalid-input message, for example "Sorry, that's not a valid option." `invalid_text` is turned into speech when the flow is saved (unless it contains `{{variables}}`); an uploaded `invalid_audio_file` takes precedence. Empty: the prompt is just replayed. |
+| `store_as` | string | | Optional variable name to store the digit of the chosen option in. Nothing is stored on `timeout` or `max_retries`. |
 
 Outcomes: `digit:<d>` for a valid option (for example `digit:1`); `timeout` when the last try got no key; `max_retries` when the last try got an invalid key.
 
@@ -178,10 +179,11 @@ Rings agents and connects the caller, or dials a phone number.
 | `number` | string | Dial this phone number instead of ringing agents. The presence of the `number` key switches the node to number mode. |
 | `caller_id` | string | Number mode: the caller ID to present. Must be one of your tenant's numbers. Empty uses the trunk's own DID. |
 | `ring_seconds` | integer | Number mode: how long to ring, default `30`. |
+| `max_wait` | integer | Agent mode (`agent_sip`): seconds the caller holds for an agent who is busy (on a call or wrapping up) before the node takes `queue_timeout`. An agent who is Away or not logged in takes `no_answer` at once. Default `120`, at most `3600`. Ignored for a team, which uses its own setting. |
 | `greeting_text` | string | Optional announcement played to the caller before anyone rings, such as "This call may be recorded". Spoken with text-to-speech when the flow is saved. Doesn't take `{{vars}}`. |
 | `audio_file` | string | Optional announcement audio from your sound library. Wins over `greeting_text`. If it can't be played, the transfer goes ahead without it. |
 
-The target fields (`team`, `agent_sip`, `label`, `number`, `caller_id`) accept `{{vars}}`. In agent mode, if both `agent_sip` and `team` are set, `agent_sip` is used. With neither, all available agents ring.
+The target fields (`team`, `agent_sip`, `label`, `number`, `caller_id`) accept `{{vars}}`. A `team` or `agent_sip` written as a variable that is unset or resolves to empty takes `no_answer`; it does not ring all agents. In agent mode, if both `agent_sip` and `team` are set, `agent_sip` is used. With neither, all available agents ring.
 
 Outcomes:
 
@@ -206,6 +208,23 @@ Outcomes: `in_hours` or `out_of_hours`.
 - An enabled day is open from `start_time` (inclusive) to `end_time` (exclusive). If the times are missing or invalid, it's open all day.
 - A day not in the schedule is closed. No `schedule` at all means always open.
 - Times are evaluated in the gateway server's local time zone. There's no per-tenant time zone yet.
+
+
+#### `condition`
+
+Branches on one call variable. See [Condition](/tring/features/ivr-flows/#condition) for how values are compared.
+
+| Config | Type | Description |
+|---|---|---|
+| `variable` | string | Name of the variable to check, for example `lang`. |
+| `rules` | array | Rules checked in order: `{"id": "en", "op": "eq", "value": "en"}`. `id` is a short string unique within the node; it names the rule's outcome. `op` is one of `eq`, `ne`, `gt`, `lt`, `gte`, `lte`. `value` accepts `{{vars}}`. |
+
+Outcomes: `rule:<id>` for the first rule that is true; `default` when none is, or when the true rule has no edge and `default` has one.
+
+- A rule with no `id` or an unknown `op` is skipped.
+- `gt`, `lt`, `gte` and `lte` compare as numbers and are false when either side is not a number.
+- `value` is text; a JSON number (`18`) is read as `"18"`.
+- If the call never set the variable, the node takes `default` whatever the rules say. A rule whose `value` still holds an unresolved `{{var}}` is skipped.
 
 #### `goto_flow`
 

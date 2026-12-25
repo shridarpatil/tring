@@ -274,7 +274,8 @@ the entry adapter differs — and that adapter is the only FreeSWITCH-specific c
 Operators build flows in the console as a node graph (`vue-flow`), stored
 per-tenant in `flows.definition` (JSONB: `{nodes, edges, entry_node}`).
 `numbers.flow_id` attaches a flow to a DID. Node types: `start`, `greeting`,
-`menu`, `gather`, `http_callback`, `transfer`, `goto_flow`, `timing`, `hangup`.
+`menu`, `gather`, `http_callback`, `transfer`, `goto_flow`, `timing`, `condition`,
+`hangup`.
 
 One **unified walker** (`internal/ivr.Walk`) has two consumers:
 - **`media/ivrdrive`** — the one runtime driver; runs the flow on the pion plane

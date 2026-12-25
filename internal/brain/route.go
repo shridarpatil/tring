@@ -158,6 +158,7 @@ func (a *AgentRouter) runRing(ctx context.Context, roomID string, t ivrdrive.Tar
 		// no-team line, a transfer to a busy agent would block one to a free agent.
 		// Team lines key by team name; the "@agent/" prefix keeps these apart.
 		rc.Line = "@agent/" + t.AgentSIP
+		rc.MaxWait = t.MaxWait // the Transfer node's own wait; 0 keeps the router's default
 	}
 	var moh string // resolved team hold music, played to the caller while queued/ringing
 	var sla int    // resolved team SLA seconds, snapshotted on the stint
