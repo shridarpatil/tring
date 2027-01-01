@@ -286,10 +286,9 @@ func (s *Store) Claim(ctx context.Context, tenant, id uuid.UUID) (Attempt, bool,
 		return Attempt{}, false, err
 	}
 	defer tx.Rollback(ctx)
-	var locked bool
-	if err = tx.QueryRow(ctx, s.Q.CampaignWorkerLock).Scan(&locked); err != nil || !locked {
-		return Attempt{}, false, err
-	}
+	// No scheduler lock here: the campaign's row lock below orders the claims of
+	// one campaign, and claims of different campaigns need not wait for each
+	// other or for the scheduler's pass.
 	a, err := scanJSON[Attempt](tx.QueryRow(ctx, s.Q.CampaignAttemptGet, tenant, id))
 	if err != nil {
 		return a, false, err
@@ -317,7 +316,8 @@ func (s *Store) Claim(ctx context.Context, tenant, id uuid.UUID) (Attempt, bool,
 		return a, false, err
 	}
 	if a.RecipientID != nil {
-		if _, err = tx.Exec(ctx, s.Q.CampaignStartAt, tenant, c.ID, 60.0/float64(c.Config.CallsPerMinute)); err != nil {
+		gap, credit := c.Config.pace()
+		if _, err = tx.Exec(ctx, s.Q.CampaignStartAt, tenant, c.ID, gap, credit); err != nil {
 			return a, false, err
 		}
 	}

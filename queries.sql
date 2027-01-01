@@ -1567,14 +1567,15 @@ SELECT to_jsonb(r) FROM campaign_recipients r WHERE tenant_id=$1 AND campaign_id
 UPDATE campaign_recipients SET status='active',attempts=attempts+1 WHERE tenant_id=$1 AND id=$2;
 
 -- name: campaign-dispatch-at
--- The next slot is counted from the slot just used, not from now(): counting
--- from now() adds the scheduler's own delay to every gap, which held a campaign
--- below its calls per minute (300 ran as 240). A campaign that sat idle gets one
--- slot of credit at most, never a burst.
-UPDATE campaigns SET status='running',next_dispatch_at=greatest(next_dispatch_at,now()-make_interval(secs=>$3))+make_interval(secs=>$3),updated_at=now() WHERE tenant_id=$1 AND id=$2;
+-- $3 = seconds between calls, $4 = catch-up allowance. The next slot is counted
+-- from the slot just used, not from now(): counting from now() adds the
+-- scheduler's own delay to every gap and holds a campaign below its calls per
+-- minute. A clock more than $4 behind is pulled up, so an idle campaign never
+-- dials a backlog. Returns whether another slot is already due.
+UPDATE campaigns SET status='running',next_dispatch_at=greatest(next_dispatch_at,now()-make_interval(secs=>$4))+make_interval(secs=>$3),updated_at=now() WHERE tenant_id=$1 AND id=$2 RETURNING next_dispatch_at<=now();
 
 -- name: campaign-queued
-SELECT a.id FROM campaign_attempts a JOIN campaigns c ON c.id=a.campaign_id AND c.tenant_id=a.tenant_id WHERE a.tenant_id=$1 AND a.status='queued' AND (c.status='running' OR a.recipient_id IS NULL) AND c.status NOT IN ('cancelled','failed') ORDER BY a.created_at LIMIT 100;
+SELECT a.id FROM campaign_attempts a JOIN campaigns c ON c.id=a.campaign_id AND c.tenant_id=a.tenant_id WHERE a.tenant_id=$1 AND a.status='queued' AND (c.status='running' OR a.recipient_id IS NULL) AND c.status NOT IN ('cancelled','failed') ORDER BY a.created_at LIMIT 1000;
 
 -- name: campaign-stale
 SELECT id FROM campaign_attempts WHERE tenant_id=$1 AND status='active' AND heartbeat_at<now()-interval '2 minutes';
@@ -1584,7 +1585,7 @@ UPDATE campaigns c SET status='completed',updated_at=now() WHERE tenant_id=$1 AN
 
 -- name: campaign-start-at
 -- Counted from the slot just used, as campaign-dispatch-at.
-UPDATE campaigns SET next_start_at=greatest(next_start_at,now()-make_interval(secs=>$3))+make_interval(secs=>$3) WHERE tenant_id=$1 AND id=$2;
+UPDATE campaigns SET next_start_at=greatest(next_start_at,now()-make_interval(secs=>$4))+make_interval(secs=>$3) WHERE tenant_id=$1 AND id=$2;
 
 -- name: campaign-recover-call
 UPDATE calls SET status=CASE WHEN answered_at IS NULL THEN 'failed'::call_status ELSE 'ended'::call_status END,ended_at=now(),hangup_cause='campaign_gateway_lost',duration_seconds=COALESCE(EXTRACT(EPOCH FROM (now()-answered_at))::integer,0) WHERE tenant_id=$1 AND id=$2 AND ended_at IS NULL;

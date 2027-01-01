@@ -57,7 +57,7 @@ func (s *Store) tenantIDs(ctx context.Context, db queryer) ([]uuid.UUID, error) 
 	return ids, rows.Err()
 }
 
-// Reserve makes at most one new attempt per due campaign in a pass. Each
+// Reserve makes an attempt for every pacing slot that has come due. Each
 // campaign is held only to its own concurrency and calls per minute: there is
 // no limit shared between campaigns or tenants.
 func (s *Store) Reserve(ctx context.Context) error {
@@ -104,25 +104,27 @@ func (s *Store) Reserve(ctx context.Context) error {
 			if err = tx.QueryRow(ctx, s.Q.CampaignOwnSlots, tenant, c.ID).Scan(&active); err != nil {
 				return err
 			}
-			if active >= c.Config.Concurrency {
-				continue
-			}
-			r, err := scanJSON[Recipient](tx.QueryRow(ctx, s.Q.CampaignNextRecipient, tenant, c.ID))
-			if errors.Is(err, pgx.ErrNoRows) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			var id uuid.UUID
-			if err = tx.QueryRow(ctx, s.Q.CampaignAttemptCreate, tenant, c.ID, r.ID, r.Phone, r.ExternalRef, r.Attempts+1, JSON(Payload{c.Config, *c.Prepared})).Scan(&id); err != nil {
-				return err
-			}
-			if _, err = tx.Exec(ctx, s.Q.CampaignReserveRecipient, tenant, r.ID); err != nil {
-				return err
-			}
-			if _, err = tx.Exec(ctx, s.Q.CampaignDispatchAt, tenant, c.ID, 60.0/float64(c.Config.CallsPerMinute)); err != nil {
-				return err
+			// Every slot that has come due since the last pass gets a call, so a
+			// campaign's pace is not tied to how often the scheduler looks.
+			for due := true; due && active < c.Config.Concurrency; active++ {
+				r, err := scanJSON[Recipient](tx.QueryRow(ctx, s.Q.CampaignNextRecipient, tenant, c.ID))
+				if errors.Is(err, pgx.ErrNoRows) {
+					break
+				}
+				if err != nil {
+					return err
+				}
+				var id uuid.UUID
+				if err = tx.QueryRow(ctx, s.Q.CampaignAttemptCreate, tenant, c.ID, r.ID, r.Phone, r.ExternalRef, r.Attempts+1, JSON(Payload{c.Config, *c.Prepared})).Scan(&id); err != nil {
+					return err
+				}
+				if _, err = tx.Exec(ctx, s.Q.CampaignReserveRecipient, tenant, r.ID); err != nil {
+					return err
+				}
+				gap, credit := c.Config.pace()
+				if err = tx.QueryRow(ctx, s.Q.CampaignDispatchAt, tenant, c.ID, gap, credit).Scan(&due); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -163,19 +165,30 @@ func (s *Store) Test(ctx context.Context, tenant, id uuid.UUID, phone string, re
 	return attempt, tx.Commit(ctx)
 }
 
+// paceCredit is how far behind a campaign's pacing clock may fall before the
+// lost slots are dropped: two scheduler ticks, so a slow pass is caught up but
+// a campaign that sat idle cannot dial a backlog at once.
+const paceCredit = 0.2
+
+// pace is the seconds between call starts and the catch-up allowance.
+func (c Config) pace() (gap, credit float64) {
+	gap = 60.0 / float64(c.CallsPerMinute)
+	return gap, max(gap, paceCredit)
+}
+
 // Run stops dispatching when ctx is cancelled and waits for in-flight requests.
 func (w *Worker) Run(ctx context.Context) {
 	log := w.Log
 	if log == nil {
 		log = slog.Default()
 	}
-	// A pass starts at most one call per campaign, so the tick must be shorter
-	// than the fastest pace a campaign may ask for (300 a minute = 200 ms).
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	var wg sync.WaitGroup
 	defer wg.Wait()
-	slots := make(chan struct{}, 8)
+	// Dispatches in flight. A dispatch is one short control request; the cap
+	// only bounds goroutines, it is far above any campaign's pace.
+	slots := make(chan struct{}, 256)
 	inFlight := sync.Map{}
 	for {
 		select {

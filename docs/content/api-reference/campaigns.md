@@ -38,8 +38,8 @@ For `type: "audio"`, provide `audio_id` from `POST /v1/audio`. For `type: "ivr"`
 | `text` | 1–5,000 bytes, static text |
 | `timezone` | Valid IANA timezone |
 | `window_start`, `window_end` | `HH:MM`; end after start on the same day |
-| `concurrency` | 1–100 |
-| `calls_per_minute` | 1–300 |
+| `concurrency` | 1–10,000 |
+| `calls_per_minute` | 1–60,000 |
 | `max_attempts` | 1–5, including first attempt |
 | `retry_minutes` | 1–10,080 |
 | `ring_seconds` | 5–120 |

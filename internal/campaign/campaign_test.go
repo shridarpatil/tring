@@ -533,8 +533,70 @@ func TestCallsPerMinuteIsMet(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 3 s at 5 a second is 15, plus the first call and one slot of credit.
+	// 3 s at 5 a second is 15, plus the first call and the catch-up allowance.
 	if n < 14 || n > 17 {
 		t.Fatalf("%d calls started in 3 s at 300 a minute, want about 15", n)
+	}
+}
+
+// A pace faster than the scheduler's tick is met too: every slot that came due
+// since the last pass gets a call, so 3,000 a minute is 50 a second, not the 10
+// a second that one call per pass would give. The gateway then claims them at
+// that pace without waiting for the scheduler's lock.
+func TestFastCampaignIsNotHeldToTheSchedulerTick(t *testing.T) {
+	f := dbtest.Setup(t)
+	s := New(f.DB.Pool)
+	ctx := context.Background()
+	cfg := testConfig()
+	cfg.Concurrency, cfg.CallsPerMinute = 1000, 3000
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	id, err := s.Create(ctx, f.TenantID, "Large", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Prepare(ctx, f.TenantID, id, Prepared{AudioFile: "/audio/prepared.ogg"}, 1); err != nil {
+		t.Fatal(err)
+	}
+	var people []Recipient
+	for i := range 300 {
+		people = append(people, Recipient{Phone: fmt.Sprintf("+919876543%03d", i)})
+	}
+	if _, err = s.Import(ctx, f.TenantID, id, people); err != nil {
+		t.Fatal(err)
+	}
+	startFixture(t, s, f, id)
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	claimed := 0
+	for end := time.Now().Add(2 * time.Second); time.Now().Before(end); <-tick.C {
+		if err = s.Reserve(ctx); err != nil {
+			t.Fatal(err)
+		}
+		ids, err := s.attemptIDs(ctx, s.Q.CampaignQueued, f.TenantID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, a := range ids {
+			_, ok, err := s.Claim(ctx, f.TenantID, a)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ok {
+				claimed++
+			}
+		}
+	}
+	_, n, err := s.Attempts(ctx, f.TenantID, id, 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 2 s at 50 a second is 100, plus the catch-up allowance of 0.2 s.
+	if n < 90 || n > 115 {
+		t.Fatalf("%d calls reserved in 2 s at 3,000 a minute, want about 100", n)
+	}
+	if claimed < 80 || claimed > n {
+		t.Fatalf("gateway dialled %d of %d reserved calls in 2 s, want about 100", claimed, n)
 	}
 }
