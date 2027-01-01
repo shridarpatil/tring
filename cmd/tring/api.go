@@ -22,7 +22,6 @@ import (
 	"github.com/shridarpatil/tring/internal/api"
 	"github.com/shridarpatil/tring/internal/bootstrap"
 	"github.com/shridarpatil/tring/internal/callcdr"
-	"github.com/shridarpatil/tring/internal/campaign"
 	"github.com/shridarpatil/tring/internal/ctlq"
 	"github.com/shridarpatil/tring/internal/db"
 	"github.com/shridarpatil/tring/internal/events"
@@ -210,7 +209,6 @@ func startAPI(d *deps, o options) (*apiRole, error) {
 	}
 	apiSrv := api.NewServer(api.Config{
 		DB:               database,
-		CampaignLimits:   campaign.Limits{Concurrent: k.Int("campaign_max_concurrent"), PerTenant: k.Int("campaign_tenant_concurrent"), StartsPerSecond: k.Int("campaign_starts_per_second"), TotalCalls: k.Int("campaign_total_call_capacity"), ReservedCalls: k.Int("campaign_reserved_calls")},
 		TTS:              ttsEngine,
 		JWTSecret:        k.String("jwt_secret"),
 		ESLAddr:          k.String("esl_addr"),

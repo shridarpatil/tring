@@ -49,7 +49,7 @@ export interface CampaignAttempt {
   error: string;
 }
 export function defaultCampaignConfig(): CampaignConfig {
-  return { type: "audio", team: "", agent_wait_seconds: 120, webhook_id: "", caller_id: "", timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Kolkata", window_start: "09:00", window_end: "18:00", concurrency: 2, calls_per_minute: 30, max_attempts: 1, retry_minutes: 30, ring_seconds: 30, max_seconds: 300 };
+  return { type: "audio", team: "", agent_wait_seconds: 120, webhook_id: "", caller_id: "", timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Kolkata", window_start: "09:00", window_end: "18:00", concurrency: 10, calls_per_minute: 30, max_attempts: 1, retry_minutes: 30, ring_seconds: 30, max_seconds: 300 };
 }
 export function recipientSummary(counts: Record<string, number> | null) {
   const c = counts || {};

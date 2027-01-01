@@ -15,14 +15,13 @@ import (
 
 // Store persists campaigns and atomically assigns each dial to one gateway.
 type Store struct {
-	Limits Limits
-	Pool   *pgxpool.Pool
-	Q      *queries.Queries
+	Pool *pgxpool.Pool
+	Q    *queries.Queries
 }
 
 // New constructs a store over the existing application database.
 func New(pool *pgxpool.Pool) *Store {
-	return &Store{Pool: pool, Q: queries.MustLoad(), Limits: DefaultLimits()}
+	return &Store{Pool: pool, Q: queries.MustLoad()}
 }
 
 type scanner interface{ Scan(...any) error }
@@ -290,32 +289,6 @@ func (s *Store) Claim(ctx context.Context, tenant, id uuid.UUID) (Attempt, bool,
 	var locked bool
 	if err = tx.QueryRow(ctx, s.Q.CampaignWorkerLock).Scan(&locked); err != nil || !locked {
 		return Attempt{}, false, err
-	}
-	tenants, err := s.tenantIDs(ctx, tx)
-	if err != nil {
-		return Attempt{}, false, err
-	}
-	starts, live, active, tenantActive := 0, 0, 0, 0
-	for _, t := range tenants {
-		var n int
-		if err = tx.QueryRow(ctx, s.Q.CampaignRecentStarts, t).Scan(&n); err != nil {
-			return Attempt{}, false, err
-		}
-		starts += n
-		if err = tx.QueryRow(ctx, s.Q.CampaignRunningSlots, t).Scan(&n); err != nil {
-			return Attempt{}, false, err
-		}
-		active += n
-		if t == tenant {
-			tenantActive = n
-		}
-		if err = tx.QueryRow(ctx, s.Q.CampaignLiveCalls, t).Scan(&n); err != nil {
-			return Attempt{}, false, err
-		}
-		live += n
-	}
-	if starts >= s.Limits.StartsPerSecond || active >= s.Limits.Concurrent || tenantActive >= s.Limits.PerTenant || live+active >= s.Limits.TotalCalls-s.Limits.ReservedCalls {
-		return Attempt{}, false, nil
 	}
 	a, err := scanJSON[Attempt](tx.QueryRow(ctx, s.Q.CampaignAttemptGet, tenant, id))
 	if err != nil {

@@ -15,6 +15,14 @@ The `tring-gateway` container drains on restart: it stops taking new calls and l
 
 The `tring` container (REST API and console) holds no calls. To restart or upgrade only it, leaving live calls alone, run `docker compose up -d tring`. It does hold agents' presence sockets: a restart disconnects every agent for a few seconds. Their widgets reconnect by themselves, and nobody is rung until they have. A `tring-gateway` restart leaves idle agents connected.
 
+## One-time: campaigns run at the concurrency set on them
+
+A campaign now runs at its own **Concurrent calls** and **Calls per minute**. Before, the server silently held it to 10 calls per tenant, 50 across all campaigns and 5 new calls a second, and stopped starting calls once 80 calls of any kind were up.
+
+Five settings are no longer read, so remove them from `.env`: `TRING_CAMPAIGN_TENANT_CONCURRENT`, `TRING_CAMPAIGN_MAX_CONCURRENT`, `TRING_CAMPAIGN_STARTS_PER_SECOND`, `TRING_CAMPAIGN_TOTAL_CALL_CAPACITY` and `TRING_CAMPAIGN_RESERVED_CALLS`.
+
+Before upgrading, check saved and scheduled campaigns. One saved with 30 concurrent calls will now really place 30, and nothing reserves lines for inbound callers any more. Lower **Concurrent calls** on any whose value your trunk cannot carry; several campaigns running at once add up.
+
 ## One-time: a full fleet answers 503
 
 From this release a two-number connect or click-to-call that finds every gateway at its phone limit answers `503` `all phone lines are busy, try again` at once. Before, it waited up to 10 s and answered `502` `media gateway unavailable`. Nothing was dialled, so a CRM can send the request again. A request that finds a gateway with room but loses the slot still waits and answers `502` as before. No settings change; if your integration treats only `502` as "call not placed", add `503`.

@@ -25,7 +25,7 @@ import (
 )
 
 func (s *Server) campaignStore() *campaign.Store {
-	return &campaign.Store{Pool: s.db.Pool, Q: s.q, Limits: s.campaignLimits}
+	return &campaign.Store{Pool: s.db.Pool, Q: s.q}
 }
 func (s *Server) campaignID(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
 	id, err := uuid.Parse(chi.URLParam(r, "id"))
@@ -255,7 +255,7 @@ func (s *Server) handleTestCampaign(w http.ResponseWriter, r *http.Request) {
 		s.campaignError(w, err)
 		return
 	}
-	attempt, err := s.campaignStore().Test(r.Context(), tenant, id, phone, req.Revision, s.campaignLimits)
+	attempt, err := s.campaignStore().Test(r.Context(), tenant, id, phone, req.Revision)
 	if err != nil {
 		s.campaignError(w, err)
 		return
@@ -265,7 +265,7 @@ func (s *Server) handleTestCampaign(w http.ResponseWriter, r *http.Request) {
 
 // StartCampaignWorker is called once by the API role and returns when ctx ends.
 func (s *Server) StartCampaignWorker(ctx context.Context) {
-	w := campaign.Worker{Store: s.campaignStore(), Limits: s.campaignLimits, Log: s.log, Dispatch: func(ctx context.Context, tenant, id uuid.UUID) error {
+	w := campaign.Worker{Store: s.campaignStore(), Log: s.log, Dispatch: func(ctx context.Context, tenant, id uuid.UUID) error {
 		return s.gatewayControl(ctx, tenant, "/control/campaign", map[string]any{"attempt_id": id})
 	}}
 	w.Run(ctx)

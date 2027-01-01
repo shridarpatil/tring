@@ -1557,12 +1557,6 @@ SELECT t.id FROM tenants t ORDER BY COALESCE((SELECT min(c.next_dispatch_at) FRO
 -- name: campaign-due
 SELECT to_jsonb(c) FROM campaigns c WHERE tenant_id=$1 AND (status='running' OR (status='scheduled' AND scheduled_at<=now())) AND next_dispatch_at<=now() ORDER BY next_dispatch_at,id FOR UPDATE;
 
--- name: campaign-slots
-SELECT (SELECT count(*) FROM campaign_attempts WHERE tenant_id=$1 AND status IN ('queued','active')), (SELECT count(*) FROM campaign_attempts WHERE tenant_id=$1 AND created_at>now()-interval '1 second');
-
--- name: campaign-live-calls
-SELECT count(*) FROM calls WHERE tenant_id=$1 AND ended_at IS NULL AND status IN ('ringing','answered');
-
 -- name: campaign-own-slots
 SELECT count(*) FROM campaign_attempts WHERE tenant_id=$1 AND campaign_id=$2 AND status IN ('queued','active');
 
@@ -1573,7 +1567,11 @@ SELECT to_jsonb(r) FROM campaign_recipients r WHERE tenant_id=$1 AND campaign_id
 UPDATE campaign_recipients SET status='active',attempts=attempts+1 WHERE tenant_id=$1 AND id=$2;
 
 -- name: campaign-dispatch-at
-UPDATE campaigns SET status='running',next_dispatch_at=now()+make_interval(secs=>$3),updated_at=now() WHERE tenant_id=$1 AND id=$2;
+-- The next slot is counted from the slot just used, not from now(): counting
+-- from now() adds the scheduler's own delay to every gap, which held a campaign
+-- below its calls per minute (300 ran as 240). A campaign that sat idle gets one
+-- slot of credit at most, never a burst.
+UPDATE campaigns SET status='running',next_dispatch_at=greatest(next_dispatch_at,now()-make_interval(secs=>$3))+make_interval(secs=>$3),updated_at=now() WHERE tenant_id=$1 AND id=$2;
 
 -- name: campaign-queued
 SELECT a.id FROM campaign_attempts a JOIN campaigns c ON c.id=a.campaign_id AND c.tenant_id=a.tenant_id WHERE a.tenant_id=$1 AND a.status='queued' AND (c.status='running' OR a.recipient_id IS NULL) AND c.status NOT IN ('cancelled','failed') ORDER BY a.created_at LIMIT 100;
@@ -1584,11 +1582,9 @@ SELECT id FROM campaign_attempts WHERE tenant_id=$1 AND status='active' AND hear
 -- name: campaign-complete
 UPDATE campaigns c SET status='completed',updated_at=now() WHERE tenant_id=$1 AND status='running' AND NOT EXISTS (SELECT 1 FROM campaign_recipients r WHERE r.tenant_id=$1 AND r.campaign_id=c.id AND r.status IN ('pending','active'));
 
--- name: campaign-recent-starts
-SELECT count(*) FROM campaign_attempts WHERE tenant_id=$1 AND started_at>now()-interval '1 second';
-
 -- name: campaign-start-at
-UPDATE campaigns SET next_start_at=now()+make_interval(secs=>$3) WHERE tenant_id=$1 AND id=$2;
+-- Counted from the slot just used, as campaign-dispatch-at.
+UPDATE campaigns SET next_start_at=greatest(next_start_at,now()-make_interval(secs=>$3))+make_interval(secs=>$3) WHERE tenant_id=$1 AND id=$2;
 
 -- name: campaign-recover-call
 UPDATE calls SET status=CASE WHEN answered_at IS NULL THEN 'failed'::call_status ELSE 'ended'::call_status END,ended_at=now(),hangup_cause='campaign_gateway_lost',duration_seconds=COALESCE(EXTRACT(EPOCH FROM (now()-answered_at))::integer,0) WHERE tenant_id=$1 AND id=$2 AND ended_at IS NULL;
@@ -1598,9 +1594,6 @@ SELECT jsonb_build_object('attempts',count(*),'answered',count(*) FILTER (WHERE 
 
 -- name: campaign-webhook-owned
 SELECT EXISTS (SELECT 1 FROM webhooks WHERE tenant_id=$1 AND id=$2 AND active);
-
--- name: campaign-running-slots
-SELECT count(*) FROM campaign_attempts WHERE tenant_id=$1 AND status='active';
 
 -- ===========================================================================
 -- call wrap-up (dispositions, tags, notes after a call)

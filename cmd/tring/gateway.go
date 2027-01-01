@@ -135,7 +135,6 @@ func startGateway(d *deps) (*gatewayRole, error) {
 		logger.Warn("gateway DB unavailable, IVR on web calls disabled", "err", dberr)
 	} else {
 		campaignStore = campaign.New(database.Pool)
-		campaignStore.Limits = campaign.Limits{Concurrent: k.Int("campaign_max_concurrent"), PerTenant: k.Int("campaign_tenant_concurrent"), StartsPerSecond: k.Int("campaign_starts_per_second"), TotalCalls: k.Int("campaign_total_call_capacity"), ReservedCalls: k.Int("campaign_reserved_calls")}
 		store := flowstore.New(database).WithCache(redisCache) // DID + flow reads on every inbound call
 		flows, teams, holdMusic, didResolver = store, store, store, store
 		transferMessage = store

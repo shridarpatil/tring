@@ -68,16 +68,15 @@ Live media still cannot survive a gateway process restart. Prepared audio must b
 
 ## Capacity settings
 
-These deployment-wide limits apply across campaigns and API replicas. Configure API and gateway roles consistently.
+A campaign runs at the values set on it; there is no per-tenant cap:
 
-| Environment variable | Default | Meaning |
+| Campaign field | Console default | What it does |
 |---|---:|---|
-| `TRING_CAMPAIGN_MAX_CONCURRENT` | 50 | Maximum reserved/active campaign attempts. |
-| `TRING_CAMPAIGN_TENANT_CONCURRENT` | 10 | Per-tenant campaign cap; also bounds a tenant-owned trunk shared by campaigns. |
-| `TRING_CAMPAIGN_STARTS_PER_SECOND` | 5 | Global allocation and actual gateway-start limit. |
-| `TRING_CAMPAIGN_TOTAL_CALL_CAPACITY` | 100 | Capacity budget used by campaign admission. |
-| `TRING_CAMPAIGN_RESERVED_CALLS` | 20 | Budget kept available for ordinary calls. |
+| **Concurrent calls** (`concurrency`) | 10 | Calls this campaign has up at once. |
+| **Calls per minute** (`calls_per_minute`) | 30 | How fast it starts them. |
 
-Admission counts live calls and campaign reservations conservatively, so effective campaign throughput may be lower than these ceilings. The scheduler does not reject ordinary inbound calls. Start small and adjust after measuring your gateway and carrier limits.
+Campaign and inbound calls share your trunk's channels, and nothing else holds a campaign back for callers. Set **Concurrent calls** to what the trunk can spare: on a 30-channel trunk, 20 leaves ten for inbound while the campaign runs. Several campaigns running at once add up.
+
+No server setting limits campaigns: there is no cap per tenant or across the deployment, and nothing to configure in `.env`. A large campaign is sized by its own two fields, your trunk's channels and the gateway's phone slots (its `TRING_FSPLUG_RTP_MIN`..`MAX` range; see [More gateways](/tring/guides/more-gateways/)). The scheduler does not reject ordinary inbound calls, but a campaign that fills the trunk leaves them no line. Start small, watch the carrier's answer and failure rates, then raise the numbers.
 
 See the [Campaigns API](/tring/api-reference/campaigns/) for integration details.

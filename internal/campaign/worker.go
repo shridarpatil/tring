@@ -11,19 +11,11 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// Limits reserve gateway capacity for ordinary calls. The tenant cap also
-// bounds each tenant-owned trunk, even when several campaigns share it.
-type Limits struct{ Concurrent, PerTenant, StartsPerSecond, TotalCalls, ReservedCalls int }
-
-// DefaultLimits are deliberately conservative until operators measure capacity.
-func DefaultLimits() Limits { return Limits{50, 10, 5, 100, 20} }
-
 // Worker schedules durable attempts and forwards queued IDs to the gateway.
 // Multiple API replicas share a short database allocation lock; no lock is held
 // while performing network I/O. Gateway ownership is a separate durable CAS.
 type Worker struct {
 	Store    *Store
-	Limits   Limits
 	Dispatch func(context.Context, uuid.UUID, uuid.UUID) error
 	Log      *slog.Logger
 }
@@ -65,32 +57,10 @@ func (s *Store) tenantIDs(ctx context.Context, db queryer) ([]uuid.UUID, error) 
 	return ids, rows.Err()
 }
 
-type capacity struct{ active, recent, live int }
-
-func (s *Store) capacity(ctx context.Context, tx pgx.Tx, tenants []uuid.UUID) (map[uuid.UUID]capacity, capacity, error) {
-	out := map[uuid.UUID]capacity{}
-	var total capacity
-	for _, id := range tenants {
-		var c capacity
-		if err := tx.QueryRow(ctx, s.Q.CampaignSlots, id).Scan(&c.active, &c.recent); err != nil {
-			return nil, total, err
-		}
-		if err := tx.QueryRow(ctx, s.Q.CampaignLiveCalls, id).Scan(&c.live); err != nil {
-			return nil, total, err
-		}
-		out[id] = c
-		total.active += c.active
-		total.recent += c.recent
-		total.live += c.live
-	}
-	return out, total, nil
-}
-func (l Limits) room(total, tenant capacity) bool {
-	return total.active < l.Concurrent && tenant.active < l.PerTenant && total.recent < l.StartsPerSecond && total.live+total.active < l.TotalCalls-l.ReservedCalls
-}
-
-// Reserve makes at most one new attempt per due campaign in a fair, rate-limited pass.
-func (s *Store) Reserve(ctx context.Context, limits Limits) error {
+// Reserve makes at most one new attempt per due campaign in a pass. Each
+// campaign is held only to its own concurrency and calls per minute: there is
+// no limit shared between campaigns or tenants.
+func (s *Store) Reserve(ctx context.Context) error {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -104,16 +74,9 @@ func (s *Store) Reserve(ctx context.Context, limits Limits) error {
 	if err != nil {
 		return err
 	}
-	caps, total, err := s.capacity(ctx, tx, tenants)
-	if err != nil {
-		return err
-	}
 	for _, tenant := range tenants {
 		if _, err = tx.Exec(ctx, s.Q.CampaignComplete, tenant); err != nil {
 			return err
-		}
-		if !limits.room(total, caps[tenant]) {
-			continue
 		}
 		rows, err := tx.Query(ctx, s.Q.CampaignDue, tenant)
 		if err != nil {
@@ -134,9 +97,6 @@ func (s *Store) Reserve(ctx context.Context, limits Limits) error {
 			return err
 		}
 		for _, c := range due {
-			if !limits.room(total, caps[tenant]) {
-				break
-			}
 			if c.Prepared == nil || !c.Config.InWindow(time.Now()) {
 				continue
 			}
@@ -164,20 +124,14 @@ func (s *Store) Reserve(ctx context.Context, limits Limits) error {
 			if _, err = tx.Exec(ctx, s.Q.CampaignDispatchAt, tenant, c.ID, 60.0/float64(c.Config.CallsPerMinute)); err != nil {
 				return err
 			}
-			cap := caps[tenant]
-			cap.active++
-			cap.recent++
-			caps[tenant] = cap
-			total.active++
-			total.recent++
 		}
 	}
 	return tx.Commit(ctx)
 }
 
-// Test queues a real test call with the same capacity and idempotency rules.
+// Test queues a real test call with the same idempotency rules.
 // Draft tests deliberately bypass delivery hours; the operator requests an immediate call.
-func (s *Store) Test(ctx context.Context, tenant, id uuid.UUID, phone string, revision int, limits Limits) (uuid.UUID, error) {
+func (s *Store) Test(ctx context.Context, tenant, id uuid.UUID, phone string, revision int) (uuid.UUID, error) {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return uuid.Nil, err
@@ -197,17 +151,6 @@ func (s *Store) Test(ctx context.Context, tenant, id uuid.UUID, phone string, re
 	if c.Status != "draft" || c.Prepared == nil || revision != c.Revision {
 		return uuid.Nil, ErrConflict
 	}
-	tenants, err := s.tenantIDs(ctx, tx)
-	if err != nil {
-		return uuid.Nil, err
-	}
-	caps, total, err := s.capacity(ctx, tx, tenants)
-	if err != nil {
-		return uuid.Nil, err
-	}
-	if !limits.room(total, caps[tenant]) {
-		return uuid.Nil, errors.New("campaign calling capacity is full")
-	}
 	var attempt uuid.UUID
 	err = tx.QueryRow(ctx, s.Q.CampaignAttemptCreate, tenant, id, nil, phone, "Test call", 1, JSON(Payload{c.Config, *c.Prepared})).Scan(&attempt)
 	if err != nil {
@@ -226,7 +169,9 @@ func (w *Worker) Run(ctx context.Context) {
 	if log == nil {
 		log = slog.Default()
 	}
-	ticker := time.NewTicker(250 * time.Millisecond)
+	// A pass starts at most one call per campaign, so the tick must be shorter
+	// than the fastest pace a campaign may ask for (300 a minute = 200 ms).
+	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	var wg sync.WaitGroup
 	defer wg.Wait()
@@ -245,7 +190,7 @@ func (w *Worker) Run(ctx context.Context) {
 			cancel()
 			continue
 		}
-		err := w.Store.Reserve(tickCtx, w.Limits)
+		err := w.Store.Reserve(tickCtx)
 		if err != nil {
 			log.Warn("campaign scheduler failed", "err", err)
 			cancel()
