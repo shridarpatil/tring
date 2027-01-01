@@ -25,9 +25,7 @@ var sqlFile = tring.QueriesSQL
 // The api and gateway roles share this one struct; fields are grouped by the
 // domain (and owning role) they serve.
 type Queries struct {
-	CampaignRunningSlots string `query:"campaign-running-slots"`
 	CampaignWebhookOwned string `query:"campaign-webhook-owned"`
-	CampaignRecentStarts string `query:"campaign-recent-starts"`
 	CampaignStartAt      string `query:"campaign-start-at"`
 	CampaignRecoverCall  string `query:"campaign-recover-call"`
 	CampaignMetrics      string `query:"campaign-metrics"`
@@ -61,8 +59,6 @@ type Queries struct {
 	CampaignTenants          string `query:"campaign-tenants"`
 	CampaignHasWork          string `query:"campaign-has-work"`
 	CampaignDue              string `query:"campaign-due"`
-	CampaignSlots            string `query:"campaign-slots"`
-	CampaignLiveCalls        string `query:"campaign-live-calls"`
 	CampaignOwnSlots         string `query:"campaign-own-slots"`
 	CampaignNextRecipient    string `query:"campaign-next-recipient"`
 	CampaignReserveRecipient string `query:"campaign-reserve-recipient"`

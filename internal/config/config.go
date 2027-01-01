@@ -161,12 +161,7 @@ var defaults = map[string]any{
 	// play, so the folder may be shared with the api or start empty on a
 	// gateway box of its own. Stored sound paths begin with this value, so it
 	// must be the same on both roles.
-	"audio_dir":                    "/var/lib/tring/sounds",
-	"campaign_max_concurrent":      50,
-	"campaign_tenant_concurrent":   10,
-	"campaign_starts_per_second":   5,
-	"campaign_total_call_capacity": 100,
-	"campaign_reserved_calls":      20,
+	"audio_dir": "/var/lib/tring/sounds",
 	// recordings_dir: where the gateway (internal/callcdr) writes call
 	// recordings and the API reads them back to serve (GET /v1/calls/{id}/
 	// recording). A shared mount, like audio_dir; FreeSWITCH no longer writes

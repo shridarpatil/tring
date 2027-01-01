@@ -372,14 +372,14 @@ const dateLabel = (value: string | null) => value ? new Date(value).toLocaleStri
             <Panel pad>
               <template #title>Pacing &amp; retries</template>
               <div class="grid grid-3">
-                <div data-field><label for="c-conc">Concurrent calls</label><input id="c-conc" v-model.number="config.concurrency" type="number" min="1" max="100" required :disabled="locked" /></div>
-                <div data-field><label for="c-cpm">Calls per minute</label><input id="c-cpm" v-model.number="config.calls_per_minute" type="number" min="1" max="300" required :disabled="locked" /></div>
+                <div data-field><label for="c-conc">Concurrent calls</label><input id="c-conc" v-model.number="config.concurrency" type="number" min="1" max="10000" required :disabled="locked" /></div>
+                <div data-field><label for="c-cpm">Calls per minute</label><input id="c-cpm" v-model.number="config.calls_per_minute" type="number" min="1" max="60000" required :disabled="locked" /></div>
                 <div data-field><label for="c-ring">Ring timeout (s)</label><input id="c-ring" v-model.number="config.ring_seconds" type="number" min="5" max="120" required :disabled="locked" /></div>
                 <div data-field><label for="c-max">Max call length (s)</label><input id="c-max" v-model.number="config.max_seconds" type="number" min="10" max="3600" required :disabled="locked" /></div>
                 <div data-field><label for="c-att">Attempts per recipient</label><input id="c-att" v-model.number="config.max_attempts" type="number" min="1" max="5" required :disabled="locked" /></div>
                 <div data-field><label for="c-retry">Retry after (min)</label><input id="c-retry" v-model.number="config.retry_minutes" type="number" min="1" max="10080" required :disabled="locked || config.max_attempts <= 1" /></div>
               </div>
-              <small class="text-light">Retries apply to busy, unanswered and temporary carrier failures. Shared system limits may reduce the dialing rate.</small>
+              <small class="text-light">Retries apply to busy, unanswered and temporary carrier failures. Concurrent calls and calls per minute are used exactly as set: size them to what your trunk can carry alongside inbound calls.</small>
               <div data-field class="mt-4">
                 <label for="c-hook">Result webhook</label>
                 <select id="c-hook" v-model="webhookSelection" :disabled="locked"><option value="">None</option><option v-for="hook in hooks" :key="hook.id" :value="hook.id">{{ hook.name }}</option></select>

@@ -133,8 +133,10 @@ func (c Config) Validate() error {
 	if err != nil || !end.After(start) {
 		return errors.New("window_end must be after window_start on the same day")
 	}
-	if c.Concurrency < 1 || c.Concurrency > 100 || c.CallsPerMinute < 1 || c.CallsPerMinute > 300 {
-		return errors.New("concurrency must be 1–100 and calls_per_minute 1–300")
+	// Upper bounds only reject typing mistakes. What a campaign can really
+	// carry is the trunk's and the gateways' to decide, not this check's.
+	if c.Concurrency < 1 || c.Concurrency > 10000 || c.CallsPerMinute < 1 || c.CallsPerMinute > 60000 {
+		return errors.New("concurrency must be 1–10000 and calls_per_minute 1–60000")
 	}
 	if c.MaxAttempts < 1 || c.MaxAttempts > 5 || c.RetryMinutes < 1 || c.RetryMinutes > 10080 {
 		return errors.New("max_attempts must be 1–5 and retry_minutes 1–10080")

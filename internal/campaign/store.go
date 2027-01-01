@@ -15,14 +15,13 @@ import (
 
 // Store persists campaigns and atomically assigns each dial to one gateway.
 type Store struct {
-	Limits Limits
-	Pool   *pgxpool.Pool
-	Q      *queries.Queries
+	Pool *pgxpool.Pool
+	Q    *queries.Queries
 }
 
 // New constructs a store over the existing application database.
 func New(pool *pgxpool.Pool) *Store {
-	return &Store{Pool: pool, Q: queries.MustLoad(), Limits: DefaultLimits()}
+	return &Store{Pool: pool, Q: queries.MustLoad()}
 }
 
 type scanner interface{ Scan(...any) error }
@@ -287,36 +286,9 @@ func (s *Store) Claim(ctx context.Context, tenant, id uuid.UUID) (Attempt, bool,
 		return Attempt{}, false, err
 	}
 	defer tx.Rollback(ctx)
-	var locked bool
-	if err = tx.QueryRow(ctx, s.Q.CampaignWorkerLock).Scan(&locked); err != nil || !locked {
-		return Attempt{}, false, err
-	}
-	tenants, err := s.tenantIDs(ctx, tx)
-	if err != nil {
-		return Attempt{}, false, err
-	}
-	starts, live, active, tenantActive := 0, 0, 0, 0
-	for _, t := range tenants {
-		var n int
-		if err = tx.QueryRow(ctx, s.Q.CampaignRecentStarts, t).Scan(&n); err != nil {
-			return Attempt{}, false, err
-		}
-		starts += n
-		if err = tx.QueryRow(ctx, s.Q.CampaignRunningSlots, t).Scan(&n); err != nil {
-			return Attempt{}, false, err
-		}
-		active += n
-		if t == tenant {
-			tenantActive = n
-		}
-		if err = tx.QueryRow(ctx, s.Q.CampaignLiveCalls, t).Scan(&n); err != nil {
-			return Attempt{}, false, err
-		}
-		live += n
-	}
-	if starts >= s.Limits.StartsPerSecond || active >= s.Limits.Concurrent || tenantActive >= s.Limits.PerTenant || live+active >= s.Limits.TotalCalls-s.Limits.ReservedCalls {
-		return Attempt{}, false, nil
-	}
+	// No scheduler lock here: the campaign's row lock below orders the claims of
+	// one campaign, and claims of different campaigns need not wait for each
+	// other or for the scheduler's pass.
 	a, err := scanJSON[Attempt](tx.QueryRow(ctx, s.Q.CampaignAttemptGet, tenant, id))
 	if err != nil {
 		return a, false, err
@@ -344,7 +316,8 @@ func (s *Store) Claim(ctx context.Context, tenant, id uuid.UUID) (Attempt, bool,
 		return a, false, err
 	}
 	if a.RecipientID != nil {
-		if _, err = tx.Exec(ctx, s.Q.CampaignStartAt, tenant, c.ID, 60.0/float64(c.Config.CallsPerMinute)); err != nil {
+		gap, credit := c.Config.pace()
+		if _, err = tx.Exec(ctx, s.Q.CampaignStartAt, tenant, c.ID, gap, credit); err != nil {
 			return a, false, err
 		}
 	}

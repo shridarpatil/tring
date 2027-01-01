@@ -20,7 +20,6 @@ import (
 	"github.com/shridarpatil/tring/internal/blobstore"
 	"github.com/shridarpatil/tring/internal/brain"
 	"github.com/shridarpatil/tring/internal/cache"
-	"github.com/shridarpatil/tring/internal/campaign"
 	"github.com/shridarpatil/tring/internal/ctlq"
 	"github.com/shridarpatil/tring/internal/db"
 	"github.com/shridarpatil/tring/internal/dial"
@@ -46,11 +45,10 @@ type GatewayControl interface {
 // Wiring it explicitly (vs. picking env vars inside api/) keeps the package
 // testable and lets cmd/tring drive defaults.
 type Config struct {
-	CampaignLimits campaign.Limits
-	DB             *db.DB
-	JWTSecret      string
-	ESLAddr        string // FreeSWITCH ESL inbound, e.g. 127.0.0.1:8021
-	ESLPassword    string // FreeSWITCH ESL password (default ClueCon)
+	DB          *db.DB
+	JWTSecret   string
+	ESLAddr     string // FreeSWITCH ESL inbound, e.g. 127.0.0.1:8021
+	ESLPassword string // FreeSWITCH ESL password (default ClueCon)
 
 	// WebRTC ICE servers. STUN gives the browser its srflx (public)
 	// candidate. TURN relays media through a public-IP server when both
@@ -161,7 +159,6 @@ type Server struct {
 	// streamKeepalive overrides the dashboard stream's keepalive / auth
 	// re-check interval (0 → streamKeepalive). Tests shorten it.
 	streamKeepalive time.Duration
-	campaignLimits  campaign.Limits
 	db              *db.DB
 	q               *queries.Queries // named SQL loaded from queries.sql at startup
 	jwtSecret       []byte
@@ -257,9 +254,6 @@ type iceServer struct {
 }
 
 func NewServer(cfg Config) *Server {
-	if cfg.CampaignLimits.Concurrent == 0 {
-		cfg.CampaignLimits = campaign.DefaultLimits()
-	}
 	if cfg.Events == nil {
 		cfg.Events = (*events.Publisher)(nil) // publishes nothing
 	}
@@ -291,7 +285,6 @@ func NewServer(cfg Config) *Server {
 		control:          cfg.Control,
 		rtc:              cfg.RTC,
 		tts:              cfg.TTS,
-		campaignLimits:   cfg.CampaignLimits,
 		audioDir:         cfg.AudioDir,
 		recordingsDir:    cfg.RecordingsDir,
 		blob:             cfg.Blob,
